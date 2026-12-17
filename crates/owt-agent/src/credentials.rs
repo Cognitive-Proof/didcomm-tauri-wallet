@@ -1,0 +1,760 @@
+//! Credentials, as holder: Issue Credential 2.0 with SD-JWT VC (`dc+sd-jwt`, Aries RFC 0884) or W3C JSON-LD
+//! (Aries RFC 0593, in [`crate::ld`]), and Present Proof 2.0 with DCQL or DIF Presentation Exchange. No AnonCreds.
+//!
+//! An offer waits for [`Agent::accept_credential_offer`] (or [`Agent::decline_credential_offer`]); a proof request
+//! waits for [`Agent::accept_proof_request`] (or [`Agent::decline_proof_request`]), and
+//! [`Agent::proof_request_preview`] says beforehand what would be shared. Each credential is bound to a fresh key of
+//! its own (a did:key, or a JWK when the issuer takes one), so presentations of two credentials don't share a key.
+
+use std::collections::BTreeMap;
+
+use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
+use base64::Engine;
+use owt_didcomm::did::key::did_key_url;
+use owt_didcomm::did::{did_of, same_did};
+use owt_didcomm::encoding::b64url_encode;
+use owt_didcomm::message::now_seconds;
+use owt_didcomm::{Attachment, Ed25519KeyPair, Message};
+use owt_vc::dcql::{Candidate, DcqlQuery, SD_JWT_VC_FORMAT};
+use owt_vc::sdjwt::{KeyBinding, SdJwt, TYP};
+use owt_vc::{ClaimPath, VerifiedSdJwt};
+use serde::Serialize;
+use serde_json::{json, Map, Value};
+
+use crate::agent::{Agent, AgentEvent};
+use crate::error::{AgentError, Result};
+use crate::protocols::*;
+use crate::store::{
+    CredentialExchange, CredentialExchangeState, CredentialFormat, CredentialRecord, HolderKey, ProofExchange,
+    ProofExchangeState, ProofFormat, Store, StoredCredential,
+};
+
+/// Claims an issuer may set beyond what it offered (RFC 0884): the issuance time, validity, and the identifiers
+/// and status it left to issuance.
+const ISSUER_SET_CLAIMS: &[&str] = &["iat", "nbf", "exp"];
+const ISSUER_MAY_ADD_CLAIMS: &[&str] = &["iss", "sub", "vct#integrity", "status"];
+
+/// A credential, as the app shows it.
+#[derive(Clone, Debug, Serialize)]
+pub struct CredentialSummary {
+    pub id: String,
+    pub connection_id: Option<String>,
+    pub format: CredentialFormat,
+    /// SD-JWT VC: the `vct`. JSON-LD: the most specific `type`.
+    pub credential_type: String,
+    pub issuer: String,
+    /// SD-JWT VC: every claim. JSON-LD: the `credentialSubject`.
+    pub claims: Map<String, Value>,
+    pub received_at: u64,
+}
+
+impl StoredCredential {
+    pub fn format(&self) -> CredentialFormat {
+        match self {
+            StoredCredential::SdJwt(_) => CredentialFormat::SdJwtVc,
+            StoredCredential::JsonLd(_) => CredentialFormat::JsonLd,
+        }
+    }
+
+    pub fn credential_type(&self) -> String {
+        match self {
+            StoredCredential::SdJwt(vc) => vc.vct.clone(),
+            StoredCredential::JsonLd(vc) => {
+                vc.types.iter().rev().find(|t| *t != "VerifiableCredential").cloned().unwrap_or_else(|| "VerifiableCredential".into())
+            }
+        }
+    }
+
+    pub fn issuer(&self) -> &str {
+        match self {
+            StoredCredential::SdJwt(vc) => &vc.iss,
+            StoredCredential::JsonLd(vc) => &vc.issuer,
+        }
+    }
+
+    pub fn claims(&self) -> Map<String, Value> {
+        match self {
+            StoredCredential::SdJwt(vc) => vc.claims.clone(),
+            StoredCredential::JsonLd(vc) => match vc.credential.get("credentialSubject") {
+                Some(Value::Object(subject)) => subject.clone(),
+                Some(other) => Map::from_iter([("credentialSubject".to_string(), other.clone())]),
+                None => Map::new(),
+            },
+        }
+    }
+}
+
+impl From<&CredentialRecord> for CredentialSummary {
+    fn from(r: &CredentialRecord) -> Self {
+        Self {
+            id: r.id.clone(),
+            connection_id: r.connection_id.clone(),
+            format: r.credential.format(),
+            credential_type: r.credential.credential_type(),
+            issuer: r.credential.issuer().to_string(),
+            claims: r.credential.claims(),
+            received_at: r.received_at,
+        }
+    }
+}
+
+/// What a presentation would share, for one Credential Query (DCQL) or input descriptor (Presentation Exchange).
+#[derive(Clone, Debug, Serialize)]
+pub struct SharedCredential {
+    pub credential_id: String,
+    pub credential_type: String,
+    pub issuer: String,
+    /// The claims revealed, by path, with their values: for SD-JWT VC the selectively disclosable claims
+    /// disclosed; a JSON-LD credential is shared whole, so all of its subject's claims.
+    pub disclosed: Vec<(ClaimPath, Value)>,
+}
+
+/// The SD-JWT VC credentials of a store.
+pub(crate) fn sd_jwt_records(store: &Store) -> impl Iterator<Item = (&CredentialRecord, &VerifiedSdJwt)> {
+    store.data.credentials.iter().filter_map(|c| match &c.credential {
+        StoredCredential::SdJwt(vc) => Some((c, vc)),
+        StoredCredential::JsonLd(_) => None,
+    })
+}
+
+/// The JSON of a format attachment (`data.json`, or base64 of JSON).
+pub(crate) fn attachment_json(attachment: &Attachment) -> Result<Value> {
+    if let Some(json) = attachment.data.get("json") {
+        return Ok(json.clone());
+    }
+    let b64 = attachment
+        .data
+        .get("base64")
+        .and_then(Value::as_str)
+        .ok_or_else(|| AgentError::Send("an attachment without json or base64 data".into()))?;
+    let bytes = STANDARD
+        .decode(b64)
+        .or_else(|_| URL_SAFE.decode(b64))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(b64))
+        .map_err(|e| AgentError::Send(format!("attachment base64: {e}")))?;
+    serde_json::from_slice(&bytes).map_err(|e| AgentError::Send(format!("attachment JSON: {e}")))
+}
+
+pub(crate) fn format_attachment<'a>(message: &'a Message, format: &str) -> Option<&'a Attachment> {
+    message.attachments.iter().flatten().find(|a| a.format.as_deref() == Some(format))
+}
+
+pub(crate) fn format_json(id: &str, format: &str, json: Value) -> Attachment {
+    let mut attachment = Attachment::json(id, json);
+    attachment.format = Some(format.to_string());
+    attachment
+}
+
+pub(crate) fn problem(message: impl Into<String>) -> AgentError {
+    AgentError::Protocol(message.into())
+}
+
+/// Check what an issuer sent against its offer: the claims (RFC 0884: what was offered, plus what an issuer sets),
+/// the claims it promised to make selectively disclosable, and the holder binding.
+fn check_against_offer(vc: &VerifiedSdJwt, offer: &Value, holder: Option<&HolderKey>) -> Result<()> {
+    let offered = offer.get("credential").and_then(Value::as_object).ok_or_else(|| problem("the offer has no credential"))?;
+    if offered.get("iss").and_then(Value::as_str).is_some_and(|iss| !same_did(iss, &vc.iss)) {
+        return Err(problem(format!("issued by {}, offered by {:?}", vc.iss, offered.get("iss"))));
+    }
+    let mut issued = vc.claims.clone();
+    let cnf = issued.remove("cnf");
+    let mut expected = offered.clone();
+    for claim in ISSUER_MAY_ADD_CLAIMS {
+        if !offered.contains_key(*claim) {
+            if let Some(value) = issued.get(*claim) {
+                expected.insert(claim.to_string(), value.clone());
+            }
+        }
+    }
+    for claim in ISSUER_SET_CLAIMS {
+        if let Some(value) = issued.get(*claim) {
+            expected.insert(claim.to_string(), value.clone());
+        }
+    }
+    // A status mechanism the offer left empty is filled at issuance
+    if let (Some(Value::Object(offered_status)), Some(issued_status)) = (offered.get("status"), issued.get("status")) {
+        if offered_status.values().any(|v| v.as_object().is_some_and(Map::is_empty)) {
+            expected.insert("status".into(), issued_status.clone());
+        }
+    }
+    if Value::Object(issued) != Value::Object(expected) {
+        return Err(problem("the claims of the credential are not those offered"));
+    }
+    for pointer in offer.get("selectively_disclosable_claims").and_then(Value::as_array).into_iter().flatten() {
+        let path: ClaimPath = serde_json::from_value(pointer.clone()).map_err(|_| problem("a malformed claims path in the offer"))?;
+        if !vc.disclosure_paths.contains(&path) {
+            return Err(problem(format!("claim {pointer} was offered as selectively disclosable but is not")));
+        }
+    }
+    match (holder, cnf) {
+        (None, None) => Ok(()),
+        (None, Some(_)) => Err(problem("the credential is bound to a key we did not offer")),
+        (Some(_), None) => Err(problem("the credential is not bound to our key")),
+        (Some(holder), Some(cnf)) => {
+            let bound = match (&holder.kid, &holder.jwk) {
+                (Some(kid), _) => cnf.get("kid").and_then(Value::as_str) == Some(kid.as_str()),
+                (None, Some(jwk)) => cnf.get("jwk").is_some_and(|c| c.get("x") == jwk.get("x") && c.get("crv") == jwk.get("crv")),
+                (None, None) => false,
+            };
+            if bound {
+                Ok(())
+            } else {
+                Err(problem("the credential is bound to another key than ours"))
+            }
+        }
+    }
+}
+
+impl Agent {
+    pub fn credentials(&self) -> Vec<CredentialSummary> {
+        self.store().data.credentials.iter().map(CredentialSummary::from).collect()
+    }
+
+    /// The credential as issued: the SD-JWT with every disclosure.
+    pub fn credential_sd_jwt(&self, id: &str) -> Result<String> {
+        match self.credential_document(id)? {
+            Value::String(compact) => Ok(compact),
+            _ => Err(problem(format!("credential {id} is not an SD-JWT VC"))),
+        }
+    }
+
+    /// The credential as issued: an SD-JWT VC as its compact string (with every disclosure), a JSON-LD credential
+    /// as its JSON with the proof.
+    pub fn credential_document(&self, id: &str) -> Result<Value> {
+        self.store()
+            .data
+            .credentials
+            .iter()
+            .find(|c| c.id == id)
+            .map(|c| match &c.credential {
+                StoredCredential::SdJwt(vc) => Value::String(vc.compact.clone()),
+                StoredCredential::JsonLd(vc) => vc.credential.clone(),
+            })
+            .ok_or_else(|| AgentError::NotFound(format!("credential {id}")))
+    }
+
+    pub fn delete_credential(&self, id: &str) -> Result<()> {
+        let mut store = self.store();
+        let index = store
+            .data
+            .credentials
+            .iter()
+            .position(|c| c.id == id)
+            .ok_or_else(|| AgentError::NotFound(format!("credential {id}")))?;
+        let record = store.data.credentials.remove(index);
+        if let Some(key_id) = record.holder_key_id {
+            store.data.holder_keys.retain(|k| k.id != key_id);
+        }
+        store.save()
+    }
+
+    pub fn credential_exchanges(&self) -> Vec<CredentialExchange> {
+        self.store().data.credential_exchanges.clone()
+    }
+
+    pub fn proof_exchanges(&self) -> Vec<ProofExchange> {
+        self.store().data.proof_exchanges.clone()
+    }
+
+    pub(crate) fn credential_exchange(&self, id: &str) -> Result<CredentialExchange> {
+        self.store()
+            .data
+            .credential_exchanges
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| AgentError::NotFound(format!("credential exchange {id}")))
+    }
+
+    pub(crate) fn proof_exchange(&self, id: &str) -> Result<ProofExchange> {
+        self.store()
+            .data
+            .proof_exchanges
+            .iter()
+            .find(|e| e.id == id)
+            .cloned()
+            .ok_or_else(|| AgentError::NotFound(format!("proof exchange {id}")))
+    }
+
+    pub(crate) fn update_credential_exchange(&self, id: &str, change: impl FnOnce(&mut CredentialExchange)) -> Result<CredentialExchange> {
+        let exchange = {
+            let mut store = self.store();
+            let exchange = store
+                .data
+                .credential_exchanges
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| AgentError::NotFound(format!("credential exchange {id}")))?;
+            change(exchange);
+            let exchange = exchange.clone();
+            store.save()?;
+            exchange
+        };
+        self.emit(AgentEvent::CredentialExchangeUpdated { exchange: exchange.clone() });
+        Ok(exchange)
+    }
+
+    pub(crate) fn update_proof_exchange(&self, id: &str, change: impl FnOnce(&mut ProofExchange)) -> Result<ProofExchange> {
+        let exchange = {
+            let mut store = self.store();
+            let exchange = store
+                .data
+                .proof_exchanges
+                .iter_mut()
+                .find(|e| e.id == id)
+                .ok_or_else(|| AgentError::NotFound(format!("proof exchange {id}")))?;
+            change(exchange);
+            let exchange = exchange.clone();
+            store.save()?;
+            exchange
+        };
+        self.emit(AgentEvent::ProofExchangeUpdated { exchange: exchange.clone() });
+        Ok(exchange)
+    }
+
+    // --- Issue Credential 2.0 -------------------------------------------------------------------------------------
+
+    pub(crate) async fn handle_credential_message(&self, connection_id: &str, message: &Message) -> Result<()> {
+        match message.type_.as_str() {
+            ISSUE_CREDENTIAL_OFFER => self.receive_credential_offer(connection_id, message).await,
+            ISSUE_CREDENTIAL_ISSUE => self.receive_credential(connection_id, message).await,
+            ISSUE_CREDENTIAL_PROBLEM_REPORT => {
+                if let Some(exchange) = self.credential_exchange_by_thread(connection_id, message.thread_id()) {
+                    let reason = problem_report_text(message);
+                    self.update_credential_exchange(&exchange.id, |e| {
+                        e.state = CredentialExchangeState::Abandoned;
+                        e.error = Some(reason);
+                    })?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    pub(crate) fn credential_exchange_by_thread(&self, connection_id: &str, thid: &str) -> Option<CredentialExchange> {
+        self.store().data.credential_exchanges.iter().find(|e| e.connection_id == connection_id && e.thid == thid).cloned()
+    }
+
+    async fn receive_credential_offer(&self, connection_id: &str, message: &Message) -> Result<()> {
+        if format_attachment(message, FORMAT_SD_JWT_OFFER).is_none() {
+            if let Some(attachment) = format_attachment(message, FORMAT_LD_DETAIL) {
+                return self.receive_ld_offer(connection_id, message, attachment).await;
+            }
+        }
+        let thid = message.thread_id().to_string();
+        let offer = match format_attachment(message, FORMAT_SD_JWT_OFFER) {
+            Some(attachment) => attachment_json(attachment).and_then(|offer| {
+                let credential = offer.get("credential").and_then(Value::as_object).ok_or_else(|| problem("no credential"))?;
+                if !credential.get("vct").is_some_and(Value::is_string) {
+                    return Err(problem("the offered credential has no vct"));
+                }
+                if credential.contains_key("cnf") {
+                    return Err(problem("the offered credential has a cnf"));
+                }
+                Ok(offer)
+            }),
+            None => Err(problem("no dc+sd-jwt or JSON-LD offer: the credential formats this wallet takes")),
+        };
+        let offer = match offer {
+            Ok(offer) => offer,
+            Err(error) => {
+                let report = v1_problem_report(ISSUE_CREDENTIAL_PROBLEM_REPORT, &thid, "issuance-abandoned", &error.to_string());
+                self.send(connection_id, report).await?;
+                return Err(error);
+            }
+        };
+        let exchange = CredentialExchange {
+            id: uuid::Uuid::new_v4().to_string(),
+            thid,
+            connection_id: connection_id.to_string(),
+            format: CredentialFormat::SdJwtVc,
+            state: CredentialExchangeState::OfferReceived,
+            comment: message.body_str("comment").map(str::to_string),
+            offer,
+            holder_key_id: None,
+            credential_id: None,
+            error: None,
+            created_at: now_seconds(),
+        };
+        {
+            let mut store = self.store();
+            store.data.credential_exchanges.push(exchange.clone());
+            store.save()?;
+        }
+        self.emit(AgentEvent::CredentialOffered { exchange });
+        Ok(())
+    }
+
+    /// Ask for the offered credential, bound to a new key of ours.
+    pub async fn accept_credential_offer(&self, exchange_id: &str) -> Result<CredentialExchange> {
+        let exchange = self.credential_exchange(exchange_id)?;
+        if exchange.state != CredentialExchangeState::OfferReceived {
+            return Err(problem(format!("the exchange is {:?}, not waiting on an offer", exchange.state)));
+        }
+        if exchange.format == CredentialFormat::JsonLd {
+            return self.accept_ld_offer(exchange).await;
+        }
+        let required = exchange.offer.get("binding_required").and_then(Value::as_bool).unwrap_or(false);
+        let method = exchange.offer.pointer("/binding_method/didcomm_signed_attachment");
+        let mut attachments = Vec::new();
+        let mut request = json!({});
+        let mut holder_key = None;
+        if let Some(method) = method {
+            let list = |name: &str| -> Vec<String> {
+                method.get(name).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+            };
+            let nonce = method.get("nonce").and_then(Value::as_str).ok_or_else(|| problem("binding method without nonce"))?;
+            let eddsa = list("algs_supported").iter().any(|a| a == "EdDSA");
+            let by_did = list("did_methods_supported").iter().any(|m| m == "key");
+            let by_jwk = method.get("jwk_supported").and_then(Value::as_bool).unwrap_or(false);
+            if eddsa && (by_did || by_jwk) {
+                let key = Ed25519KeyPair::generate();
+                let (kid, jwk) = if by_did { (Some(did_key_url(&key.public())), None) } else { (None, Some(key.public().to_jwk())) };
+                let mut protected = json!({ "alg": "EdDSA" });
+                match (&kid, &jwk) {
+                    (Some(kid), _) => protected["kid"] = json!(kid),
+                    (_, Some(jwk)) => protected["jwk"] = jwk.clone(),
+                    _ => unreachable!(),
+                }
+                let protected_b64 = b64url_encode(serde_json::to_vec(&protected).unwrap());
+                let payload_b64 = b64url_encode(serde_json::to_vec(&json!({ "nonce": nonce })).unwrap());
+                let signature = b64url_encode(key.sign(format!("{protected_b64}.{payload_b64}").as_bytes()));
+                let binding_id = uuid::Uuid::new_v4().to_string();
+                let mut binding = Attachment::json(binding_id.clone(), Value::Null);
+                binding.data = json!({ "base64": payload_b64, "jws": { "protected": protected_b64, "signature": signature } });
+                attachments.push(binding);
+                request = json!({ "binding_proof": { "didcomm_signed_attachment": { "attachment_id": binding_id } } });
+                holder_key = Some(HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key, created_at: now_seconds() });
+            } else if required {
+                return Err(problem("the issuer requires a key binding this wallet cannot make (it needs EdDSA with did:key or a JWK)"));
+            }
+        } else if required {
+            return Err(problem("binding is required, but the offer has no binding method"));
+        }
+        attachments.insert(0, format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_SD_JWT_REQUEST, request));
+        let mut message = Message::new(ISSUE_CREDENTIAL_REQUEST, json!({})).thid(exchange.thid.clone());
+        message.attachments = Some(attachments);
+
+        let holder_key_id = holder_key.as_ref().map(|k| k.id.clone());
+        if let Some(key) = holder_key {
+            let mut store = self.store();
+            store.data.holder_keys.push(key);
+            store.save()?;
+        }
+        self.send(&exchange.connection_id, message).await?;
+        self.update_credential_exchange(exchange_id, |e| {
+            e.state = CredentialExchangeState::RequestSent;
+            e.holder_key_id = holder_key_id;
+        })
+    }
+
+    pub async fn decline_credential_offer(&self, exchange_id: &str, reason: Option<&str>) -> Result<CredentialExchange> {
+        let exchange = self.credential_exchange(exchange_id)?;
+        let report = v1_problem_report(
+            ISSUE_CREDENTIAL_PROBLEM_REPORT,
+            &exchange.thid,
+            "issuance-abandoned",
+            reason.unwrap_or("The holder declined the offer"),
+        );
+        self.send(&exchange.connection_id, report).await?;
+        self.update_credential_exchange(exchange_id, |e| e.state = CredentialExchangeState::Declined)
+    }
+
+    async fn receive_credential(&self, connection_id: &str, message: &Message) -> Result<()> {
+        let Some(exchange) = self.credential_exchange_by_thread(connection_id, message.thread_id()) else {
+            return Err(problem("a credential for no exchange of ours"));
+        };
+        if exchange.state != CredentialExchangeState::RequestSent {
+            return Err(problem(format!("a credential for an exchange that is {:?}", exchange.state)));
+        }
+        if exchange.format == CredentialFormat::JsonLd {
+            return self.receive_ld_credential(connection_id, message, exchange).await;
+        }
+        let checked = (|| {
+            let attachment = format_attachment(message, FORMAT_SD_JWT_CREDENTIAL).ok_or_else(|| problem("no dc+sd-jwt credential"))?;
+            let compact = attachment_json(attachment)?
+                .get("credential")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .ok_or_else(|| problem("the credential is not a string"))?;
+            if !compact.ends_with('~') {
+                return Err(problem("the credential must be an SD-JWT without a Key Binding JWT"));
+            }
+            let sd_jwt = SdJwt::parse(&compact).map_err(|e| problem(e.to_string()))?;
+            if sd_jwt.jwt.header.get("typ").and_then(Value::as_str) != Some(TYP) {
+                return Err(problem(format!("the SD-JWT VC typ must be '{TYP}'")));
+            }
+            let store = self.store();
+            let vc = sd_jwt.verify(&*store).map_err(|e| problem(e.to_string()))?;
+            let holder = exchange.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
+            check_against_offer(&vc, &exchange.offer, holder)?;
+            Ok(vc)
+        })();
+        let vc = match checked {
+            Ok(vc) => vc,
+            Err(error) => {
+                let reason = error.to_string();
+                self.update_credential_exchange(&exchange.id, |e| {
+                    e.state = CredentialExchangeState::Abandoned;
+                    e.error = Some(reason.clone());
+                })?;
+                let report = v1_problem_report(ISSUE_CREDENTIAL_PROBLEM_REPORT, &exchange.thid, "issuance-abandoned", &reason);
+                self.send(connection_id, report).await?;
+                return Err(error);
+            }
+        };
+        let record = CredentialRecord {
+            id: uuid::Uuid::new_v4().to_string(),
+            connection_id: Some(connection_id.to_string()),
+            exchange_id: Some(exchange.id.clone()),
+            holder_key_id: exchange.holder_key_id.clone(),
+            credential: StoredCredential::SdJwt(vc),
+            received_at: now_seconds(),
+        };
+        self.store_credential(connection_id, &exchange, record).await
+    }
+
+    /// Keep a credential an exchange brought, finish the exchange, and acknowledge it.
+    pub(crate) async fn store_credential(&self, connection_id: &str, exchange: &CredentialExchange, record: CredentialRecord) -> Result<()> {
+        {
+            let mut store = self.store();
+            store.data.credentials.push(record.clone());
+            store.save()?;
+        }
+        self.update_credential_exchange(&exchange.id, |e| {
+            e.state = CredentialExchangeState::Done;
+            e.credential_id = Some(record.id.clone());
+        })?;
+        self.emit(AgentEvent::CredentialReceived { credential: CredentialSummary::from(&record) });
+        let ack = Message::new(ISSUE_CREDENTIAL_ACK, json!({ "status": "OK" })).thid(exchange.thid.clone());
+        self.send(connection_id, ack).await
+    }
+
+    // --- Present Proof 2.0 ----------------------------------------------------------------------------------------
+
+    pub(crate) async fn handle_proof_message(&self, connection_id: &str, message: &Message) -> Result<()> {
+        let exchange = self.store().data.proof_exchanges.iter().find(|e| e.connection_id == connection_id && e.thid == message.thread_id()).cloned();
+        match message.type_.as_str() {
+            PRESENT_PROOF_REQUEST => self.receive_proof_request(connection_id, message).await,
+            PRESENT_PROOF_ACK => {
+                if let Some(exchange) = exchange {
+                    self.update_proof_exchange(&exchange.id, |e| e.state = ProofExchangeState::Done)?;
+                }
+                Ok(())
+            }
+            PRESENT_PROOF_PROBLEM_REPORT => {
+                if let Some(exchange) = exchange {
+                    let reason = problem_report_text(message);
+                    self.update_proof_exchange(&exchange.id, |e| {
+                        e.state = ProofExchangeState::Abandoned;
+                        e.error = Some(reason);
+                    })?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn receive_proof_request(&self, connection_id: &str, message: &Message) -> Result<()> {
+        if format_attachment(message, FORMAT_DCQL_REQUEST).is_none() {
+            if let Some(attachment) = format_attachment(message, FORMAT_PEX_REQUEST) {
+                return self.receive_pex_request(connection_id, message, attachment).await;
+            }
+        }
+        let thid = message.thread_id().to_string();
+        let request = (|| {
+            let attachment = format_attachment(message, FORMAT_DCQL_REQUEST)
+                .ok_or_else(|| problem("no DCQL or Presentation Exchange request: the proof formats this wallet answers"))?;
+            let request = attachment_json(attachment)?;
+            let nonce = request.get("nonce").and_then(Value::as_str).ok_or_else(|| problem("the DCQL request has no nonce"))?;
+            if nonce.is_empty() || !nonce.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c)) {
+                return Err(problem("the DCQL request nonce is not URL safe"));
+            }
+            // The audience binds our presentation to this verifier: it must be the peer of the connection
+            let audience = request.get("audience").and_then(Value::as_str).ok_or_else(|| problem("the DCQL request has no audience"))?;
+            let audience_did = audience.strip_prefix("didcomm:").ok_or_else(|| problem("the DCQL audience must start with 'didcomm:'"))?;
+            let connection = self.connection(connection_id)?;
+            let is_peer = std::iter::once(&connection.their_did).chain(&connection.previous_their_dids).any(|d| same_did(d, did_of(audience_did)));
+            if !is_peer || did_of(audience_did) != audience_did {
+                return Err(problem(format!("the DCQL audience {audience} is not the verifier of this connection")));
+            }
+            DcqlQuery::parse(request.get("dcql_query").unwrap_or(&Value::Null)).map_err(|e| problem(e.to_string()))?;
+            Ok(request)
+        })();
+        let request = match request {
+            Ok(request) => request,
+            Err(error) => {
+                let report = v1_problem_report(PRESENT_PROOF_PROBLEM_REPORT, &thid, "abandoned", &error.to_string());
+                self.send(connection_id, report).await?;
+                return Err(error);
+            }
+        };
+        let exchange = ProofExchange {
+            id: uuid::Uuid::new_v4().to_string(),
+            thid,
+            connection_id: connection_id.to_string(),
+            format: ProofFormat::Dcql,
+            state: ProofExchangeState::RequestReceived,
+            comment: message.body_str("comment").map(str::to_string),
+            request,
+            shared: None,
+            error: None,
+            created_at: now_seconds(),
+        };
+        {
+            let mut store = self.store();
+            store.data.proof_exchanges.push(exchange.clone());
+            store.save()?;
+        }
+        let can_answer = self.proof_request_preview(&exchange.id, &BTreeMap::new()).is_ok();
+        self.emit(AgentEvent::ProofRequested { exchange, can_answer });
+        Ok(())
+    }
+
+    /// Which credential would answer each Credential Query of a proof request, and which claims of it would be
+    /// shared. `chosen` picks a credential (by id) for a query; otherwise the first that answers it.
+    pub fn proof_request_preview(&self, exchange_id: &str, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
+        let exchange = self.proof_exchange(exchange_id)?;
+        if exchange.format == ProofFormat::PresentationExchange {
+            return self.pex_preview(&exchange, chosen);
+        }
+        let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
+        let store = self.store();
+        let records: Vec<(&CredentialRecord, &VerifiedSdJwt)> = sd_jwt_records(&store).collect();
+        let claims: Vec<Value> = records.iter().map(|(_, vc)| Value::Object(vc.claims.clone())).collect();
+        let candidates: Vec<Candidate<'_>> = records
+            .iter()
+            .zip(&claims)
+            .map(|((c, vc), claims)| Candidate {
+                id: &c.id,
+                format: SD_JWT_VC_FORMAT,
+                vct: &vc.vct,
+                claims,
+                holder_bound: c.holder_key_id.is_some() && vc.cnf().is_some(),
+            })
+            .collect();
+        let selection = query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))?;
+        Ok(selection
+            .into_iter()
+            .map(|(query_id, m)| {
+                let ((_, vc), claims) = records.iter().zip(&claims).find(|((c, _), _)| c.id == m.credential_id).unwrap();
+                // What the verifier sees: the claims asked for, and the claims within and above them that a
+                // disclosure reveals
+                let revealed = vc.disclosures_for(&m.disclose);
+                let disclosed = revealed
+                    .into_iter()
+                    .map(|i| vc.disclosure_paths[i].clone())
+                    .map(|path| {
+                        let value = owt_vc::path::select(claims, &path).first().map(|(_, v)| (*v).clone()).unwrap_or(Value::Null);
+                        (path, value)
+                    })
+                    .collect();
+                (
+                    query_id,
+                    SharedCredential { credential_id: m.credential_id, credential_type: vc.vct.clone(), issuer: vc.iss.clone(), disclosed },
+                )
+            })
+            .collect())
+    }
+
+    /// Present the credentials that answer the request (as [`Self::proof_request_preview`] says), each with only
+    /// the claims asked for and a Key Binding JWT for this verifier and nonce.
+    pub async fn accept_proof_request(&self, exchange_id: &str, chosen: &BTreeMap<String, String>) -> Result<ProofExchange> {
+        let exchange = self.proof_exchange(exchange_id)?;
+        if exchange.state != ProofExchangeState::RequestReceived {
+            return Err(problem(format!("the exchange is {:?}, not waiting on a request", exchange.state)));
+        }
+        if exchange.format == ProofFormat::PresentationExchange {
+            return self.accept_pex_request(exchange, chosen).await;
+        }
+        let preview = self.proof_request_preview(exchange_id, chosen)?;
+        let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
+        let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
+        let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
+        let vp_token = {
+            let store = self.store();
+            let records: Vec<(&CredentialRecord, &VerifiedSdJwt)> = sd_jwt_records(&store).collect();
+            let claims: Vec<Value> = records.iter().map(|(_, vc)| Value::Object(vc.claims.clone())).collect();
+            let candidates: Vec<Candidate<'_>> = records
+                .iter()
+                .zip(&claims)
+                .map(|((c, vc), claims)| Candidate {
+                    id: &c.id,
+                    format: SD_JWT_VC_FORMAT,
+                    vct: &vc.vct,
+                    claims,
+                    holder_bound: c.holder_key_id.is_some() && vc.cnf().is_some(),
+                })
+                .collect();
+            let selection = query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))?;
+            let mut vp_token = Map::new();
+            for (query_id, m) in selection {
+                let (record, vc) = records.iter().find(|(c, _)| c.id == m.credential_id).unwrap();
+                let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
+                let key_binding = holder.map(|h| KeyBinding { audience: &audience, nonce: &nonce, key: &h.key });
+                let presentation = vc.present(&m.disclose, key_binding).map_err(|e| problem(e.to_string()))?;
+                vp_token.insert(query_id, json!([presentation]));
+            }
+            vp_token
+        };
+        let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
+        message.attachments =
+            Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
+        self.send(&exchange.connection_id, message).await?;
+        let shared = serde_json::to_value(&preview).unwrap();
+        self.update_proof_exchange(exchange_id, |e| {
+            e.state = ProofExchangeState::PresentationSent;
+            e.shared = Some(shared);
+        })
+    }
+
+    pub async fn decline_proof_request(&self, exchange_id: &str, reason: Option<&str>) -> Result<ProofExchange> {
+        let exchange = self.proof_exchange(exchange_id)?;
+        let report = v1_problem_report(PRESENT_PROOF_PROBLEM_REPORT, &exchange.thid, "abandoned", reason.unwrap_or("The holder declined the request"));
+        self.send(&exchange.connection_id, report).await?;
+        self.update_proof_exchange(exchange_id, |e| e.state = ProofExchangeState::Declined)
+    }
+}
+
+fn problem_report_text(message: &Message) -> String {
+    let description = message.body.get("description");
+    let code = description.and_then(|d| d.get("code")).and_then(Value::as_str).unwrap_or("unknown");
+    let text = description.and_then(|d| d.get("en")).and_then(Value::as_str).or_else(|| message.body_str("comment")).unwrap_or("");
+    format!("{code}: {text}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn vc(claims: Value, sd: Vec<ClaimPath>) -> VerifiedSdJwt {
+        VerifiedSdJwt {
+            compact: String::new(),
+            vct: "v".into(),
+            iss: "did:key:z6Mk".into(),
+            issuer_kid: String::new(),
+            claims: claims.as_object().unwrap().clone(),
+            disclosure_paths: sd,
+        }
+    }
+
+    #[test]
+    fn credential_must_match_offer() {
+        let key = HolderKey { id: "k".into(), kid: Some("did:key:zH#zH".into()), jwk: None, key: Ed25519KeyPair::generate(), created_at: 0 };
+        let offer = json!({ "credential": { "iss": "did:key:z6Mk", "vct": "v", "name": "Ann" }, "selectively_disclosable_claims": [["name"]] });
+        let name = vec![owt_vc::PathElement::Key("name".into())];
+        let good = vc(json!({ "iss": "did:key:z6Mk", "vct": "v", "name": "Ann", "iat": 1, "cnf": { "kid": "did:key:zH#zH" } }), vec![name.clone()]);
+        check_against_offer(&good, &offer, Some(&key)).unwrap();
+
+        let changed = vc(json!({ "iss": "did:key:z6Mk", "vct": "v", "name": "Bob", "cnf": { "kid": "did:key:zH#zH" } }), vec![name.clone()]);
+        assert!(check_against_offer(&changed, &offer, Some(&key)).is_err());
+        let extra = vc(json!({ "iss": "did:key:z6Mk", "vct": "v", "name": "Ann", "age": 3, "cnf": { "kid": "did:key:zH#zH" } }), vec![name.clone()]);
+        assert!(check_against_offer(&extra, &offer, Some(&key)).is_err());
+        let not_sd = vc(json!({ "iss": "did:key:z6Mk", "vct": "v", "name": "Ann", "cnf": { "kid": "did:key:zH#zH" } }), vec![]);
+        assert!(check_against_offer(&not_sd, &offer, Some(&key)).is_err());
+        let other_key = vc(json!({ "iss": "did:key:z6Mk", "vct": "v", "name": "Ann", "cnf": { "kid": "did:key:zX#zX" } }), vec![name]);
+        assert!(check_against_offer(&other_key, &offer, Some(&key)).is_err());
+    }
+}

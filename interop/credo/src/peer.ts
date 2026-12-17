@@ -1,0 +1,402 @@
+// A Credo DIDComm v2 peer for the Rust agent's interop tests.
+//
+// It runs one Credo agent (@credo-ts/node, Askar in memory) that speaks DIDComm v2 over HTTP, and a small
+// JSON control API that the tests call to make the agent create or accept invitations, send messages and
+// report what it received. On start it prints one line of JSON to stdout:
+//   {"ready":true,"control":"http://127.0.0.1:<port>","didcomm":"http://127.0.0.1:<port>"}
+//
+// As issuer and verifier it offers SD-JWT VC credentials (Issue Credential 2.0, signed with a did:key) and asks for
+// DCQL presentations (Present Proof 2.0), issuing and verifying automatically.
+//
+// With `--mediator` it is a mediator instead: WebSocket inbound, Coordinate Mediation 2.0 granted automatically, and
+// forwarded messages queued for Message Pickup 4.0 (and pushed at once to a wallet in live delivery mode).
+//
+// Env: CREDO_LOG=Debug|Info|Warn|Error to see Credo's logs (on stderr).
+import 'reflect-metadata'
+
+import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
+import { createServer as createNetServer } from 'node:net'
+
+import { AskarModule } from '@credo-ts/askar'
+import { Agent, ConsoleLogger, DidsModule, KeyDidResolver, LogLevel, PeerDidResolver } from '@credo-ts/core'
+import * as credoCore from '@credo-ts/core'
+import {
+  DidCommAutoAcceptCredential,
+  DidCommAutoAcceptProof,
+  DidCommBasicMessageEventTypes,
+  DidCommCredentialEventTypes,
+  type DidCommCredentialStateChangedEvent,
+  DidCommCredentialV2Protocol,
+  DidCommDcqlProofFormatService,
+  DidCommDifPresentationExchangeProofFormatService,
+  DidCommJsonLdCredentialFormatService,
+  DidCommProofEventTypes,
+  type DidCommProofStateChangedEvent,
+  DidCommProofV2Protocol,
+  DidCommSdJwtVcCredentialFormatService,
+  type DidCommBasicMessageV2StateChangedEvent,
+  type DidCommBasicMessageStateChangedEvent,
+  DidCommConnectionEventTypes,
+  type DidCommConnectionDidRotatedEvent,
+  DidCommEventTypes,
+  type DidCommMessageProcessingFailedEvent,
+  DidCommHttpOutboundTransport,
+  DidCommMessageForwardingStrategy,
+  DidCommModule,
+  DidCommTrustPingEventTypes,
+  type DidCommTrustPingReceivedEvent,
+  type TrustPingResponseReceivedEvent,
+  DidCommWsOutboundTransport,
+} from '@credo-ts/didcomm'
+import { agentDependencies, DidCommHttpInboundTransport, DidCommWsInboundTransport } from '@credo-ts/node'
+import { askarNodeJS } from '@openwallet-foundation/askar-nodejs'
+
+// Stdout carries only the ready line: everything else that Credo or this script logs goes to stderr
+const printReady = console.log.bind(console)
+console.log = console.error.bind(console)
+console.info = console.error.bind(console)
+console.debug = console.error.bind(console)
+
+async function freePort(): Promise<number> {
+  return new Promise((resolve) => {
+    const server = createNetServer()
+    server.listen(0, '127.0.0.1', () => {
+      const { port } = server.address() as { port: number }
+      server.close(() => resolve(port))
+    })
+  })
+}
+
+const isMediator = process.argv.includes('--mediator')
+const didcommPort = await freePort()
+const didcommEndpoint = `${isMediator ? 'ws' : 'http'}://127.0.0.1:${didcommPort}`
+const logLevel = process.env.CREDO_LOG ? LogLevel[process.env.CREDO_LOG as keyof typeof LogLevel] : LogLevel.Off
+
+const agent = new Agent({
+  config: { logger: new ConsoleLogger(logLevel) },
+  dependencies: agentDependencies,
+  modules: {
+    askar: new AskarModule({
+      askar: askarNodeJS,
+      store: {
+        id: `credo-peer-${crypto.randomUUID()}`,
+        key: 'credo-peer',
+        database: { type: 'sqlite', config: { inMemory: true } },
+      },
+    }),
+    dids: new DidsModule({ resolvers: [new PeerDidResolver(), new KeyDidResolver()] }),
+    didcomm: new DidCommModule({
+      endpoints: [didcommEndpoint],
+      didcommVersions: ['v1', 'v2'],
+      transports: {
+        inbound: [
+          isMediator
+            ? new DidCommWsInboundTransport({ port: didcommPort })
+            : new DidCommHttpInboundTransport({ port: didcommPort }),
+        ],
+        outbound: [new DidCommHttpOutboundTransport(), new DidCommWsOutboundTransport()],
+      },
+      // Out-of-band 2.0 has no handshake: the inviter makes the connection when the first message arrives
+      connections: { autoAcceptConnections: true, autoCreateConnectionOnFirstMessage: true },
+      // Issuer and verifier: SD-JWT VC and W3C JSON-LD credentials (Issue Credential 2.0), DCQL and DIF
+      // Presentation Exchange presentations (Present Proof 2.0)
+      credentials: {
+        autoAcceptCredentials: DidCommAutoAcceptCredential.Always,
+        credentialProtocols: [
+          new DidCommCredentialV2Protocol({
+            credentialFormats: [new DidCommSdJwtVcCredentialFormatService(), new DidCommJsonLdCredentialFormatService()],
+          }),
+        ],
+      },
+      proofs: {
+        autoAcceptProofs: DidCommAutoAcceptProof.Always,
+        proofProtocols: [
+          new DidCommProofV2Protocol({
+            proofFormats: [new DidCommDcqlProofFormatService(), new DidCommDifPresentationExchangeProofFormatService()],
+          }),
+        ],
+      },
+      mediator: isMediator
+        ? {
+            autoAcceptMediationRequests: true,
+            mediationProtocolVersions: ['v2'],
+            messageForwardingStrategy: DidCommMessageForwardingStrategy.QueueAndLiveModeDelivery,
+          }
+        : false,
+    }),
+  },
+})
+await agent.initialize()
+
+// What the agent saw, for the tests to poll
+type Received = { at: string; kind: string; connectionId?: string; [key: string]: unknown }
+const received: Received[] = []
+const note = (entry: Omit<Received, 'at'>) => {
+  received.push({ at: new Date().toISOString(), ...entry } as Received)
+}
+
+agent.events.on<DidCommBasicMessageV2StateChangedEvent>(
+  DidCommBasicMessageEventTypes.DidCommBasicMessageV2StateChanged,
+  ({ payload }) => {
+    if (payload.basicMessageRecord.role !== 'receiver') return
+    note({
+      kind: 'basic-message',
+      version: 'v2',
+      connectionId: payload.basicMessageRecord.connectionId,
+      content: payload.basicMessageRecord.content,
+      id: payload.message.id,
+      threadId: payload.message.threadId,
+    })
+  }
+)
+agent.events.on<DidCommBasicMessageStateChangedEvent>(
+  DidCommBasicMessageEventTypes.DidCommBasicMessageStateChanged,
+  ({ payload }) => {
+    if (payload.basicMessageRecord.role !== 'receiver') return
+    note({
+      kind: 'basic-message',
+      version: 'v1',
+      connectionId: payload.basicMessageRecord.connectionId,
+      content: payload.basicMessageRecord.content,
+      id: payload.message.id,
+    })
+  }
+)
+agent.events.on<DidCommTrustPingReceivedEvent>(DidCommTrustPingEventTypes.DidCommTrustPingReceivedEvent, ({ payload }) =>
+  note({ kind: 'trust-ping', connectionId: payload.connectionRecord?.id, id: payload.message.id })
+)
+agent.events.on<TrustPingResponseReceivedEvent>(
+  DidCommTrustPingEventTypes.DidCommTrustPingResponseReceivedEvent,
+  ({ payload }) =>
+    note({ kind: 'trust-ping-response', connectionId: payload.connectionRecord?.id, threadId: payload.message.threadId })
+)
+agent.events.on<DidCommConnectionDidRotatedEvent>(DidCommConnectionEventTypes.DidCommConnectionDidRotated, ({ payload }) =>
+  note({ kind: 'did-rotated', connectionId: payload.connectionRecord.id })
+)
+agent.events.on<DidCommCredentialStateChangedEvent>(DidCommCredentialEventTypes.DidCommCredentialStateChanged, ({ payload }) =>
+  note({
+    kind: 'credential-state',
+    connectionId: payload.credentialExchangeRecord.connectionId,
+    id: payload.credentialExchangeRecord.id,
+    threadId: payload.credentialExchangeRecord.threadId,
+    state: payload.credentialExchangeRecord.state,
+    errorMessage: payload.credentialExchangeRecord.errorMessage,
+  })
+)
+agent.events.on<DidCommProofStateChangedEvent>(DidCommProofEventTypes.ProofStateChanged, ({ payload }) =>
+  note({
+    kind: 'proof-state',
+    connectionId: payload.proofRecord.connectionId,
+    id: payload.proofRecord.id,
+    threadId: payload.proofRecord.threadId,
+    state: payload.proofRecord.state,
+    isVerified: payload.proofRecord.isVerified,
+    errorMessage: payload.proofRecord.errorMessage,
+  })
+)
+agent.events.on<DidCommMessageProcessingFailedEvent>(DidCommEventTypes.DidCommMessageProcessingFailed, ({ payload }) =>
+  note({ kind: 'processing-failed', error: String((payload as { error?: unknown }).error ?? 'unknown') })
+)
+
+const connectionJson = (c: Awaited<ReturnType<typeof agent.didcomm.connections.getById>>) => ({
+  id: c.id,
+  state: c.state,
+  role: c.role,
+  did: c.did,
+  theirDid: c.theirDid,
+  didcommVersion: c.didcommVersion,
+  outOfBandId: c.outOfBandId,
+  isReady: c.isReady,
+})
+
+type Handler = (body: Record<string, unknown>) => Promise<unknown>
+const routes: Record<string, Handler> = {
+  'GET /info': async () => ({ didcomm: didcommEndpoint }),
+
+  // An out-of-band 2.0 invitation from the Credo agent
+  'POST /invitation': async (body) => {
+    const record = await agent.didcomm.oob.createInvitation({
+      didCommVersion: 'v2',
+      multiUseInvitation: body.reusable === true,
+      goal: typeof body.goal === 'string' ? body.goal : 'Credo interop peer',
+      goalCode: typeof body.goalCode === 'string' ? body.goalCode : undefined,
+    })
+    const invitation = record.outOfBandInvitation.v2Invitation ?? record.outOfBandInvitation
+    return {
+      outOfBandId: record.id,
+      invitation: invitation.toJSON(),
+      url: invitation.toUrl({ domain: 'https://credo.example' }),
+    }
+  },
+
+  // Accept an out-of-band 2.0 invitation from the Rust agent
+  'POST /receive-invitation': async (body) => {
+    const { outOfBandRecord, connectionRecord } = await agent.didcomm.oob.receiveInvitationFromUrl(String(body.url), {
+      label: 'Credo interop peer',
+    })
+    return { outOfBandId: outOfBandRecord.id, connection: connectionRecord ? connectionJson(connectionRecord) : null }
+  },
+
+  'GET /connections': async () => (await agent.didcomm.connections.getAll()).map(connectionJson),
+
+  'POST /basic-message': async (body) => {
+    const record = await agent.didcomm.basicMessages.sendMessage(String(body.connectionId), String(body.content))
+    return { id: record.id, threadId: record.threadId }
+  },
+
+  'POST /ping': async (body) => {
+    const message = await agent.didcomm.connections.sendPing(String(body.connectionId), {
+      responseRequested: body.responseRequested !== false,
+    })
+    return { id: message.id }
+  },
+
+  // Mediator only: its mediation records
+  'GET /mediations': async () => {
+    const { DidCommMediationRepository } = await import('@credo-ts/didcomm')
+    const records = await agent.dependencyManager.resolve(DidCommMediationRepository).getAll(agent.context)
+    return records.map((r) => ({
+      id: r.id,
+      state: r.state,
+      role: r.role,
+      connectionId: r.connectionId,
+      routingDid: r.routingDid,
+      recipientDids: r.recipientDids ?? [],
+    }))
+  },
+
+  // Issuer: a did:key to sign credentials with
+  'POST /issuer-did': async () => {
+    const result = await agent.dids.create({ method: 'key', options: { createKey: { type: { kty: 'OKP', crv: 'Ed25519' } } } })
+    if (!result.didState.did) throw new Error(`could not create a did:key: ${JSON.stringify(result.didState)}`)
+    return { did: result.didState.did }
+  },
+  // Issuer: offer an SD-JWT VC; Credo issues it when the holder asks
+  'POST /offer-credential': async (body) => {
+    const record = await agent.didcomm.credentials.offerCredential({
+      connectionId: String(body.connectionId),
+      protocolVersion: 'v2',
+      comment: body.comment as string | undefined,
+      credentialFormats: {
+        sdJwtVc: {
+          credential: body.credential as never,
+          bindingRequired: body.bindingRequired !== false,
+          selectivelyDisclosableClaims: body.selectivelyDisclosableClaims as never,
+          didCommSignedAttachmentBinding: (body.binding as never) ?? {},
+        },
+      },
+    })
+    return { id: record.id, threadId: record.threadId }
+  },
+  // Issuer: offer a W3C JSON-LD credential, signed with `proofType` when the holder asks
+  'POST /offer-ld-credential': async (body) => {
+    const record = await agent.didcomm.credentials.offerCredential({
+      connectionId: String(body.connectionId),
+      protocolVersion: 'v2',
+      comment: body.comment as string | undefined,
+      credentialFormats: {
+        jsonld: {
+          credential: body.credential as never,
+          options: { proofType: String(body.proofType ?? 'Ed25519Signature2018'), proofPurpose: 'assertionMethod' },
+        },
+      },
+    })
+    return { id: record.id, threadId: record.threadId }
+  },
+  // Whether this Credo signs Ed25519Signature2020 with a did:key (credo-ts PR 3456, not in the pinned alpha)
+  'GET /features': async () => ({ didKeyEd25519Signature2020: 'getKeyDidVerificationMethodOfType' in credoCore }),
+  'GET /credentials': async () =>
+    (await agent.w3cCredentials.getAll()).map((r) => ({ id: r.id, credential: r.firstCredential.jsonCredential })),
+  'GET /credential-exchanges': async () =>
+    (await agent.didcomm.credentials.getAll()).map((r) => ({
+      id: r.id,
+      threadId: r.threadId,
+      connectionId: r.connectionId,
+      state: r.state,
+      errorMessage: r.errorMessage,
+    })),
+  // Verifier: ask for a DCQL presentation; Credo verifies it when it comes
+  'POST /request-proof': async (body) => {
+    const record = await agent.didcomm.proofs.requestProof({
+      connectionId: String(body.connectionId),
+      protocolVersion: 'v2',
+      comment: body.comment as string | undefined,
+      proofFormats: { dcql: { dcqlQuery: body.dcqlQuery as never } },
+    })
+    return { id: record.id, threadId: record.threadId }
+  },
+  // Verifier: ask for a DIF Presentation Exchange presentation (JSON-LD); Credo verifies it when it comes
+  'POST /request-pex-proof': async (body) => {
+    const record = await agent.didcomm.proofs.requestProof({
+      connectionId: String(body.connectionId),
+      protocolVersion: 'v2',
+      comment: body.comment as string | undefined,
+      proofFormats: {
+        presentationExchange: {
+          presentationDefinition: body.presentationDefinition as never,
+          options: { challenge: body.challenge as string | undefined, domain: body.domain as string | undefined },
+        },
+      },
+    })
+    return { id: record.id, threadId: record.threadId }
+  },
+  'GET /proof-exchanges': async () =>
+    Promise.all(
+      (await agent.didcomm.proofs.getAll()).map(async (r) => ({
+        id: r.id,
+        threadId: r.threadId,
+        connectionId: r.connectionId,
+        state: r.state,
+        isVerified: r.isVerified,
+        errorMessage: r.errorMessage,
+        presentation:
+          r.state === 'done' || r.state === 'presentation-received'
+            ? await agent.didcomm.proofs.getFormatData(r.id).then((d) => d.presentation ?? null).catch(() => null)
+            : null,
+      }))
+    ),
+
+  'GET /received': async () => received,
+  'POST /reset': async () => {
+    received.length = 0
+    return {}
+  },
+}
+
+async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
+  const chunks: Buffer[] = []
+  for await (const chunk of req) chunks.push(chunk as Buffer)
+  const text = Buffer.concat(chunks).toString('utf8')
+  return text ? (JSON.parse(text) as Record<string, unknown>) : {}
+}
+
+function send(res: ServerResponse, status: number, body: unknown) {
+  res.writeHead(status, { 'content-type': 'application/json' })
+  res.end(JSON.stringify(body))
+}
+
+const control = createHttpServer(async (req, res) => {
+  const route = routes[`${req.method} ${req.url?.split('?')[0]}`]
+  if (!route) return send(res, 404, { error: `no route ${req.method} ${req.url}` })
+  try {
+    send(res, 200, await route(await readJson(req)))
+  } catch (error) {
+    console.error('control request failed', error)
+    send(res, 500, { error: error instanceof Error ? `${error.message}\n${error.stack}` : String(error) })
+  }
+})
+const controlPort = await freePort()
+control.listen(controlPort, '127.0.0.1', () => {
+  printReady(JSON.stringify({ ready: true, control: `http://127.0.0.1:${controlPort}`, didcomm: didcommEndpoint }))
+})
+
+const shutdown = async () => {
+  control.close()
+  await agent.shutdown().catch(() => undefined)
+  process.exit(0)
+}
+process.on('SIGTERM', shutdown)
+process.on('SIGINT', shutdown)
+// Stop when the test that started us goes away
+process.stdin.on('end', shutdown)
+process.stdin.resume()

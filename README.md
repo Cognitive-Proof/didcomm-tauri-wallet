@@ -1,0 +1,163 @@
+# Open Wallet Tauri
+
+A DIDComm v2 wallet agent in pure Rust, meant to sit behind a Tauri app. No AnonCreds. No UI yet: a command
+line wallet (`owt`) stands in for one.
+
+It is tested for interop against [Credo](https://github.com/openwallet-foundation/credo-ts) 0.8
+(`@credo-ts/node`), the DIDComm stack under Bifold, at the versions Bifold pins.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `crates/owt-didcomm` | DIDComm v2 without I/O: messages, JWE authcrypt (`ECDH-1PU+A256KW`, `A256CBC-HS512`) and anoncrypt (`ECDH-ES+A256KW`; `A256CBC-HS512`, `A256GCM`, `XC20P`), JWS (EdDSA), forward wrapping, `from_prior`, did:peer:4, did:peer:2, did:key |
+| `crates/owt-vc` | Credentials without I/O: SD-JWT VC (`dc+sd-jwt`) verification, selective presentation with a Key Binding JWT, DCQL matching; W3C JSON-LD credentials with Linked Data Proofs (Ed25519Signature2018/2020 over our own JSON-LD expansion and RDFC-1.0 canonicalization, in safe mode, with Credo's bundled contexts), signed presentations, DIF Presentation Exchange matching |
+| `crates/owt-agent` | The agent: wallet store (encrypted at rest, key in the OS keychain or behind a passphrase), connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP transport, events. Also the `owt` CLI |
+| `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers, proof requests, credentials, wallet-file security |
+| `interop/credo` | A Credo peer (also an issuer, verifier or mediator) with a JSON control API that the interop tests drive |
+
+## What works with Credo
+
+The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these against a live Credo agent:
+
+- Rust accepts a Credo out-of-band 2.0 invitation; its first message (a trust ping with the invitation as `pthid`)
+  makes the connection on Credo's side
+- Credo accepts a Rust invitation; Credo's first message makes the connection on the Rust side
+- Basic messages and trust pings both ways
+- Credo's DID rotation on a reusable invitation (`from_prior`), which the Rust side verifies and follows
+- Discover Features 2.0
+- A wallet with no endpoint of its own: Credo answers on the same HTTP exchange (`return_route: all`)
+- A Credo mediator (`peer.ts --mediator`): Coordinate Mediation 2.0 grant and keylist updates; our DIDs name its
+  routing DID as their endpoint, and Credo peers forward through it
+  - Message Pickup 4.0 by polling (status-request, delivery-request, messages-received)
+  - Live delivery: the mediator pushes messages over our WebSocket (reopened, with backoff, if it drops)
+  - As invitee and as inviter, with the Rust wallet not listening at all
+  - Moving existing connections onto a mediator, first or replacement: we rotate our DID (`from_prior`), Credo
+    follows, and the DIDs left behind come off the old mediator's keylist once it is drained
+  - Keylist query, and keylist removal when a connection is deleted
+- Credentials, as holder (Credo issues and verifies):
+  - Issue Credential 2.0 with SD-JWT VC (`dc+sd-jwt`, Aries RFC 0884): the credential is checked against the offer
+    (claims, promised selective disclosability, issuer signature by an `assertionMethod` key) and bound to a fresh
+    did:key per credential (`didcomm_signed_attachment` binding proof)
+  - Present Proof 2.0 with DCQL: only the claims asked for are disclosed, with a Key Binding JWT for the verifier's
+    `audience` (checked to be the connection's peer) and nonce; Credo verifies it
+  - Issue Credential 2.0 with W3C JSON-LD (`aries/ld-proof-vc-detail@v1.0`, Aries RFC 0593), signed by Credo with
+    Ed25519Signature2018: checked to be the credential requested, signed as agreed by its issuer's `assertionMethod`
+    key. Either Credo offers (a credential with no subject: a bearer credential), or we propose one naming a fresh
+    did:key of ours as `credentialSubject.id` and take the offer when it is what we proposed
+  - Present Proof 2.0 with DIF Presentation Exchange (`dif/presentation-exchange/*@v1.0`): fields, filters,
+    `is_holder`, submission requirements; one JSON-LD presentation, signed by the credentials' subject for the
+    verifier's challenge and domain, with the `presentation_submission` in it; Credo verifies it
+  - Declining an offer or a request it cannot (or won't) answer
+
+Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over
+`crates/owt-vc/tests/jsonld_fixtures.json`, including the documents both must refuse.
+
+## Run
+
+```bash
+cargo test                                   # unit tests (incl. RFC 7518 vectors) + Credo interop
+(cd interop/credo && npm install)            # once, for the interop tests (Node 22+)
+OWT_REQUIRE_INTEROP=1 cargo test             # fail instead of skip when Credo isn't installed
+CREDO_LOG=Debug cargo test --test credo_interop -- --nocapture   # with Credo's logs
+```
+
+The CLI wallet:
+
+```bash
+cargo run --bin owt -- --data wallet.owt.json --port 7070
+> invite Alice's wallet
+> accept https://…?_oob=…
+> connections
+> send 8f8c hello
+```
+
+`--endpoint` sets the URL peers reach you at when that differs from the bind address.
+
+Through a mediator, with no listener (what a phone or a desktop behind NAT would do):
+
+```bash
+cargo run --bin owt -- --data wallet.owt.json --no-listen --mediator 'https://mediator…?_oob=…'
+> live                       # or `pickup` now and then
+> accept https://…?_oob=…
+```
+
+Credentials: offers and proof requests wait for you.
+
+```bash
+> offers                     # credential offers
+> accept-offer c8cd
+> propose 8f8c identity.json # or ask for a JSON-LD credential about a new did:key of ours
+> credentials
+> show af59                  # the credential as issued
+> proofs                     # proof requests
+> preview 8470               # what answering would share
+> present 8470               # or: present 8470 identity=af59, decline-proof 8470
+```
+
+The mediation is saved in the wallet file, so `--mediator` is needed once; live delivery restarts on its own.
+
+### The wallet file
+
+The wallet file is encrypted (XChaCha20-Poly1305) with a random wallet key: all of it, since connections, messages
+and credentials are personal data as much as the keys are. The key is in the OS keychain (macOS/iOS Keychain,
+Windows Credential Manager, the Secret Service on Linux) under `org.openwallet.owt`, or wrapped with a passphrase
+(Argon2id, 64 MiB), or both:
+
+```bash
+cargo run --bin owt -- --data wallet.owt.json              # keychain (a new wallet's key goes there)
+cargo run --bin owt -- --data wallet.owt.json --passphrase # asks; a new wallet made this way has no keychain entry
+OWT_PASSPHRASE=… cargo run --bin owt -- --data wallet.owt.json --passphrase-env OWT_PASSPHRASE
+> security                   # how the file opens
+> passphrase                 # add or change a passphrase: the way in on another machine, or from a backup
+> keychain remove            # passphrase only from now on (`keychain` puts it back)
+```
+
+A keychain-only wallet opens on this machine (and this user account) only: copy the file elsewhere and it needs the
+passphrase. A plaintext wallet from an earlier version is encrypted the first time it opens; backups of the old file
+still hold its keys. Apps can keep the wallet key elsewhere (a mobile keystore, Stronghold) with their own
+`vault::KeyStore`.
+
+### The desktop app
+
+```bash
+cargo install tauri-cli --version "^2"      # once
+cd apps/wallet/src-tauri && cargo tauri dev  # or: cargo run -p owt-wallet
+```
+
+The wallet file lives in the app data folder (`~/Library/Application Support/org.openwallet.owt/wallet.owt` on
+macOS); `OWT_WALLET=path` uses another one. It opens from the keychain on its own, or asks for the passphrase.
+Without a mediator (Settings) the app is reachable only if it listens itself, for local testing:
+`OWT_BIND=127.0.0.1:7070`. `OWT_LOG=debug` for logs. `cargo tauri build` makes the installer.
+
+`cargo test -p owt-wallet` drives the app's commands (Tauri's mock runtime, the same IPC the UI uses) against a
+Credo peer: unlock, connect, chat, accept a JSON-LD credential, answer a Presentation Exchange request, and checks
+the file on disk is encrypted. It skips when the Credo peer isn't installed.
+
+## Not yet
+
+- **Acting as a mediator** ourselves (we are a mediation client only). More than one mediator at a time.
+- **Reusable invitations** don't move to a new mediator: their DID is in the invitation, so it stays registered at
+  the mediator it names (kept as a retired mediator, still picked up from).
+- **More credential formats**: Data Integrity (`DataIntegrityProof` cryptosuites such as `eddsa-rdfc-2022`), BBS+
+  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc. Issuers signing with P-256/ES256 or naming themselves by X.509
+  (`x5c`) or did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists
+  (revocation) are not checked.
+- **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
+  don't use them). Contexts outside Credo's bundled set are fetched once over https and kept in the wallet; a
+  credential naming one we can't fetch is refused. Credo 0.8 alpha signs Ed25519Signature2020 only with DIDs
+  whose documents state Ed25519VerificationKey2020 keys, not with a did:key; the fix
+  ([credo-ts#3456](https://github.com/digital-credential-frameworks/credo-ts/pull/3456)) passes our interop test,
+  which skips until the pinned Credo has it.
+- **Presentation Exchange**: JSONPath beyond `$.a`, `$['a']`, `[n]`, `[*]`, `..a` (no filter expressions); JSON
+  Schema filters beyond the common keywords; `limit_disclosure: required` (LDP credentials can't disclose
+  selectively) and frames. One presentation per request, so credentials bound to different keys can't be shared
+  together.
+- **Credential roles**: we are a holder only, not an issuer or a verifier. Proposals for SD-JWT VC.
+- **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but
+  the process holds them); no hardware-backed keys (Secure Enclave, StrongBox, TPM), whose curves DIDComm doesn't
+  use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
+- **Curves**: X25519/Ed25519 only, no P-256/P-384 (Credo uses X25519 by default).
+- **DID methods**: did:peer:2/4 and did:key only, no did:web or did:webvh.
+- Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
+- The Tauri shell and UI.

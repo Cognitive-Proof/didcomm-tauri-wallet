@@ -1,0 +1,28 @@
+{
+  "name": "owt-credo-interop",
+  "private": true,
+  "description": "A Credo (@credo-ts/node) DIDComm v2 peer that the Rust agent's interop tests drive over a small JSON control API",
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "peer": "tsx src/peer.ts"
+  },
+  "dependencies": {
+    "@credo-ts/askar": "0.8.0-alpha-20261203095846",
+    "@credo-ts/core": "0.8.0-alpha-20261203095846",
+    "@credo-ts/didcomm": "0.8.0-alpha-20261203095846",
+    "@credo-ts/node": "0.8.0-alpha-20261203095846",
+    "@openwallet-foundation/askar-nodejs": "0.6.1",
+    "reflect-metadata": "0.2.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.0",
+    "tsx": "^4.20.0",
+    "typescript": "^5.9.0"
+  },
+  "overrides": {
+    "@credo-ts/core": "$@credo-ts/core",
+    "@credo-ts/didcomm": "$@credo-ts/didcomm",
+    "@openwallet-foundation/askar-shared": "0.6.1"
+  }
+}

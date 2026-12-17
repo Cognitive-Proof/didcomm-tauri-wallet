@@ -1,0 +1,7 @@
+/target
+node_modules/
+*.owt.json
+*.owt
+.DS_Store
+.env
+apps/wallet/src-tauri/gen/schemas/

@@ -1,0 +1,339 @@
+//! Open Wallet: a Tauri window over [`owt_agent::Agent`].
+//!
+//! The wallet file is `wallet.owt` in the app's data folder, encrypted; the window opens it with the OS keychain or,
+//! for a wallet that only has one, its passphrase (`open_wallet`). Agent events reach the window as `agent-event`.
+//!
+//! The app doesn't listen for DIDComm messages (a desktop is usually behind NAT): peers reach it through a mediator.
+//! For local testing, `OWT_BIND=127.0.0.1:7070` opens an HTTP endpoint instead.
+
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+
+use owt_agent::{
+    Agent, AgentConfig, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Invitation, Mediation,
+    Migration, ProofExchange, SharedCredential, SlotKind, Unlock,
+};
+use serde::Serialize;
+use serde_json::Value;
+use tauri::{AppHandle, Builder, Emitter, Manager, Runtime, State};
+use tokio::sync::RwLock;
+
+type CmdResult<T> = Result<T, String>;
+
+struct Wallet {
+    path: PathBuf,
+    agent: RwLock<Option<Agent>>,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+async fn agent(wallet: &State<'_, Wallet>) -> CmdResult<Agent> {
+    wallet.agent.read().await.clone().ok_or_else(|| "the wallet is locked".to_string())
+}
+
+#[derive(Serialize)]
+struct Status {
+    /// Whether the wallet is open.
+    open: bool,
+    /// Whether a wallet file exists yet (when locked: open it, or make a new one).
+    exists: bool,
+    path: String,
+    unlock_methods: Vec<SlotKind>,
+    mediation: Option<Mediation>,
+    endpoint: Option<String>,
+    /// Opening found a plaintext wallet from an earlier version and encrypted it.
+    migrated: bool,
+}
+
+async fn status_of(wallet: &Wallet) -> Status {
+    let agent = wallet.agent.read().await.clone();
+    Status {
+        open: agent.is_some(),
+        exists: wallet.path.exists(),
+        path: wallet.path.display().to_string(),
+        unlock_methods: agent.as_ref().map(Agent::unlock_methods).unwrap_or_default(),
+        mediation: agent.as_ref().and_then(Agent::mediation),
+        endpoint: agent.as_ref().and_then(Agent::endpoint),
+        migrated: agent.as_ref().is_some_and(Agent::migrated_from_plaintext),
+    }
+}
+
+#[tauri::command]
+async fn status(wallet: State<'_, Wallet>) -> CmdResult<Status> {
+    Ok(status_of(&wallet).await)
+}
+
+/// Opens the wallet: from the keychain without a passphrase, else with it. A new wallet's key goes to the keychain,
+/// or, given a passphrase, behind it only.
+#[tauri::command]
+async fn open_wallet<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, passphrase: Option<String>) -> CmdResult<Status> {
+    let mut slot = wallet.agent.write().await;
+    if slot.is_none() {
+        let unlock = match passphrase {
+            Some(p) if !p.is_empty() => Unlock::passphrase(p),
+            _ => Unlock::os_keychain(),
+        };
+        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), ..Default::default() };
+        // Argon2id and the keychain block: off the async workers
+        let agent = tokio::task::spawn_blocking(move || Agent::open(config)).await.map_err(err)?.map_err(err)?;
+        start(&app, &agent).await;
+        *slot = Some(agent);
+    }
+    drop(slot);
+    Ok(status_of(&wallet).await)
+}
+
+/// Forwards events to the window and brings the transports up.
+async fn start<R: Runtime>(app: &AppHandle<R>, agent: &Agent) {
+    let mut events = agent.subscribe();
+    let window = app.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            match events.recv().await {
+                Ok(event) => {
+                    let _ = window.emit("agent-event", &event);
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(_) => break,
+            }
+        }
+    });
+    if let Ok(bind) = std::env::var("OWT_BIND") {
+        match bind.parse() {
+            Ok(addr) => {
+                if let Err(e) = agent.start_http_inbound(addr).await {
+                    tracing::warn!("OWT_BIND {bind}: {e}");
+                }
+            }
+            Err(e) => tracing::warn!("OWT_BIND {bind}: {e}"),
+        }
+    }
+    if agent.mediation().is_some_and(|m| m.live_delivery) {
+        let agent = agent.clone();
+        tauri::async_runtime::spawn(async move {
+            if let Err(e) = agent.start_live_delivery().await {
+                tracing::warn!("live delivery: {e}");
+            }
+        });
+    }
+}
+
+// Security of the wallet file
+
+#[tauri::command]
+async fn set_passphrase(wallet: State<'_, Wallet>, passphrase: String) -> CmdResult<Vec<SlotKind>> {
+    if passphrase.chars().count() < 8 {
+        return Err("use at least 8 characters".into());
+    }
+    let agent = agent(&wallet).await?;
+    tokio::task::spawn_blocking(move || {
+        agent.add_unlock(&Unlock::passphrase(passphrase))?;
+        Ok(agent.unlock_methods())
+    })
+    .await
+    .map_err(err)?
+    .map_err(|e: owt_agent::AgentError| e.to_string())
+}
+
+#[tauri::command]
+async fn use_keychain(wallet: State<'_, Wallet>, on: bool) -> CmdResult<Vec<SlotKind>> {
+    let agent = agent(&wallet).await?;
+    tokio::task::spawn_blocking(move || {
+        if on {
+            agent.add_unlock(&Unlock::os_keychain())?;
+        } else {
+            agent.remove_unlock(SlotKind::Keychain)?;
+        }
+        Ok(agent.unlock_methods())
+    })
+    .await
+    .map_err(err)?
+    .map_err(|e: owt_agent::AgentError| e.to_string())
+}
+
+#[tauri::command]
+async fn remove_passphrase(wallet: State<'_, Wallet>) -> CmdResult<Vec<SlotKind>> {
+    let agent = agent(&wallet).await?;
+    agent.remove_unlock(SlotKind::Passphrase).map_err(err)?;
+    Ok(agent.unlock_methods())
+}
+
+// Connections and messages
+
+#[tauri::command]
+async fn connections(wallet: State<'_, Wallet>) -> CmdResult<Vec<Connection>> {
+    Ok(agent(&wallet).await?.connections())
+}
+
+#[tauri::command]
+async fn create_invitation(wallet: State<'_, Wallet>, goal: Option<String>, reusable: bool) -> CmdResult<Invitation> {
+    agent(&wallet).await?.create_invitation(goal.as_deref().filter(|g| !g.is_empty()), None, reusable).await.map_err(err)
+}
+
+#[tauri::command]
+async fn accept_invitation(wallet: State<'_, Wallet>, invitation: String) -> CmdResult<Connection> {
+    agent(&wallet).await?.accept_invitation(invitation.trim()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn delete_connection(wallet: State<'_, Wallet>, connection_id: String) -> CmdResult<()> {
+    agent(&wallet).await?.delete_connection(&connection_id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn messages(wallet: State<'_, Wallet>, connection_id: Option<String>) -> CmdResult<Vec<BasicMessageRecord>> {
+    Ok(agent(&wallet).await?.basic_messages(connection_id.as_deref()))
+}
+
+#[tauri::command]
+async fn send_message(wallet: State<'_, Wallet>, connection_id: String, content: String) -> CmdResult<BasicMessageRecord> {
+    agent(&wallet).await?.send_basic_message(&connection_id, &content).await.map_err(err)
+}
+
+#[tauri::command]
+async fn ping(wallet: State<'_, Wallet>, connection_id: String) -> CmdResult<()> {
+    agent(&wallet).await?.send_ping(&connection_id).await.map(|_| ()).map_err(err)
+}
+
+// Mediator
+
+#[tauri::command]
+async fn connect_mediator(wallet: State<'_, Wallet>, invitation: String) -> CmdResult<Migration> {
+    let agent = agent(&wallet).await?;
+    let (_, migration) = agent.connect_mediator(invitation.trim()).await.map_err(err)?;
+    if let Err(e) = agent.start_live_delivery().await {
+        tracing::warn!("live delivery: {e}");
+    }
+    Ok(migration)
+}
+
+#[tauri::command]
+async fn pickup(wallet: State<'_, Wallet>) -> CmdResult<usize> {
+    agent(&wallet).await?.pickup().await.map_err(err)
+}
+
+#[tauri::command]
+async fn set_live_delivery(wallet: State<'_, Wallet>, on: bool) -> CmdResult<()> {
+    let agent = agent(&wallet).await?;
+    if on { agent.start_live_delivery().await } else { agent.stop_live_delivery().await }.map_err(err)
+}
+
+// Credentials
+
+#[tauri::command]
+async fn credentials(wallet: State<'_, Wallet>) -> CmdResult<Vec<CredentialSummary>> {
+    Ok(agent(&wallet).await?.credentials())
+}
+
+/// A credential as issued: the JSON-LD document, or the SD-JWT.
+#[tauri::command]
+async fn credential_detail(wallet: State<'_, Wallet>, id: String) -> CmdResult<Value> {
+    let agent = agent(&wallet).await?;
+    match agent.credential_document(&id) {
+        Ok(document) => Ok(document),
+        Err(_) => agent.credential_sd_jwt(&id).map(Value::String).map_err(err),
+    }
+}
+
+#[tauri::command]
+async fn delete_credential(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.delete_credential(&id).map_err(err)
+}
+
+#[tauri::command]
+async fn credential_exchanges(wallet: State<'_, Wallet>) -> CmdResult<Vec<CredentialExchange>> {
+    Ok(agent(&wallet).await?.credential_exchanges())
+}
+
+#[tauri::command]
+async fn accept_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<CredentialExchange> {
+    agent(&wallet).await?.accept_credential_offer(&id).await.map_err(err)
+}
+
+#[tauri::command]
+async fn decline_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.decline_credential_offer(&id, None).await.map(|_| ()).map_err(err)
+}
+
+#[tauri::command]
+async fn proof_exchanges(wallet: State<'_, Wallet>) -> CmdResult<Vec<ProofExchange>> {
+    Ok(agent(&wallet).await?.proof_exchanges())
+}
+
+/// What answering a proof request would share, per query (credential chosen per query, or the first that fits).
+#[tauri::command]
+async fn proof_preview(
+    wallet: State<'_, Wallet>,
+    id: String,
+    chosen: Option<BTreeMap<String, String>>,
+) -> CmdResult<BTreeMap<String, SharedCredential>> {
+    agent(&wallet).await?.proof_request_preview(&id, &chosen.unwrap_or_default()).map_err(err)
+}
+
+#[tauri::command]
+async fn present_proof(
+    wallet: State<'_, Wallet>,
+    id: String,
+    chosen: Option<BTreeMap<String, String>>,
+) -> CmdResult<ProofExchange> {
+    agent(&wallet).await?.accept_proof_request(&id, &chosen.unwrap_or_default()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn decline_proof(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.decline_proof_request(&id, None).await.map(|_| ()).map_err(err)
+}
+
+/// The app's state and commands on a builder: the real app's, or a test's on the mock runtime. The wallet file is
+/// `wallet` if given, else `OWT_WALLET`, else `wallet.owt` in the app's data folder.
+pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builder<R> {
+    let builder = match wallet.or_else(|| std::env::var_os("OWT_WALLET").map(PathBuf::from)) {
+        Some(path) => builder.manage(Wallet { path, agent: RwLock::new(None) }),
+        None => builder.setup(|app| {
+            let dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&dir)?;
+            app.manage(Wallet { path: dir.join("wallet.owt"), agent: RwLock::new(None) });
+            Ok(())
+        }),
+    };
+    builder
+        .invoke_handler(tauri::generate_handler![
+            status,
+            open_wallet,
+            set_passphrase,
+            use_keychain,
+            remove_passphrase,
+            connections,
+            create_invitation,
+            accept_invitation,
+            delete_connection,
+            messages,
+            send_message,
+            ping,
+            connect_mediator,
+            pickup,
+            set_live_delivery,
+            credentials,
+            credential_detail,
+            delete_credential,
+            credential_exchanges,
+            accept_offer,
+            decline_offer,
+            proof_exchanges,
+            proof_preview,
+            present_proof,
+            decline_proof,
+        ])
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("OWT_LOG").unwrap_or_else(|_| "warn".into()))
+        .init();
+    setup(tauri::Builder::default(), None)
+        .run(tauri::generate_context!())
+        .expect("error while running Open Wallet");
+}

@@ -1,0 +1,23 @@
+{
+  "https://w3id.org/security/v1": "w3id_org_security_v1.json",
+  "https://w3id.org/security/v2": "w3id_org_security_v2.json",
+  "https://w3id.org/security/suites/x25519-2019/v1": "w3id_org_security_suites_x25519_2019_v1.json",
+  "https://w3id.org/security/suites/ed25519-2018/v1": "w3id_org_security_suites_ed25519_2018_v1.json",
+  "https://w3id.org/security/suites/ed25519-2020/v1": "w3id_org_security_suites_ed25519_2020_v1.json",
+  "https://w3id.org/security/suites/secp256k1-2019/v1": "w3id_org_security_suites_secp256k1_2019_v1.json",
+  "https://w3id.org/security/multikey/v1": "w3id_org_security_multikey_v1.json",
+  "https://w3id.org/security/jwk/v1": "w3id_org_security_jwk_v1.json",
+  "https://www.w3.org/2018/credentials/v1": "www_w3_org_2018_credentials_v1.json",
+  "https://www.w3.org/ns/credentials/v2": "www_w3_org_ns_credentials_v2.json",
+  "https://www.w3.org/ns/cid/v1": "www_w3_org_ns_cid_v1.json",
+  "https://w3id.org/did/v1": "w3id_org_did_v1.json",
+  "https://www.w3.org/ns/did/v1": "w3id_org_did_v1.json",
+  "https://w3.org/ns/did/v1": "w3id_org_did_v1.json",
+  "https://www.w3.org/ns/odrl.jsonld": "www_w3_org_ns_odrl_jsonld.json",
+  "http://schema.org/": "schema_org.json",
+  "https://identity.foundation/presentation-exchange/submission/v1": "identity_foundation_presentation_exchange_submission_v1.json",
+  "https://purl.imsglobal.org/spec/ob/v3p0/context.json": "purl_imsglobal_org_spec_ob_v3p0_context_json.json",
+  "https://w3c-ccg.github.io/vc-status-rl-2020/contexts/vc-revocation-list-2020/v1.jsonld": "w3c_ccg_github_io_vc_status_rl_2020_contexts_vc_revocation_list_2020_v1_jsonld.json",
+  "https://w3id.org/security/data-integrity/v2": "w3id_org_security_data_integrity_v2.json",
+  "https://identity.foundation/linked-vp/contexts/v1": "identity_foundation_linked_vp_contexts_v1.json"
+}

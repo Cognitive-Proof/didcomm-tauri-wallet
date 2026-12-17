@@ -1,0 +1,884 @@
+//! Interop with Credo (@credo-ts/node 0.8, the DIDComm stack under Bifold) over DIDComm v2.
+//!
+//! Each test starts `interop/credo/src/peer.ts`, a Credo agent with a JSON control API, and runs this crate's
+//! agent against it. Needs Node 22+ and `npm install` in `interop/credo`; without them the tests are skipped,
+//! unless OWT_REQUIRE_INTEROP=1 makes that a failure.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+
+use owt_agent::{Agent, AgentConfig, AgentEvent, ConnectionRole, ConnectionState};
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::broadcast;
+
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Credo {
+    _child: Child,
+    control: String,
+    http: reqwest::Client,
+}
+
+impl Credo {
+    async fn start() -> Option<Self> {
+        Self::start_with(&[]).await
+    }
+
+    /// A Credo mediator: WebSocket inbound, Coordinate Mediation 2.0, Message Pickup 4.0.
+    async fn start_mediator() -> Option<Self> {
+        Self::start_with(&["--mediator"]).await
+    }
+
+    async fn start_with(args: &[&str]) -> Option<Self> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../interop/credo");
+        let tsx = dir.join("node_modules/.bin/tsx");
+        if !tsx.exists() {
+            if std::env::var("OWT_REQUIRE_INTEROP").as_deref() == Ok("1") {
+                panic!("interop/credo is not installed: run npm install there");
+            }
+            eprintln!("SKIPPED: run `npm install` in interop/credo to test against Credo");
+            return None;
+        }
+        let mut child = Command::new(tsx)
+            .arg("src/peer.ts")
+            .args(args)
+            .current_dir(&dir)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(if std::env::var("CREDO_LOG").is_ok() { Stdio::inherit() } else { Stdio::null() })
+            .kill_on_drop(true)
+            .spawn()
+            .expect("start the Credo peer");
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let ready = tokio::time::timeout(Duration::from_secs(60), async {
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                    if v["ready"] == json!(true) {
+                        return v;
+                    }
+                }
+            }
+            panic!("the Credo peer exited before it was ready");
+        })
+        .await
+        .expect("the Credo peer did not start in time");
+        Some(Self { _child: child, control: ready["control"].as_str().unwrap().to_string(), http: reqwest::Client::new() })
+    }
+
+    async fn call(&self, method: &str, path: &str, body: Value) -> Value {
+        let url = format!("{}{path}", self.control);
+        let request = if method == "GET" { self.http.get(url) } else { self.http.post(url).json(&body) };
+        let response = request.send().await.expect("call the Credo peer");
+        let status = response.status();
+        let value: Value = response.json().await.unwrap();
+        assert!(status.is_success(), "Credo {method} {path} failed: {}", value["error"].as_str().unwrap_or_default());
+        value
+    }
+
+    async fn connections(&self) -> Vec<Value> {
+        self.call("GET", "/connections", json!({})).await.as_array().unwrap().clone()
+    }
+
+    /// Wait until Credo has a v2 connection whose theirDid satisfies `their_did`.
+    async fn wait_for_connection(&self, their_did: impl Fn(&str) -> bool) -> Value {
+        poll(|| async {
+            self.connections()
+                .await
+                .into_iter()
+                .find(|c| c["didcommVersion"] == "v2" && c["theirDid"].as_str().is_some_and(&their_did))
+        })
+        .await
+        .expect("Credo made no connection")
+    }
+
+    /// Fail if Credo could not process anything we sent.
+    async fn assert_no_failures(&self) {
+        let received = self.call("GET", "/received", json!({})).await;
+        let failures: Vec<&Value> = received.as_array().unwrap().iter().filter(|r| r["kind"] == "processing-failed").collect();
+        assert!(failures.is_empty(), "Credo failed to process messages: {failures:?}");
+    }
+
+    async fn wait_for_received(&self, matches: impl Fn(&Value) -> bool) -> Value {
+        match poll(|| async { self.call("GET", "/received", json!({})).await.as_array().unwrap().iter().find(|r| matches(r)).cloned() }).await {
+            Some(found) => found,
+            None => panic!("Credo did not receive it; it got: {}", self.call("GET", "/received", json!({})).await),
+        }
+    }
+}
+
+async fn poll<F, Fut, T>(mut f: F) -> Option<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Option<T>>,
+{
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    while tokio::time::Instant::now() < deadline {
+        if let Some(v) = f().await {
+            return Some(v);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+async fn wallet() -> (Agent, broadcast::Receiver<AgentEvent>) {
+    let agent = Agent::open(AgentConfig::default()).unwrap();
+    agent.start_http_inbound(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let events = agent.subscribe();
+    (agent, events)
+}
+
+async fn next_event<T>(events: &mut broadcast::Receiver<AgentEvent>, mut pick: impl FnMut(&AgentEvent) -> Option<T>) -> T {
+    tokio::time::timeout(TIMEOUT, async {
+        loop {
+            let event = events.recv().await.expect("event channel");
+            if let AgentEvent::Error { error } = &event {
+                panic!("the Rust agent failed: {error}");
+            }
+            if let Some(v) = pick(&event) {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("timed out waiting for an agent event")
+}
+
+fn same(a: &str, b: &str) -> bool {
+    owt_didcomm::did::same_did(a, b)
+}
+
+/// Rust accepts Credo's invitation, then both sides exchange pings and basic messages.
+#[tokio::test]
+async fn rust_accepts_credo_invitation() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+
+    let invitation = credo.call("POST", "/invitation", json!({ "goal": "Credo issuer" })).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(connection.label.as_deref(), Some("Credo issuer"));
+
+    // Our trust ping made the connection on Credo's side, and Credo answered it
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+    let thid = next_event(&mut events, |e| match e {
+        AgentEvent::TrustPingResponseReceived { connection_id, thid } if *connection_id == connection.id => Some(thid.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(!thid.is_empty());
+    assert_eq!(agent.connection(&connection.id).unwrap().state, ConnectionState::Active);
+    credo.wait_for_received(|r| r["kind"] == "trust-ping").await;
+
+    // Rust → Credo
+    agent.send_basic_message(&connection.id, "hello from rust").await.unwrap();
+    let received = credo.wait_for_received(|r| r["kind"] == "basic-message").await;
+    assert_eq!(received["content"], "hello from rust");
+    assert_eq!(received["version"], "v2");
+    assert_eq!(received["connectionId"], credo_connection["id"]);
+
+    // Credo → Rust
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": "hello from credo" })).await;
+    let message = next_event(&mut events, |e| match e {
+        AgentEvent::BasicMessageReceived { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(message.content, "hello from credo");
+    assert_eq!(message.connection_id, connection.id);
+
+    // Credo pings Rust; Rust answers
+    credo.call("POST", "/ping", json!({ "connectionId": credo_connection["id"] })).await;
+    credo.wait_for_received(|r| r["kind"] == "trust-ping-response").await;
+    credo.assert_no_failures().await;
+}
+
+/// Credo accepts the Rust agent's invitation; Credo's first message makes the connection on the Rust side.
+#[tokio::test]
+async fn credo_accepts_rust_invitation() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+
+    let invitation = agent.create_invitation(Some("Rust wallet"), None, false).await.unwrap();
+    let accepted = credo.call("POST", "/receive-invitation", json!({ "url": invitation.url })).await;
+    let credo_connection = match accepted["connection"].as_object() {
+        Some(_) => accepted["connection"].clone(),
+        None => credo.wait_for_connection(|d| same(d, &invitation.did)).await,
+    };
+    assert!(same(credo_connection["theirDid"].as_str().unwrap(), &invitation.did));
+
+    // Credo's ping is its first message
+    credo.call("POST", "/ping", json!({ "connectionId": credo_connection["id"] })).await;
+    let connection = next_event(&mut events, |e| match e {
+        AgentEvent::ConnectionCreated { connection } => Some(connection.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(same(&connection.their_did, credo_connection["did"].as_str().unwrap()));
+    credo.wait_for_received(|r| r["kind"] == "trust-ping-response").await;
+
+    agent.send_basic_message(&connection.id, "welcome, credo").await.unwrap();
+    let received = credo.wait_for_received(|r| r["kind"] == "basic-message").await;
+    assert_eq!(received["content"], "welcome, credo");
+
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": "thanks, rust" })).await;
+    let message = next_event(&mut events, |e| match e {
+        AgentEvent::BasicMessageReceived { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(message.content, "thanks, rust");
+    // The invitation was single use
+    assert!(agent.invitations()[0].used);
+    credo.assert_no_failures().await;
+}
+
+/// A reusable Credo invitation: Credo gives each connection a fresh DID and announces it with from_prior.
+#[tokio::test]
+async fn rust_follows_credo_did_rotation() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+
+    let invitation = credo.call("POST", "/invitation", json!({ "reusable": true })).await;
+    let invitation_did = invitation["invitation"]["from"].as_str().unwrap().to_string();
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+
+    let rotated = next_event(&mut events, |e| match e {
+        AgentEvent::ConnectionUpdated { connection: c } if c.id == connection.id && !c.previous_their_dids.is_empty() => Some(c.clone()),
+        _ => None,
+    })
+    .await;
+    assert!(same(&rotated.previous_their_dids[0], &invitation_did));
+    assert!(!same(&rotated.their_did, &invitation_did));
+
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+    assert!(same(credo_connection["did"].as_str().unwrap(), &rotated.their_did));
+
+    // Messages go to the new DID
+    agent.send_basic_message(&connection.id, "after rotation").await.unwrap();
+    let received = credo.wait_for_received(|r| r["kind"] == "basic-message").await;
+    assert_eq!(received["content"], "after rotation");
+    credo.assert_no_failures().await;
+}
+
+/// Discover Features 2.0 both ways.
+#[tokio::test]
+async fn discover_features() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+    let invitation = credo.call("POST", "/invitation", json!({})).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    next_event(&mut events, |e| matches!(e, AgentEvent::TrustPingResponseReceived { .. }).then_some(())).await;
+
+    agent.query_features(&connection.id, "https://didcomm.org/*").await.unwrap();
+    let disclosures = next_event(&mut events, |e| match e {
+        AgentEvent::FeaturesDisclosed { disclosures, .. } => Some(disclosures.clone()),
+        _ => None,
+    })
+    .await;
+    let ids: Vec<&str> = disclosures.as_array().unwrap().iter().filter_map(|d| d["id"].as_str()).collect();
+    assert!(ids.iter().any(|id| id.starts_with("https://didcomm.org/basicmessage/2")), "Credo disclosed {ids:?}");
+    credo.assert_no_failures().await;
+}
+
+/// A wallet without an endpoint of its own: Credo answers on the same HTTP exchange (return routing).
+#[tokio::test]
+async fn return_route_without_endpoint() {
+    let Some(credo) = Credo::start().await else { return };
+    let agent = Agent::open(AgentConfig::default()).unwrap();
+    let mut events = agent.subscribe();
+    assert!(agent.endpoint().is_none());
+
+    let invitation = credo.call("POST", "/invitation", json!({})).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    next_event(&mut events, |e| match e {
+        AgentEvent::TrustPingResponseReceived { connection_id, .. } if *connection_id == connection.id => Some(()),
+        _ => None,
+    })
+    .await;
+    agent.send_basic_message(&connection.id, "no endpoint here").await.unwrap();
+    let received = credo.wait_for_received(|r| r["kind"] == "basic-message").await;
+    assert_eq!(received["content"], "no endpoint here");
+    credo.assert_no_failures().await;
+}
+
+/// A wallet with no endpoint of its own, mediated by the Credo mediator.
+async fn mediated_wallet(mediator: &Credo) -> (Agent, broadcast::Receiver<AgentEvent>) {
+    let agent = Agent::open(AgentConfig::default()).unwrap();
+    let events = agent.subscribe();
+    let invitation = mediator.call("POST", "/invitation", json!({ "reusable": true, "goalCode": "aries.vc.mediate" })).await;
+    let (mediation, _) = agent.connect_mediator(invitation["url"].as_str().unwrap()).await.unwrap();
+    let records = mediator.call("GET", "/mediations", json!({})).await;
+    let record = &records.as_array().unwrap()[0];
+    assert_eq!(record["state"], "granted");
+    assert_eq!(record["routingDid"], json!(mediation.routing_did));
+    (agent, events)
+}
+
+/// Pick up from the mediator until `pick` matches an event.
+async fn pickup_until<T>(agent: &Agent, events: &mut broadcast::Receiver<AgentEvent>, mut pick: impl FnMut(&AgentEvent) -> Option<T>) -> T {
+    let deadline = tokio::time::Instant::now() + TIMEOUT;
+    loop {
+        agent.pickup().await.unwrap();
+        while let Ok(event) = events.try_recv() {
+            if let AgentEvent::Error { error } = &event {
+                panic!("the Rust agent failed: {error}");
+            }
+            if let Some(v) = pick(&event) {
+                return v;
+            }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "timed out picking up from the mediator");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// Mediated, polling: Credo's replies wait at the mediator until the wallet picks them up.
+#[tokio::test]
+async fn mediated_wallet_picks_up_messages() {
+    let Some(mediator) = Credo::start_mediator().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = mediated_wallet(&mediator).await;
+
+    let invitation = credo.call("POST", "/invitation", json!({ "goal": "Credo issuer" })).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    // Our DID routes through the mediator, which knows it
+    let mediation = agent.mediation().unwrap();
+    assert!(mediation.recipient_dids.iter().any(|d| same(d, &connection.our_did)));
+    let records = mediator.call("GET", "/mediations", json!({})).await;
+    let known: Vec<&str> = records[0]["recipientDids"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert!(known.iter().any(|d| same(d, &connection.our_did)), "mediator keylist: {known:?}");
+
+    // Credo's answer to our ping went to the mediator
+    pickup_until(&agent, &mut events, |e| match e {
+        AgentEvent::TrustPingResponseReceived { connection_id, .. } if *connection_id == connection.id => Some(()),
+        _ => None,
+    })
+    .await;
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": "via the mediator" })).await;
+    let message = pickup_until(&agent, &mut events, |e| match e {
+        AgentEvent::BasicMessageReceived { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(message.content, "via the mediator");
+    assert_eq!(message.connection_id, connection.id);
+
+    agent.send_basic_message(&connection.id, "straight to credo").await.unwrap();
+    let received = credo.wait_for_received(|r| r["kind"] == "basic-message").await;
+    assert_eq!(received["content"], "straight to credo");
+
+    // Nothing left at the mediator
+    assert_eq!(agent.pickup().await.unwrap(), 0);
+    credo.assert_no_failures().await;
+    mediator.assert_no_failures().await;
+}
+
+/// Mediated, live: the mediator pushes messages over the wallet's WebSocket as they arrive.
+#[tokio::test]
+async fn mediated_wallet_live_delivery() {
+    let Some(mediator) = Credo::start_mediator().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = mediated_wallet(&mediator).await;
+    agent.start_live_delivery().await.unwrap();
+    assert!(agent.mediation().unwrap().live_delivery);
+
+    let invitation = credo.call("POST", "/invitation", json!({})).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    next_event(&mut events, |e| match e {
+        AgentEvent::TrustPingResponseReceived { connection_id, .. } if *connection_id == connection.id => Some(()),
+        _ => None,
+    })
+    .await;
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": "pushed" })).await;
+    let message = next_event(&mut events, |e| match e {
+        AgentEvent::BasicMessageReceived { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(message.content, "pushed");
+    credo.assert_no_failures().await;
+    mediator.assert_no_failures().await;
+}
+
+/// Mediated, as inviter: Credo accepts the wallet's invitation and its first message comes through the mediator.
+#[tokio::test]
+async fn credo_accepts_mediated_rust_invitation() {
+    let Some(mediator) = Credo::start_mediator().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = mediated_wallet(&mediator).await;
+    agent.start_live_delivery().await.unwrap();
+
+    let invitation = agent.create_invitation(Some("Mediated Rust wallet"), None, false).await.unwrap();
+    let accepted = credo.call("POST", "/receive-invitation", json!({ "url": invitation.url })).await;
+    let credo_connection = match accepted["connection"].as_object() {
+        Some(_) => accepted["connection"].clone(),
+        None => credo.wait_for_connection(|d| same(d, &invitation.did)).await,
+    };
+    credo.call("POST", "/ping", json!({ "connectionId": credo_connection["id"] })).await;
+    let connection = next_event(&mut events, |e| match e {
+        AgentEvent::ConnectionCreated { connection } if same(&connection.our_did, &invitation.did) => Some(connection.clone()),
+        _ => None,
+    })
+    .await;
+    credo.wait_for_received(|r| r["kind"] == "trust-ping-response").await;
+
+    agent.send_basic_message(&connection.id, "hello through no endpoint").await.unwrap();
+    credo.wait_for_received(|r| r["kind"] == "basic-message").await;
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": "and back" })).await;
+    let message = next_event(&mut events, |e| match e {
+        AgentEvent::BasicMessageReceived { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(message.content, "and back");
+    assert_eq!(connection.role, ConnectionRole::Inviter);
+    credo.assert_no_failures().await;
+    mediator.assert_no_failures().await;
+}
+
+/// Our DIDs the mediator holds, as its own records say.
+async fn mediator_recipient_dids(mediator: &Credo) -> Vec<String> {
+    let records = mediator.call("GET", "/mediations", json!({})).await;
+    records.as_array().unwrap().iter().flat_map(|r| r["recipientDids"].as_array().unwrap().clone()).filter_map(|d| d.as_str().map(str::to_string)).collect()
+}
+
+/// Send a basic message from Credo and pick it up from the mediator: it must come through the mediator.
+async fn credo_message_via_mediator(agent: &Agent, events: &mut broadcast::Receiver<AgentEvent>, credo: &Credo, credo_connection: &Value, content: &str) {
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": content })).await;
+    let mut delivered = false;
+    let message = pickup_until(agent, events, |e| match e {
+        AgentEvent::MessagesDelivered { .. } => {
+            delivered = true;
+            None
+        }
+        AgentEvent::BasicMessageReceived { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(message.content, content);
+    assert!(delivered, "the message did not come through the mediator");
+}
+
+/// A wallet with its own endpoint takes a mediator: its connection rotates to a mediated DID (`from_prior`), which
+/// Credo follows.
+#[tokio::test]
+async fn connection_moves_to_mediator() {
+    let Some(mediator) = Credo::start_mediator().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let agent = Agent::open(AgentConfig::default()).unwrap();
+    let mut events = agent.subscribe();
+    agent.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
+
+    let invitation = credo.call("POST", "/invitation", json!({})).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    next_event(&mut events, |e| matches!(e, AgentEvent::TrustPingResponseReceived { .. }).then_some(())).await;
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+
+    let mediator_invitation = mediator.call("POST", "/invitation", json!({ "goalCode": "aries.vc.mediate" })).await;
+    let (mediation, migration) = agent.connect_mediator(mediator_invitation["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(migration.moved, vec![connection.id.clone()], "failed: {:?}", migration.failed);
+    let moved = agent.connection(&connection.id).unwrap();
+    assert!(!same(&moved.our_did, &connection.our_did));
+    assert_eq!(moved.previous_our_dids, vec![connection.our_did.clone()]);
+    assert!(moved.pending_from_prior.is_none(), "Credo has not written to the new DID");
+    assert!(mediation.recipient_dids.iter().any(|d| same(d, &moved.our_did)));
+
+    // Credo follows the rotation, and its messages now go to the mediator
+    let credo_now = credo.wait_for_connection(|d| same(d, &moved.our_did)).await;
+    assert_eq!(credo_now["id"], credo_connection["id"]);
+    credo_message_via_mediator(&agent, &mut events, &credo, &credo_connection, "now mediated").await;
+    agent.send_basic_message(&connection.id, "from the new DID").await.unwrap();
+    credo.wait_for_received(|r| r["kind"] == "basic-message").await;
+    credo.assert_no_failures().await;
+    mediator.assert_no_failures().await;
+}
+
+/// Switching mediators: the connection rotates onto the new one, the old one forgets our DIDs, and deleting the
+/// connection takes its DID off the new one's keylist.
+#[tokio::test]
+async fn switch_mediators() {
+    let Some(first) = Credo::start_mediator().await else { return };
+    let Some(second) = Credo::start_mediator().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = mediated_wallet(&first).await;
+
+    let invitation = credo.call("POST", "/invitation", json!({})).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    pickup_until(&agent, &mut events, |e| matches!(e, AgentEvent::TrustPingResponseReceived { .. }).then_some(())).await;
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+    assert!(mediator_recipient_dids(&first).await.iter().any(|d| same(d, &connection.our_did)));
+
+    let invitation = second.call("POST", "/invitation", json!({ "goalCode": "aries.vc.mediate" })).await;
+    let (mediation, migration) = agent.connect_mediator(invitation["url"].as_str().unwrap()).await.unwrap();
+    assert_eq!(migration.moved, vec![connection.id.clone()], "failed: {:?}", migration.failed);
+    let moved = agent.connection(&connection.id).unwrap();
+    credo.wait_for_connection(|d| same(d, &moved.our_did)).await;
+
+    // The old mediator holds nothing of ours; the new one holds the new DID, and says so
+    assert_eq!(mediator_recipient_dids(&first).await, Vec::<String>::new());
+    assert!(mediation.recipient_dids.iter().any(|d| same(d, &moved.our_did)));
+    let keylist = agent.mediator_keylist().await.unwrap();
+    assert!(keylist.iter().any(|d| same(d, &moved.our_did)), "keylist {keylist:?}");
+
+    credo_message_via_mediator(&agent, &mut events, &credo, &credo_connection, "through the second mediator").await;
+
+    agent.delete_connection(&connection.id).await.unwrap();
+    assert!(agent.connection(&connection.id).is_err());
+    assert_eq!(mediator_recipient_dids(&second).await, Vec::<String>::new());
+    assert!(agent.mediator_keylist().await.unwrap().is_empty());
+    credo.assert_no_failures().await;
+    first.assert_no_failures().await;
+    second.assert_no_failures().await;
+}
+
+const VCT: &str = "https://example.org/credentials/identity";
+
+/// A Rust wallet (with an HTTP endpoint) connected to Credo, and Credo's side of the connection.
+async fn connected(credo: &Credo) -> (Agent, broadcast::Receiver<AgentEvent>, String, Value) {
+    let agent = Agent::open(AgentConfig::default()).unwrap();
+    let mut events = agent.subscribe();
+    agent.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let invitation = credo.call("POST", "/invitation", json!({})).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    next_event(&mut events, |e| matches!(e, AgentEvent::TrustPingResponseReceived { .. }).then_some(())).await;
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+    (agent, events, connection.id, credo_connection)
+}
+
+/// Credo issues an SD-JWT VC bound to a key of the wallet's.
+async fn issue_identity(agent: &Agent, events: &mut broadcast::Receiver<AgentEvent>, credo: &Credo, credo_connection: &Value) -> owt_agent::CredentialSummary {
+    let issuer = credo.call("POST", "/issuer-did", json!({})).await["did"].as_str().unwrap().to_string();
+    credo
+        .call("POST", "/offer-credential", json!({
+            "connectionId": credo_connection["id"],
+            "comment": "Your identity card",
+            "credential": {
+                "iss": issuer, "vct": VCT,
+                "given_name": "Ann", "family_name": "Lee", "age_over_18": true,
+                "address": { "locality": "Wellington", "country": "NZ" }
+            },
+            "selectivelyDisclosableClaims": [["given_name"], ["family_name"], ["age_over_18"], ["address"], ["address", "locality"]],
+            "bindingRequired": true
+        }))
+        .await;
+    let offer = next_event(events, |e| match e {
+        AgentEvent::CredentialOffered { exchange } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(offer.comment.as_deref(), Some("Your identity card"));
+    assert_eq!(offer.offer["credential"]["given_name"], "Ann");
+    agent.accept_credential_offer(&offer.id).await.unwrap();
+    let credential = next_event(events, |e| match e {
+        AgentEvent::CredentialReceived { credential } => Some(credential.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(credential.credential_type, VCT);
+    assert_eq!(credential.issuer, issuer);
+    // Credo hears our ack
+    poll(|| async {
+        let exchanges = credo.call("GET", "/credential-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().any(|e| e["state"] == "done").then_some(())
+    })
+    .await
+    .expect("Credo's credential exchange did not finish");
+    credential
+}
+
+/// Issue Credential 2.0 with SD-JWT VC: Credo issues, the Rust wallet checks it against the offer and keeps it.
+#[tokio::test]
+async fn credo_issues_sd_jwt_vc() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, connection_id, credo_connection) = connected(&credo).await;
+    let credential = issue_identity(&agent, &mut events, &credo, &credo_connection).await;
+    assert_eq!(credential.claims["given_name"], "Ann");
+    assert_eq!(credential.claims["address"], json!({ "locality": "Wellington", "country": "NZ" }));
+    assert!(credential.claims["cnf"]["kid"].as_str().unwrap().starts_with("did:key:"), "bound to a did:key");
+    assert_eq!(credential.connection_id.as_deref(), Some(connection_id.as_str()));
+    assert_eq!(agent.credentials().len(), 1);
+    let exchange = &agent.credential_exchanges()[0];
+    assert_eq!(exchange.state, owt_agent::CredentialExchangeState::Done);
+    credo.assert_no_failures().await;
+}
+
+/// Present Proof 2.0 with DCQL: the wallet shares only the claims Credo asks for, with key binding, and Credo
+/// verifies the presentation.
+#[tokio::test]
+async fn credo_verifies_dcql_presentation() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, _, credo_connection) = connected(&credo).await;
+    issue_identity(&agent, &mut events, &credo, &credo_connection).await;
+
+    credo
+        .call("POST", "/request-proof", json!({
+            "connectionId": credo_connection["id"],
+            "dcqlQuery": { "credentials": [{
+                "id": "identity", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] },
+                "claims": [{ "path": ["given_name"] }, { "path": ["age_over_18"], "values": [true] }]
+            }] }
+        }))
+        .await;
+    let (request, can_answer) = next_event(&mut events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer } => Some((exchange.clone(), *can_answer)),
+        _ => None,
+    })
+    .await;
+    assert!(can_answer);
+    let preview = agent.proof_request_preview(&request.id, &Default::default()).unwrap();
+    let disclosed: Vec<Value> = preview["identity"].disclosed.iter().map(|(path, _)| json!(path)).collect();
+    assert_eq!(disclosed, vec![json!(["given_name"]), json!(["age_over_18"])]);
+
+    agent.accept_proof_request(&request.id, &Default::default()).await.unwrap();
+    let verified = poll(|| async {
+        let exchanges = credo.call("GET", "/proof-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().find(|e| e["state"] == "done" || e["state"] == "abandoned").cloned()
+    })
+    .await
+    .expect("Credo did not finish the proof exchange");
+    assert_eq!(verified["state"], "done", "{verified}");
+    assert_eq!(verified["isVerified"], true, "{verified}");
+
+    // What Credo got: the SD-JWT with two disclosures and a KB-JWT
+    let presentation = verified["presentation"]["dcql"]["vp_token"]["identity"][0].as_str().expect("the presentation");
+    let parts: Vec<&str> = presentation.split('~').collect();
+    assert_eq!(parts.len(), 4, "JWT, two disclosures, KB-JWT");
+    assert!(!parts[3].is_empty(), "a KB-JWT");
+
+    next_event(&mut events, |e| match e {
+        AgentEvent::ProofExchangeUpdated { exchange } if exchange.state == owt_agent::ProofExchangeState::Done => Some(()),
+        _ => None,
+    })
+    .await;
+    credo.assert_no_failures().await;
+}
+
+/// A request the wallet cannot answer: it says so, and declining tells Credo.
+#[tokio::test]
+async fn proof_request_without_matching_credential() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, _, credo_connection) = connected(&credo).await;
+    credo
+        .call("POST", "/request-proof", json!({
+            "connectionId": credo_connection["id"],
+            "dcqlQuery": { "credentials": [{ "id": "diploma", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/diploma"] } }] }
+        }))
+        .await;
+    let (request, can_answer) = next_event(&mut events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer } => Some((exchange.clone(), *can_answer)),
+        _ => None,
+    })
+    .await;
+    assert!(!can_answer);
+    assert!(agent.accept_proof_request(&request.id, &Default::default()).await.is_err());
+    agent.decline_proof_request(&request.id, Some("No diploma here")).await.unwrap();
+    poll(|| async {
+        let exchanges = credo.call("GET", "/proof-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().any(|e| e["state"] == "abandoned").then_some(())
+    })
+    .await
+    .expect("Credo did not hear the decline");
+}
+
+// --- W3C JSON-LD credentials and DIF Presentation Exchange ---------------------------------------------------------
+
+/// A JSON-LD credential from `issuer`, its claims under an inline vocabulary.
+fn ld_credential(issuer: &str) -> Value {
+    json!({
+        "@context": ["https://www.w3.org/2018/credentials/v1", { "@vocab": "https://example.org/vocab#" }],
+        "type": ["VerifiableCredential", "IdentityCredential"],
+        "issuer": issuer,
+        "issuanceDate": "2026-01-01T00:00:00Z",
+        "credentialSubject": { "givenName": "Ann", "age": 42, "member": true }
+    })
+}
+
+async fn issuer_did(credo: &Credo) -> String {
+    credo.call("POST", "/issuer-did", json!({})).await["did"].as_str().unwrap().to_string()
+}
+
+async fn credential_received(events: &mut broadcast::Receiver<AgentEvent>) -> owt_agent::CredentialSummary {
+    next_event(events, |e| match e {
+        AgentEvent::CredentialReceived { credential } => Some(credential.clone()),
+        _ => None,
+    })
+    .await
+}
+
+/// Asks for a Presentation Exchange presentation of an IdentityCredential, answers it, and returns what Credo
+/// made of it.
+async fn present_identity(agent: &Agent, events: &mut broadcast::Receiver<AgentEvent>, credo: &Credo, credo_connection: &Value, holder_bound: bool) -> Value {
+    let mut descriptor = json!({
+        "id": "identity",
+        "name": "Identity",
+        "constraints": { "fields": [
+            { "path": ["$.type"], "filter": { "type": "array", "contains": { "const": "IdentityCredential" } } },
+            { "path": ["$.credentialSubject.age"], "filter": { "type": "number", "minimum": 18 } }
+        ] }
+    });
+    if holder_bound {
+        descriptor["constraints"]["is_holder"] = json!([{ "field_id": ["age"], "directive": "required" }]);
+        descriptor["constraints"]["fields"][1]["id"] = json!("age");
+    }
+    credo
+        .call("POST", "/request-pex-proof", json!({
+            "connectionId": credo_connection["id"],
+            "presentationDefinition": { "id": "identity-check", "input_descriptors": [descriptor] },
+            "domain": "credo.example"
+        }))
+        .await;
+    let (request, can_answer) = next_event(events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer } => Some((exchange.clone(), *can_answer)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(request.format, owt_agent::ProofFormat::PresentationExchange);
+    assert!(can_answer);
+    let preview = agent.proof_request_preview(&request.id, &Default::default()).unwrap();
+    assert!(preview["identity"].disclosed.iter().any(|(path, value)| *path == vec![owt_vc::PathElement::Key("credentialSubject".into()), owt_vc::PathElement::Key("givenName".into())] && value == "Ann"));
+
+    agent.accept_proof_request(&request.id, &Default::default()).await.unwrap();
+    let verified = poll(|| async {
+        let exchanges = credo.call("GET", "/proof-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().find(|e| e["state"] == "done" || e["state"] == "abandoned").cloned()
+    })
+    .await
+    .expect("Credo did not finish the proof exchange");
+    assert_eq!(verified["state"], "done", "{verified}");
+    assert_eq!(verified["isVerified"], true, "{verified}");
+    next_event(events, |e| match e {
+        AgentEvent::ProofExchangeUpdated { exchange } if exchange.state == owt_agent::ProofExchangeState::Done => Some(()),
+        _ => None,
+    })
+    .await;
+    verified["presentation"]["presentationExchange"].clone()
+}
+
+#[tokio::test]
+async fn credo_issues_json_ld_credential_and_verifies_presentation() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, _, credo_connection) = connected(&credo).await;
+    let issuer = issuer_did(&credo).await;
+
+    // A credential about no one in particular (no credentialSubject.id): a bearer credential
+    credo
+        .call("POST", "/offer-ld-credential", json!({
+            "connectionId": credo_connection["id"], "credential": ld_credential(&issuer), "proofType": "Ed25519Signature2018"
+        }))
+        .await;
+    let offer = next_event(&mut events, |e| match e {
+        AgentEvent::CredentialOffered { exchange } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(offer.format, owt_agent::CredentialFormat::JsonLd);
+    agent.accept_credential_offer(&offer.id).await.unwrap();
+    let credential = credential_received(&mut events).await;
+    assert_eq!(credential.format, owt_agent::CredentialFormat::JsonLd);
+    assert_eq!(credential.credential_type, "IdentityCredential");
+    assert_eq!(credential.issuer, issuer);
+    assert_eq!(credential.claims["givenName"], "Ann");
+    let document = agent.credential_document(&credential.id).unwrap();
+    assert_eq!(document["proof"]["type"], "Ed25519Signature2018");
+
+    let presentation = present_identity(&agent, &mut events, &credo, &credo_connection, false).await;
+    assert_eq!(presentation["type"], json!(["VerifiablePresentation", "PresentationSubmission"]));
+    assert_eq!(presentation["presentation_submission"]["descriptor_map"][0]["path"], "$.verifiableCredential[0]");
+    assert_eq!(presentation["proof"]["domain"], "credo.example");
+    credo.assert_no_failures().await;
+}
+
+#[tokio::test]
+async fn proposed_json_ld_credential_is_bound_to_the_holder() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, connection_id, credo_connection) = connected(&credo).await;
+    let issuer = issuer_did(&credo).await;
+
+    // We name ourselves (a new did:key) as the subject; Credo offers what we proposed, we take it, it signs.
+    // (Ed25519Signature2018, the default: Credo signs Ed25519Signature2020 with a did:key only from credo-ts PR
+    // 3456 on, see the next test.)
+    let proposal = agent
+        .propose_ld_credential(&connection_id, ld_credential(&issuer), None, Some("my identity, please"))
+        .await
+        .unwrap();
+    let subject = proposal.offer["credential"]["credentialSubject"]["id"].as_str().unwrap().to_string();
+    assert!(subject.starts_with("did:key:z6Mk"));
+    let credential = credential_received(&mut events).await;
+    assert_eq!(credential.claims["id"], subject.as_str());
+    let document = agent.credential_document(&credential.id).unwrap();
+    assert_eq!(document["proof"]["type"], "Ed25519Signature2018");
+    let exchange = agent.credential_exchanges().into_iter().find(|e| e.id == proposal.id).unwrap();
+    assert_eq!(exchange.state, owt_agent::CredentialExchangeState::Done);
+
+    // Presented by its subject: the presentation is signed by the same did:key
+    let presentation = present_identity(&agent, &mut events, &credo, &credo_connection, true).await;
+    assert_eq!(presentation["holder"], subject.as_str());
+    assert!(presentation["proof"]["verificationMethod"].as_str().unwrap().starts_with(&subject));
+    credo.assert_no_failures().await;
+}
+
+#[tokio::test]
+async fn proposed_json_ld_credential_signed_with_ed25519_signature_2020() {
+    let Some(credo) = Credo::start().await else { return };
+    // Credo signs Ed25519Signature2020 with a did:key only from credo-ts PR 3456 on
+    if credo.call("GET", "/features", json!({})).await["didKeyEd25519Signature2020"] != true {
+        eprintln!("skipped: this Credo can't sign Ed25519Signature2020 with a did:key");
+        return;
+    }
+    let (agent, mut events, connection_id, credo_connection) = connected(&credo).await;
+    let issuer = issuer_did(&credo).await;
+
+    let proposal = agent
+        .propose_ld_credential(&connection_id, ld_credential(&issuer), Some("Ed25519Signature2020"), None)
+        .await
+        .unwrap();
+    let subject = proposal.offer["credential"]["credentialSubject"]["id"].as_str().unwrap().to_string();
+    let credential = credential_received(&mut events).await;
+    let document = agent.credential_document(&credential.id).unwrap();
+    assert_eq!(document["proof"]["type"], "Ed25519Signature2020");
+    assert!(document["proof"]["proofValue"].as_str().unwrap().starts_with('z'));
+    assert!(document["proof"]["verificationMethod"].as_str().unwrap().starts_with(&issuer));
+    assert!(document["@context"].as_array().unwrap().contains(&json!("https://w3id.org/security/suites/ed25519-2020/v1")));
+    assert_eq!(credential.claims["id"], subject.as_str());
+
+    // Credo verifies the Ed25519Signature2020 credential inside our presentation
+    let presentation = present_identity(&agent, &mut events, &credo, &credo_connection, true).await;
+    assert_eq!(presentation["verifiableCredential"][0]["proof"]["type"], "Ed25519Signature2020");
+    credo.assert_no_failures().await;
+}
+
+#[tokio::test]
+async fn presentation_definition_without_matching_credential() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, _, credo_connection) = connected(&credo).await;
+    credo
+        .call("POST", "/request-pex-proof", json!({
+            "connectionId": credo_connection["id"],
+            "presentationDefinition": { "id": "pd", "input_descriptors": [{ "id": "degree", "constraints": { "fields": [
+                { "path": ["$.credentialSubject.degree"] }
+            ] } }] }
+        }))
+        .await;
+    let (request, can_answer) = next_event(&mut events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer } => Some((exchange.clone(), *can_answer)),
+        _ => None,
+    })
+    .await;
+    assert!(!can_answer);
+    assert!(agent.accept_proof_request(&request.id, &Default::default()).await.is_err());
+    agent.decline_proof_request(&request.id, None).await.unwrap();
+    let abandoned = poll(|| async {
+        let exchanges = credo.call("GET", "/proof-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().find(|e| e["state"] == "abandoned").cloned()
+    })
+    .await;
+    assert!(abandoned.is_some(), "Credo did not take the decline");
+}

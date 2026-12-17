@@ -1,0 +1,27 @@
+//! Verifiable credentials for a holder, in pure Rust: no AnonCreds.
+//!
+//! - [`sdjwt`]: SD-JWT VC (`dc+sd-jwt`): verify what an issuer sends, keep it, present a selection of its claims
+//!   with a Key Binding JWT. EdDSA (Ed25519) issuer and holder keys; issuers named by DID.
+//! - [`dcql`]: the Digital Credentials Query Language: which stored credentials answer a verifier's query, and
+//!   which claims of each to disclose.
+//! - [`w3c`]: W3C credentials in JSON-LD with Linked Data Proofs ([`ldp`]: Ed25519Signature2018 and 2020 over
+//!   RDFC-1.0 canonical N-Quads from [`jsonld`]), and signed presentations of them.
+//! - [`pex`]: DIF Presentation Exchange: which stored credentials answer a presentation definition, and the
+//!   submission that says so.
+//!
+//! No I/O: DIDs resolve through [`owt_didcomm::DidResolver`].
+
+pub mod dcql;
+pub mod error;
+pub mod jsonld;
+pub mod ldp;
+pub mod path;
+pub mod pex;
+pub mod sdjwt;
+pub mod time;
+pub mod w3c;
+
+pub use error::{Error, Result};
+pub use path::{ClaimPath, PathElement};
+pub use sdjwt::{Disclosure, KeyBinding, SdJwt, VerifiedSdJwt};
+pub use w3c::VerifiedLdCredential;

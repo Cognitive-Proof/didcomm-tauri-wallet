@@ -1,0 +1,32 @@
+//! A DIDComm v2 wallet agent in pure Rust.
+//!
+//! - Connections over out-of-band 2.0 (as invitee and as inviter), with did:peer:4 per connection
+//! - Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports
+//! - DID rotation of the peer (`from_prior`), forward wrapping for a peer's mediator
+//! - A mediator: Coordinate Mediation 2.0, Message Pickup 4.0 (polling and live delivery), sending to DIDs
+//!   whose endpoint is a mediator's routing DID
+//! - Credentials as holder: Issue Credential 2.0 with SD-JWT VC, Present Proof 2.0 with DCQL (see `owt-vc`)
+//! - HTTP and WebSocket transports (inbound HTTP for an agent with an endpoint)
+//!
+//! No AnonCreds. Built to sit behind a Tauri app: [`Agent`] is `Clone + Send + Sync`, events are a broadcast
+//! channel, errors serialize as strings.
+
+pub mod agent;
+pub mod credentials;
+pub mod error;
+pub mod ld;
+pub mod mediation;
+pub mod protocols;
+pub mod store;
+pub mod transport;
+pub mod vault;
+
+pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};
+pub use error::{AgentError, Result};
+pub use mediation::Migration;
+pub use vault::{KeyStore, MemoryKeyStore, OsKeychain, SlotKind, Unlock};
+pub use credentials::{CredentialSummary, SharedCredential};
+pub use store::{
+    BasicMessageRecord, Connection, ConnectionRole, ConnectionState, CredentialExchange, CredentialExchangeState, CredentialFormat,
+    Invitation, Mediation, ProofExchange, ProofExchangeState, ProofFormat, StoredCredential,
+};

@@ -1,0 +1,27 @@
+[package]
+name = "owt-didcomm"
+description = "DIDComm v2 messages, envelopes (JWE authcrypt/anoncrypt, JWS) and peer DIDs, in pure Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+base64.workspace = true
+bs58.workspace = true
+sha2.workspace = true
+hmac.workspace = true
+aes.workspace = true
+cbc.workspace = true
+aes-kw.workspace = true
+aes-gcm.workspace = true
+chacha20poly1305.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek.workspace = true
+rand_core.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+uuid.workspace = true

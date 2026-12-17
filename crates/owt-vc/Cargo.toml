@@ -1,0 +1,17 @@
+[package]
+name = "owt-vc"
+description = "SD-JWT VC credentials and DCQL queries for a holder, in pure Rust (no AnonCreds)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+owt-didcomm.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+sha2.workspace = true
+rand_core.workspace = true
+regex.workspace = true
+uuid.workspace = true

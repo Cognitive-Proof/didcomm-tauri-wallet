@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Open Wallet</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <!-- Locked: open from the keychain, or with the passphrase -->
+  <main id="lock" class="lock" hidden>
+    <div class="lock-card">
+      <h1>Open Wallet</h1>
+      <p id="lock-intro" class="muted"></p>
+      <form id="lock-form">
+        <label for="lock-passphrase">Passphrase</label>
+        <input id="lock-passphrase" type="password" autocomplete="current-password" placeholder="Leave empty to use the keychain">
+        <button type="submit" class="primary" id="lock-submit">Open</button>
+      </form>
+      <p id="lock-error" class="error" role="alert"></p>
+      <p id="lock-path" class="muted small"></p>
+    </div>
+  </main>
+
+  <div id="app" class="app" hidden>
+    <nav class="sidebar">
+      <div class="brand">Open Wallet</div>
+      <button class="tab" data-tab="connections">Connections</button>
+      <button class="tab" data-tab="inbox">Requests <span id="inbox-count" class="badge" hidden></span></button>
+      <button class="tab" data-tab="credentials">Credentials</button>
+      <button class="tab" data-tab="settings">Settings</button>
+      <div id="reach" class="reach muted small"></div>
+    </nav>
+
+    <section class="content">
+      <div id="notice" class="notice" role="status" hidden></div>
+
+      <!-- Connections -->
+      <section id="tab-connections" class="tab-page">
+        <header class="page-head">
+          <h2>Connections</h2>
+          <div class="actions">
+            <button id="show-accept">Accept invitation</button>
+            <button id="show-invite" class="primary">New invitation</button>
+          </div>
+        </header>
+        <form id="accept-form" class="panel" hidden>
+          <label for="accept-input">Invitation URL or JSON</label>
+          <textarea id="accept-input" rows="3" placeholder="https://…?_oob=…"></textarea>
+          <div class="actions"><button type="submit" class="primary">Accept</button></div>
+        </form>
+        <form id="invite-form" class="panel" hidden>
+          <label for="invite-goal">What it's for (shown to the other side)</label>
+          <input id="invite-goal" placeholder="e.g. Ann's wallet">
+          <label class="check"><input type="checkbox" id="invite-reusable"> Reusable</label>
+          <div class="actions"><button type="submit" class="primary">Create</button></div>
+          <div id="invite-result" hidden>
+            <label for="invite-url">Invitation</label>
+            <textarea id="invite-url" rows="3" readonly></textarea>
+            <div class="actions"><button type="button" id="copy-invite">Copy</button></div>
+          </div>
+        </form>
+        <div class="split">
+          <ul id="connection-list" class="list"></ul>
+          <div id="conversation" class="conversation" hidden>
+            <header class="conv-head">
+              <div>
+                <div id="conv-title" class="title"></div>
+                <div id="conv-did" class="muted small mono"></div>
+              </div>
+              <div class="actions">
+                <button id="conv-ping">Ping</button>
+                <button id="conv-delete" class="danger">Delete</button>
+              </div>
+            </header>
+            <ol id="message-list" class="messages"></ol>
+            <form id="message-form" class="composer">
+              <input id="message-input" placeholder="Message" autocomplete="off">
+              <button type="submit" class="primary">Send</button>
+            </form>
+          </div>
+          <p id="no-connections" class="empty muted">No connections yet. Accept an invitation, or make one.</p>
+        </div>
+      </section>
+
+      <!-- Offers and proof requests -->
+      <section id="tab-inbox" class="tab-page" hidden>
+        <header class="page-head"><h2>Requests</h2></header>
+        <ul id="inbox-list" class="cards"></ul>
+        <p id="inbox-empty" class="empty muted">Nothing waiting. Credential offers and proof requests show up here.</p>
+        <h3 class="muted">History</h3>
+        <ul id="history-list" class="list compact"></ul>
+      </section>
+
+      <!-- Credentials -->
+      <section id="tab-credentials" class="tab-page" hidden>
+        <header class="page-head"><h2>Credentials</h2></header>
+        <ul id="credential-list" class="cards"></ul>
+        <p id="credentials-empty" class="empty muted">No credentials yet.</p>
+      </section>
+
+      <!-- Settings -->
+      <section id="tab-settings" class="tab-page" hidden>
+        <header class="page-head"><h2>Settings</h2></header>
+        <div class="panel">
+          <h3>Mediator</h3>
+          <p class="muted">Peers reach this wallet through a mediator, which holds messages until the wallet picks them up.</p>
+          <p id="mediator-status"></p>
+          <form id="mediator-form">
+            <label for="mediator-input">Mediator invitation</label>
+            <textarea id="mediator-input" rows="2" placeholder="https://…?_oob=…"></textarea>
+            <div class="actions">
+              <button type="button" id="pickup">Fetch messages</button>
+              <button type="submit" class="primary">Use this mediator</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
+          <h3>Wallet file</h3>
+          <p class="muted">The wallet is encrypted. Its key is in this computer's keychain, behind a passphrase, or both. A passphrase is the way in on another computer or from a backup.</p>
+          <p id="unlock-status"></p>
+          <form id="passphrase-form">
+            <label for="passphrase-new">New passphrase</label>
+            <input id="passphrase-new" type="password" autocomplete="new-password" minlength="8">
+            <label for="passphrase-again">Again</label>
+            <input id="passphrase-again" type="password" autocomplete="new-password" minlength="8">
+            <div class="actions">
+              <button type="button" id="passphrase-remove" class="danger">Remove passphrase</button>
+              <button type="submit" class="primary">Set passphrase</button>
+            </div>
+          </form>
+          <div class="actions">
+            <button type="button" id="keychain-toggle"></button>
+          </div>
+          <p id="wallet-path" class="muted small mono"></p>
+        </div>
+      </section>
+    </section>
+  </div>
+
+  <dialog id="detail">
+    <h3 id="detail-title"></h3>
+    <div id="detail-body"></div>
+    <form method="dialog" class="actions"><button>Close</button></form>
+  </dialog>
+</body>
+</html>
