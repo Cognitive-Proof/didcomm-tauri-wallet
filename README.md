@@ -160,4 +160,8 @@ the file on disk is encrypted. It skips when the Credo peer isn't installed.
 - **Curves**: X25519/Ed25519 only, no P-256/P-384 (Credo uses X25519 by default).
 - **DID methods**: did:peer:2/4 and did:key only, no did:web or did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
-- The Tauri shell and UI.
+- Mobile builds (Tauri iOS/Android) of the app.
+
+## License
+
+Apache License 2.0: see [LICENSE](LICENSE).

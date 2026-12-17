@@ -1,6 +1,7 @@
 {
   "name": "owt-credo-interop",
   "private": true,
+  "license": "Apache-2.0",
   "description": "A Credo (@credo-ts/node) DIDComm v2 peer that the Rust agent's interop tests drive over a small JSON control API",
   "type": "module",
   "engines": { "node": ">=22" },
