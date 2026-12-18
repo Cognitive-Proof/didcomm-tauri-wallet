@@ -64,6 +64,10 @@ fn app_through_the_cloudflare_mediator() {
     let status = ok(&w, "status", json!({}));
     let mediation = &status["mediation"];
     assert_eq!(mediation["live_delivery"], true, "{status}");
+    ok(&w, "set_live_delivery", json!({ "on": false }));
+    assert_eq!(ok(&w, "status", json!({}))["mediation"]["live_delivery"], false);
+    ok(&w, "set_live_delivery", json!({ "on": true }));
+    assert_eq!(ok(&w, "status", json!({}))["mediation"]["live_delivery"], true);
     let invite = ok(&w, "create_invitation", json!({ "goal": "mediator test", "reusable": false }));
     assert_eq!(ok(&w, "status", json!({}))["mediation"]["recipient_dids"], json!([invite["did"]]));
     eprintln!("connected to the mediator at {}", mediation["routing_did"].as_str().unwrap().get(..40).unwrap());

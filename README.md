@@ -134,6 +134,7 @@ For a mediator, the app works with
 [didcomm-mediator-durable-object](https://github.com/Cognitive-Proof/didcomm-mediator-durable-object), a Cloudflare
 Worker: paste an invitation from `npm run invite` there into Settings → Mediator. The agent requests a new single-use ticket
 over authenticated DIDComm for a WebSocket at the same endpoint. Live delivery uses WSS except on loopback.
+Existing connections can switch modes in Settings → Mediator with Enable live delivery or Use periodic pickup.
 Messages stay queued until acknowledged. The wallet asks for missed messages on reconnect and uses HTTPS
 pickup every 20 s (`OWT_PICKUP_SECONDS`) when live delivery is unavailable. The live integration test expects
 an upgraded mediator and disables polling for the duration of the test.

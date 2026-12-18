@@ -401,8 +401,10 @@ async function refreshSettings() {
   const status = await invoke('status')
   state.status = status
   const m = status.mediation
+  $('live-toggle').hidden = !m
+  $('live-toggle').textContent = m?.live_delivery ? 'Use periodic pickup' : 'Enable live delivery'
   $('mediator-status').textContent = m
-    ? `Using a mediator since ${when(m.granted_at)} (${m.live_delivery ? 'messages arrive as they come' : 'checked for new messages every 20 seconds'}).`
+    ? `Using a mediator since ${when(m.granted_at)} (${m.live_delivery ? 'live delivery enabled with periodic pickup during reconnects' : 'periodic pickup enabled'}).`
     : 'No mediator: peers can only reply on connections this wallet opened.'
   $('reach').textContent = status.endpoint ? `Listening on ${status.endpoint}` : m ? 'Reachable through the mediator' : 'Not reachable: set a mediator'
   const methods = status.unlock_methods
@@ -427,6 +429,21 @@ $('mediator-form').addEventListener('submit', async (e) => {
     await refreshSettings()
   } catch (err) {
     notify(String(err), true)
+  }
+})
+
+$('live-toggle').addEventListener('click', async (event) => {
+  const toggle = event.currentTarget
+  const mediation = state.status?.mediation
+  if (!mediation) return
+  toggle.disabled = true
+  try {
+    await invoke('set_live_delivery', { on: !mediation.live_delivery })
+  } catch (err) {
+    notify(String(err), true)
+  } finally {
+    toggle.disabled = false
+    await refreshSettings()
   }
 })
 
