@@ -84,7 +84,7 @@ const openidApp = express()
 
 // Status lists the peer publishes (see /status-list, /bitstring-list)
 type TokenList = { token: string | Uint8Array; format: 'jwt' | 'cwt'; signer: ListSigner }
-type ListSigner = 'did' | 'issuer' | 'delegate' | 'undelegated'
+type ListSigner = 'mdoc' | 'did' | 'issuer' | 'delegate' | 'undelegated'
 const tokenStatusLists = new Map<string, TokenList>()
 type BitstringList = { issuer: string; purpose: string; bits: Uint8Array; uri: string; credential?: unknown }
 const bitstringLists = new Map<string, BitstringList>()
@@ -195,6 +195,22 @@ const agent = new Agent({
             claims: Record<string, unknown>
             selectivelyDisclosable?: string[]
             status?: Record<string, unknown>
+          }
+          if (credentialConfiguration.format === 'mso_mdoc') {
+            const status = meta.status?.status_list as { idx: number; uri: string } | undefined
+            const issuerCertificate = (await issuerCertificates()).mdoc
+            return {
+              type: 'credentials',
+              format: 'mso_mdoc',
+              credentials: holderBinding.keys.map((holder) => ({
+                docType: credentialConfiguration.doctype,
+                namespaces: meta.claims,
+                holderKey: holder.jwk,
+                issuerCertificate,
+                validityInfo: { validUntil: new Date(Date.now() + 86400000) },
+                statusInfo: status && { index: status.idx, uri: status.uri },
+              })),
+            } as never
           }
           const vct = (credentialConfiguration as { vct?: string }).vct
           return {
@@ -490,10 +506,10 @@ const routes: Record<string, Handler> = {
   'GET /received': async () => received,
   // OpenID4VCI issuer: one SD-JWT VC configuration per vct, made on first use
   'POST /oid4vci/offer': async (body) => {
-    const vct = String(body.vct ?? 'https://example.org/Membership')
+    const vct = String(body.doctype ?? body.vct ?? 'https://example.org/Membership')
     const proofAlgs = (body.proofAlgs as string[] | undefined) ?? ['EdDSA', 'ES256']
     const signIn = body.signIn === true
-    const issuer = await openidIssuer(vct, proofAlgs, signIn)
+    const issuer = await openidIssuer(vct, proofAlgs, signIn, !!body.doctype)
     const didUrl = await issuerDidUrl(body.issuerKey === 'P-256' ? 'P-256' : 'Ed25519')
     const { credentialOffer, issuanceSession } = await agent.modules.openid4vc.issuer!.createCredentialOffer({
       issuerId: issuer,
@@ -558,6 +574,7 @@ const routes: Record<string, Handler> = {
       statusList: { statusListLength: 1024, bitsPerStatus: Number(body.bits ?? 2) as never },
       statusListUri: uri,
       ...(await listSigner(signer)),
+      expiresAt: body.expires ? new Date(Date.now() + 3600000) : undefined,
       timeToLive: body.ttl === undefined ? undefined : Number(body.ttl),
     } as never)
     tokenStatusLists.set(id, { token: statusList as string | Uint8Array, format, signer })
@@ -611,7 +628,7 @@ const routes: Record<string, Handler> = {
             presentations: Object.fromEntries(
               Object.entries(verified.dcql.presentations).map(([id, list]) => [
                 id,
-                (list as Array<{ prettyClaims?: unknown; compact?: string }>).map((p) => ({ claims: p.prettyClaims, compact: p.compact })),
+                (list as Array<{ prettyClaims?: unknown; issuerClaims?: unknown; compact?: string }>).map((p) => ({ claims: p.prettyClaims ?? p.issuerClaims, compact: p.compact })),
               ])
             ),
           }
@@ -629,12 +646,18 @@ const routes: Record<string, Handler> = {
 const openidIssuers = new Map<string, string>()
 const configurationId = (vct: string) => vct.replace(/[^A-Za-z0-9]/g, '_')
 // One issuer per vct and proof algorithms (an issuer that takes ES256 proofs only, say)
-async function openidIssuer(vct: string, proofAlgs: string[], signIn = false): Promise<string> {
-  const known = openidIssuers.get(`${vct} ${proofAlgs} ${signIn}`)
+async function openidIssuer(vct: string, proofAlgs: string[], signIn = false, mdoc = false): Promise<string> {
+  const known = openidIssuers.get(`${vct} ${proofAlgs} ${signIn} ${mdoc}`)
   if (known) return known
   const { issuerId } = await agent.modules.openid4vc.issuer!.createIssuer({
     credentialConfigurationsSupported: {
-      [configurationId(vct)]: {
+      [configurationId(vct)]: mdoc ? {
+        format: 'mso_mdoc',
+        doctype: vct,
+        proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['ES256'] } },
+        cryptographic_binding_methods_supported: ['cose_key'],
+        scope: configurationId(vct),
+      } as never : {
         format: OpenId4VciCredentialFormatProfile.SdJwtDc,
         vct,
         proof_types_supported: { jwt: { proof_signing_alg_values_supported: proofAlgs as never } },
@@ -657,7 +680,7 @@ async function openidIssuer(vct: string, proofAlgs: string[], signIn = false): P
       : undefined,
     display: [{ name: 'Credo test issuer', locale: 'en' }],
   })
-  openidIssuers.set(`${vct} ${proofAlgs} ${signIn}`, issuerId)
+  openidIssuers.set(`${vct} ${proofAlgs} ${signIn} ${mdoc}`, issuerId)
   return issuerId
 }
 let certificates: { root: X509Certificate; leaf: X509Certificate; chain: X509Certificate[] } | undefined
@@ -689,7 +712,7 @@ async function verifierCertificates() {
 
 // An issuer CA, the issuer's certificate (SAN dNSName localhost), one delegated to sign its status lists
 // (id-kp-oauthStatusSigning) and one that isn't, all P-256
-type IssuerCertificates = { root: X509Certificate; issuer: X509Certificate; delegate: X509Certificate; undelegated: X509Certificate }
+type IssuerCertificates = { mdoc: X509Certificate; root: X509Certificate; issuer: X509Certificate; delegate: X509Certificate; undelegated: X509Certificate }
 let issuerCerts: IssuerCertificates | undefined
 async function issuerCertificates(): Promise<IssuerCertificates> {
   if (issuerCerts) return issuerCerts
@@ -701,7 +724,7 @@ async function issuerCertificates(): Promise<IssuerCertificates> {
     issuer: ca,
     extensions: { basicConstraints: { ca: true, markAsCritical: true }, keyUsage: { usages: [X509KeyUsage.KeyCertSign] } },
   })
-  const leaf = async (commonName: string, statusSigning: boolean) => {
+  const leaf = async (commonName: string, statusSigning: boolean, mdoc = false) => {
     const key = await p256()
     const certificate = await agent.x509.createCertificate({
       authorityKey: rootKey,
@@ -711,6 +734,7 @@ async function issuerCertificates(): Promise<IssuerCertificates> {
       extensions: {
         subjectAlternativeName: { name: [{ type: 'dns', value: 'localhost' }] },
         keyUsage: { usages: [X509KeyUsage.DigitalSignature] },
+        ...(mdoc ? { extendedKeyUsage: { usages: [X509ExtendedKeyUsage.MdlDs] } } : {}),
         ...(statusSigning ? { extendedKeyUsage: { usages: [X509ExtendedKeyUsage.OauthStatusSigning] } } : {}),
       },
     })
@@ -721,6 +745,7 @@ async function issuerCertificates(): Promise<IssuerCertificates> {
   agent.x509.config.addTrustedCertificate(root.toString('base64'))
   issuerCerts = {
     root,
+    mdoc: await leaf('Credo document signer', false, true),
     issuer: await leaf('Credo test issuer', false),
     delegate: await leaf('Credo test status lists', true),
     undelegated: await leaf('Credo test other service', false),

@@ -65,6 +65,7 @@ pub(crate) fn verify_issued(sd_jwt: &owt_vc::SdJwt, store: &crate::store::Store,
 /// Where a credential's status is kept, if it says.
 pub(crate) fn references(credential: &StoredCredential) -> Result<Vec<StatusReference>> {
     match credential {
+        StoredCredential::Mdoc(doc) => Ok(doc.status.clone().into_iter().collect()),
         StoredCredential::SdJwt(vc) => Ok(status::sd_jwt_status(&vc.claims).map_err(|e| problem(e.to_string()))?.into_iter().collect()),
         StoredCredential::JsonLd(vc) => status::ld_status(&vc.credential).map_err(|e| problem(e.to_string())),
     }
@@ -148,12 +149,17 @@ impl Agent {
         checked_url(url, "status list")?;
         let now = now_seconds();
         match (credential, reference) {
-            (StoredCredential::SdJwt(vc), StatusReference::Token { uri, index }) => {
+            (StoredCredential::SdJwt(_) | StoredCredential::Mdoc(_), StatusReference::Token { uri, index }) => {
                 let body = self.status_list_body(uri, "application/statuslist+jwt, application/statuslist+cwt;q=0.9").await?;
                 let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
                 let list = {
                     let store = self.store();
-                    status::verify_token_status_list(&body, uri, vc, &*store, &anchors, now).map_err(|e| problem(format!("the status list at {uri}: {e}")))?
+                    let (issuer, chain) = match credential {
+                        StoredCredential::Mdoc(doc) => (&doc.issuer, &doc.issuer_x5c),
+                        StoredCredential::SdJwt(vc) => (&vc.iss, &vc.issuer_x5c),
+                        _ => unreachable!(),
+                    };
+                    status::verify_list_for(&body, uri, issuer, chain, &*store, &anchors, now).map_err(|e| problem(format!("the status list at {uri}: {e}")))?
                 };
                 let fresh_until = list.ttl.map(|ttl| now + ttl).or(list.expires_at).unwrap_or(now + DEFAULT_TTL);
                 self.keep_status_list(uri, body, fresh_until);

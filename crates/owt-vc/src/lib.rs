@@ -16,6 +16,7 @@ pub mod dcql;
 pub mod error;
 pub mod jsonld;
 pub mod ldp;
+pub mod mdoc;
 pub mod path;
 pub mod pex;
 pub mod sdjwt;

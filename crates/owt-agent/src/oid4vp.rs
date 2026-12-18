@@ -430,7 +430,7 @@ impl Agent {
     pub fn openid_request_preview(&self, id: &str, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
         let request = self.openid_request(id)?;
         let query = DcqlQuery::parse(&request.dcql_query).map_err(|e| problem(e.to_string()))?;
-        self.dcql_preview(&query, chosen)
+        self.dcql_preview(&query, chosen, true)
     }
 
     /// Send the presentations: each chosen credential with only the claims asked for, bound to this verifier
@@ -441,8 +441,22 @@ impl Agent {
             return Err(problem(format!("the request is {:?}", request.state)));
         }
         let query = DcqlQuery::parse(&request.dcql_query).map_err(|e| problem(e.to_string()))?;
-        let preview = self.dcql_preview(&query, chosen)?;
-        let vp_token = self.dcql_vp_token(&query, chosen, &request.client_id, &request.nonce)?;
+        let preview = self.dcql_preview(&query, chosen, true)?;
+        // Refresh status only for selected mdocs. Never silently substitute a different credential after consent.
+        let mut selected = BTreeMap::new();
+        for (query_id, shared) in &preview {
+            selected.insert(query_id.clone(), shared.credential_id.clone());
+            let refresh = self.store().data.credentials.iter().any(|c| c.id == shared.credential_id &&
+                matches!(&c.credential, crate::store::StoredCredential::Mdoc(doc) if doc.status.is_some()));
+            if refresh {
+                let checked = self.check_credential_status(&shared.credential_id).await?;
+                if !checked.is_some_and(|s| s.error.is_none() && s.status == Some(owt_vc::status::Status::Valid)) {
+                    return Err(problem("the mdoc status could not be confirmed as valid"));
+                }
+            }
+        }
+        let vp_token = self.dcql_vp_token(&query, &selected, &request.client_id, &request.nonce,
+            Some((&request.response_uri, request.encryption.as_ref().map(|(key, _)| key))))?;
         let mut answer = json!({ "vp_token": vp_token });
         if let Some(state) = &request.request_state {
             answer["state"] = json!(state);
@@ -510,7 +524,7 @@ enum Signer {
 /// What this wallet supports, for a verifier that asks (`request_uri_method=post`).
 fn wallet_metadata() -> Value {
     json!({
-        "vp_formats_supported": { "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "ES256"], "kb-jwt_alg_values": ["EdDSA", "ES256"] } },
+        "vp_formats_supported": { "mso_mdoc": { "issuerauth_alg_values": [-7], "deviceauth_alg_values": [-7] }, "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "ES256"], "kb-jwt_alg_values": ["EdDSA", "ES256"] } },
         "client_id_prefixes_supported": ["decentralized_identifier", "x509_san_dns", "x509_hash", "redirect_uri"],
         "request_object_signing_alg_values_supported": ["EdDSA", "ES256"],
         "authorization_encryption_alg_values_supported": ["ECDH-ES"],

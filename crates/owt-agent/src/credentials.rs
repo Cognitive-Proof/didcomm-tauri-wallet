@@ -55,6 +55,7 @@ pub struct CredentialSummary {
 impl StoredCredential {
     pub fn format(&self) -> CredentialFormat {
         match self {
+            StoredCredential::Mdoc(_) => CredentialFormat::Mdoc,
             StoredCredential::SdJwt(_) => CredentialFormat::SdJwtVc,
             StoredCredential::JsonLd(_) => CredentialFormat::JsonLd,
         }
@@ -62,6 +63,7 @@ impl StoredCredential {
 
     pub fn credential_type(&self) -> String {
         match self {
+            StoredCredential::Mdoc(doc) => doc.doc_type.clone(),
             StoredCredential::SdJwt(vc) => vc.vct.clone(),
             StoredCredential::JsonLd(vc) => {
                 vc.types.iter().rev().find(|t| *t != "VerifiableCredential").cloned().unwrap_or_else(|| "VerifiableCredential".into())
@@ -71,6 +73,7 @@ impl StoredCredential {
 
     pub fn issuer(&self) -> &str {
         match self {
+            StoredCredential::Mdoc(doc) => &doc.issuer,
             StoredCredential::SdJwt(vc) => &vc.iss,
             StoredCredential::JsonLd(vc) => &vc.issuer,
         }
@@ -78,6 +81,7 @@ impl StoredCredential {
 
     pub fn claims(&self) -> Map<String, Value> {
         match self {
+            StoredCredential::Mdoc(doc) => doc.claims.clone(),
             StoredCredential::SdJwt(vc) => vc.claims.clone(),
             StoredCredential::JsonLd(vc) => match vc.credential.get("credentialSubject") {
                 Some(Value::Object(subject)) => subject.clone(),
@@ -115,13 +119,6 @@ pub struct SharedCredential {
     pub disclosed: Vec<(ClaimPath, Value)>,
 }
 
-/// The SD-JWT VC credentials of a store.
-pub(crate) fn sd_jwt_records(store: &Store) -> impl Iterator<Item = (&CredentialRecord, &VerifiedSdJwt)> {
-    store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| match &c.credential {
-        StoredCredential::SdJwt(vc) => Some((c, vc)),
-        StoredCredential::JsonLd(_) => None,
-    })
-}
 
 /// The JSON of a format attachment (`data.json`, or base64 of JSON).
 pub(crate) fn attachment_json(attachment: &Attachment) -> Result<Value> {
@@ -218,14 +215,14 @@ impl Agent {
 
     /// The credential as issued: the SD-JWT with every disclosure.
     pub fn credential_sd_jwt(&self, id: &str) -> Result<String> {
-        match self.credential_document(id)? {
-            Value::String(compact) => Ok(compact),
+        match self.store().data.credentials.iter().find(|c| c.id == id).map(|c| &c.credential) {
+            Some(StoredCredential::SdJwt(vc)) => Ok(vc.compact.clone()),
             _ => Err(problem(format!("credential {id} is not an SD-JWT VC"))),
         }
     }
 
     /// The credential as issued: an SD-JWT VC as its compact string (with every disclosure), a JSON-LD credential
-    /// as its JSON with the proof.
+    /// as its JSON with the proof, or an mdoc as its base64url IssuerSigned.
     pub fn credential_document(&self, id: &str) -> Result<Value> {
         self.store()
             .data
@@ -233,6 +230,7 @@ impl Agent {
             .iter()
             .find(|c| c.id == id)
             .map(|c| match &c.credential {
+                StoredCredential::Mdoc(doc) => Value::String(doc.compact.clone()),
                 StoredCredential::SdJwt(vc) => Value::String(vc.compact.clone()),
                 StoredCredential::JsonLd(vc) => vc.credential.clone(),
             })
@@ -630,44 +628,46 @@ impl Agent {
             return self.pex_preview(&exchange, chosen);
         }
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
-        self.dcql_preview(&query, chosen)
+        self.dcql_preview(&query, chosen, false)
     }
 
-    /// Which held SD-JWT VC answers each Credential Query of a DCQL query, and what of it would be shared.
-    pub(crate) fn dcql_preview(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
+    fn dcql_selection(store: &Store, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool)
+        -> Result<BTreeMap<String, owt_vc::dcql::Match>> {
+        let records: Vec<_> = store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| {
+            let (format, vct, bound) = match &c.credential {
+                StoredCredential::SdJwt(vc) => (SD_JWT_VC_FORMAT, &vc.vct, vc.cnf().is_some()),
+                StoredCredential::Mdoc(doc) if mdoc => ("mso_mdoc", &doc.doc_type, true),
+                _ => return None,
+            };
+            Some((c, format, vct, bound, Value::Object(c.credential.claims())))
+        }).collect();
+        let candidates: Vec<_> = records.iter().map(|(c, format, vct, bound, claims)| Candidate {
+            id: &c.id, format, vct, claims, holder_bound: c.holder_key_id.is_some() && *bound,
+        }).collect();
+        query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))
+    }
+
+    pub(crate) fn dcql_preview(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool) -> Result<BTreeMap<String, SharedCredential>> {
         let store = self.store();
-        let records: Vec<(&CredentialRecord, &VerifiedSdJwt)> = sd_jwt_records(&store).collect();
-        let claims: Vec<Value> = records.iter().map(|(_, vc)| Value::Object(vc.claims.clone())).collect();
-        let candidates: Vec<Candidate<'_>> = records
-            .iter()
-            .zip(&claims)
-            .map(|((c, vc), claims)| Candidate {
-                id: &c.id,
-                format: SD_JWT_VC_FORMAT,
-                vct: &vc.vct,
-                claims,
-                holder_bound: c.holder_key_id.is_some() && vc.cnf().is_some(),
-            })
-            .collect();
-        let selection = query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))?;
+        let selection = Self::dcql_selection(&store, query, chosen, mdoc)?;
         Ok(selection
             .into_iter()
             .map(|(query_id, m)| {
-                let ((_, vc), claims) = records.iter().zip(&claims).find(|((c, _), _)| c.id == m.credential_id).unwrap();
-                // What the verifier sees: the claims asked for, and the claims within and above them that a
-                // disclosure reveals
-                let revealed = vc.disclosures_for(&m.disclose);
-                let disclosed = revealed
-                    .into_iter()
-                    .map(|i| vc.disclosure_paths[i].clone())
+                let vc = &store.data.credentials.iter().find(|c| c.id == m.credential_id).unwrap().credential;
+                let claims = Value::Object(vc.claims());
+                let paths = match vc {
+                    StoredCredential::SdJwt(sd) => sd.disclosures_for(&m.disclose).into_iter().map(|i| sd.disclosure_paths[i].clone()).collect(),
+                    _ => m.disclose,
+                };
+                let disclosed = paths.into_iter()
                     .map(|path| {
-                        let value = owt_vc::path::select(claims, &path).first().map(|(_, v)| (*v).clone()).unwrap_or(Value::Null);
+                        let value = owt_vc::path::select(&claims, &path).first().map(|(_, v)| (*v).clone()).unwrap_or(Value::Null);
                         (path, value)
                     })
                     .collect();
                 (
                     query_id,
-                    SharedCredential { credential_id: m.credential_id, credential_type: vc.vct.clone(), issuer: vc.iss.clone(), disclosed },
+                    SharedCredential { credential_id: m.credential_id, credential_type: vc.credential_type(), issuer: vc.issuer().into(), disclosed },
                 )
             })
             .collect())
@@ -687,7 +687,7 @@ impl Agent {
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
         let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
-        let vp_token = self.dcql_vp_token(&query, chosen, &audience, &nonce)?;
+        let vp_token = self.dcql_vp_token(&query, chosen, &audience, &nonce, None)?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
@@ -701,28 +701,27 @@ impl Agent {
 
     /// A DCQL `vp_token`: for each Credential Query, the chosen credential with only the claims asked for, and a
     /// Key Binding JWT for this audience and nonce when it is bound to a key of ours.
-    pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, audience: &str, nonce: &str) -> Result<Map<String, Value>> {
+    pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, audience: &str, nonce: &str,
+        response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
+        let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
         let store = self.store();
-        let records: Vec<(&CredentialRecord, &VerifiedSdJwt)> = sd_jwt_records(&store).collect();
-        let claims: Vec<Value> = records.iter().map(|(_, vc)| Value::Object(vc.claims.clone())).collect();
-        let candidates: Vec<Candidate<'_>> = records
-            .iter()
-            .zip(&claims)
-            .map(|((c, vc), claims)| Candidate {
-                id: &c.id,
-                format: SD_JWT_VC_FORMAT,
-                vct: &vc.vct,
-                claims,
-                holder_bound: c.holder_key_id.is_some() && vc.cnf().is_some(),
-            })
-            .collect();
-        let selection = query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))?;
+        let selection = Self::dcql_selection(&store, query, chosen, response.is_some())?;
         let mut vp_token = Map::new();
         for (query_id, m) in selection {
-            let (record, vc) = records.iter().find(|(c, _)| c.id == m.credential_id).unwrap();
+            let record = store.data.credentials.iter().find(|c| c.id == m.credential_id).unwrap();
             let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
             let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key });
-            let presentation = vc.present(&m.disclose, key_binding).map_err(|e| problem(e.to_string()))?;
+            let presentation = match &record.credential {
+                StoredCredential::SdJwt(vc) => vc.present(&m.disclose, key_binding),
+                StoredCredential::Mdoc(doc) => {
+                    let (uri, encryption) = response.ok_or_else(|| problem("mdoc requires OpenID4VP"))?;
+                    let key = &holder.ok_or_else(|| problem("missing device key"))?.key;
+                    let verified = owt_vc::mdoc::VerifiedMdoc::verify(&doc.compact, &doc.doc_type, &key.public(), &anchors, now_seconds())
+                        .map_err(|e| problem(e.to_string()))?;
+                    verified.present(key, &m.disclose, audience, nonce, uri, encryption)
+                }
+                _ => unreachable!(),
+            }.map_err(|e| problem(e.to_string()))?;
             vp_token.insert(query_id, json!([presentation]));
         }
         Ok(vp_token)

@@ -45,7 +45,7 @@ function notify(text, bad = false) {
 const when = (seconds) => (seconds ? new Date(seconds * 1000).toLocaleString() : '')
 const short = (id) => (id ? id.slice(0, 8) : '')
 const shortDid = (did) => (did && did.length > 40 ? `${did.slice(0, 24)}…${did.slice(-8)}` : did ?? '')
-const formatName = { 'sd-jwt-vc': 'SD-JWT VC', 'json-ld': 'W3C JSON-LD', dcql: 'DCQL', 'presentation-exchange': 'Presentation Exchange' }
+const formatName = { mso_mdoc: 'ISO mdoc', 'sd-jwt-vc': 'SD-JWT VC', 'json-ld': 'W3C JSON-LD', dcql: 'DCQL', 'presentation-exchange': 'Presentation Exchange' }
 
 function scalarClaims(object) {
   const dl = el('dl', { cls: 'claims' })
@@ -568,7 +568,8 @@ async function openidRequestCard(request) {
       }, 'danger'),
       preview
         ? button('Share', async () => {
-            const sent = await invoke('present_openid_request', { id: request.id })
+            const chosen = Object.fromEntries(Object.entries(preview).map(([id, shared]) => [id, shared.credential_id]))
+            const sent = await invoke('present_openid_request', { id: request.id, chosen })
             notify(sent.redirect_uri ? `Presentation sent. The verifier continues at ${sent.redirect_uri}` : 'Presentation sent')
             await refreshInbox()
           }, 'primary')

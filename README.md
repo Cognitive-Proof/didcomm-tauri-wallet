@@ -58,6 +58,12 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
 
 - OpenID4VC, as wallet, against Credo's OpenID4VC issuer and verifier (`@credo-ts/openid4vc`, OpenID4VCI 1.0 and
   OpenID4VP 1.0):
+  - ISO mdoc (`mso_mdoc`) holder support for ES256, P-256 device keys and SHA-256 item digests. Add the issuer CA
+    under Trusted issuers. The wallet checks the document signer certificate and its mDL signing EKU, the signed
+    validity interval, device key and item digests. DCQL requests need a matching `doctype_value` and explicit
+    namespace and element paths. The device signs the OpenID4VP transcript for direct_post or direct_post.jwt.
+    A referenced token status list must confirm valid status before sharing, subject to the list cache.
+    Run `OWT_REQUIRE_INTEROP=1 cargo test -p owt-agent --test credo_interop mdoc_openid` with the Credo peer installed.
   - OpenID4VCI: a credential offer link (`openid-credential-offer://` or `haip-vci://`, by value or
     `credential_offer_uri`) is read, with the issuer's and authorization server's metadata, and kept until the user
     accepts. The pre-authorized code flow, with a transaction code when the issuer sends one (a wrong code may be
@@ -248,7 +254,7 @@ the Credo peer isn't installed.
 - **Reusable invitations** don't move to a new mediator: their DID is in the invitation, so it stays registered at
   the mediator it names (kept as a retired mediator, still picked up from).
 - **More credential formats**: Data Integrity (`DataIntegrityProof` cryptosuites such as `eddsa-rdfc-2022`), BBS+
-  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc. Issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
+  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc proximity exchange. Issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
   CWT list signed with a DID (Credo signs CWT lists only with X.509), separate trusted certificates for status
   lists, and status lists for X.509 issuers of JSON-LD credentials.
 - **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
@@ -265,7 +271,7 @@ the Credo peer isn't installed.
 - **OpenID4VC**: deferred issuance, encrypted credential responses, wallet and key attestations (and so wallet
   authentication at PAR), and batch issuance. Verifiers identified by verifier attestations or OpenID Federation;
   certificate revocation (CRLs, OCSP) for X.509 verifiers and issuers, and trust lists (the wallet trusts only the CAs the user
-  adds); Presentation Exchange over OpenID4VP; the Digital Credentials API; mdoc. The sign-in redirect uses a
+  adds); Presentation Exchange over OpenID4VP; the Digital Credentials API; mdoc device MACs. The sign-in redirect uses a
   loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted
   domain. The camera scanner needs a camera the system webview lets the app use.
 - **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but

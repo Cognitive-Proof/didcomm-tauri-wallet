@@ -141,7 +141,14 @@ fn no_match(query_id: &str) -> Error {
 impl CredentialQuery {
     /// Whether `candidate` answers this query, and which of its claims to disclose if so.
     pub fn match_credential(&self, candidate: &Candidate<'_>) -> Option<Match> {
-        if self.format != SD_JWT_VC_FORMAT || candidate.format != SD_JWT_VC_FORMAT {
+        if self.format == "mso_mdoc" {
+            use crate::path::PathElement::Key;
+            let claims = self.claims.as_ref()?;
+            if candidate.format != self.format || self.meta.as_ref()?.get("doctype_value")?.as_str()? != candidate.vct
+                || claims.is_empty() || claims.iter().any(|q| !matches!(q.path.as_slice(), [Key(_), Key(_)])) {
+                return None;
+            }
+        } else if self.format != SD_JWT_VC_FORMAT || candidate.format != SD_JWT_VC_FORMAT {
             return None;
         }
         if let Some(vcts) = self.meta.as_ref().and_then(|m| m.get("vct_values")).and_then(Value::as_array) {

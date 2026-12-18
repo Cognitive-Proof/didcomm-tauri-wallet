@@ -156,6 +156,13 @@ pub struct CredentialRecord {
 impl CredentialRecord {
     /// Whether it may be presented: not known to be revoked or suspended.
     pub fn is_usable(&self) -> bool {
+        if let StoredCredential::Mdoc(doc) = &self.credential {
+            let now = owt_didcomm::message::now_seconds();
+            if now < doc.valid_from || now >= doc.valid_until || (doc.status.is_some()
+                && !matches!(self.status.as_ref().and_then(|s| s.status.as_ref()), Some(owt_vc::status::Status::Valid))) {
+                return false;
+            }
+        }
         self.status.as_ref().is_none_or(crate::status::CredentialStatus::is_usable)
     }
 }
@@ -164,6 +171,7 @@ impl CredentialRecord {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StoredCredential {
+    Mdoc(owt_vc::mdoc::VerifiedMdoc),
     SdJwt(owt_vc::VerifiedSdJwt),
     JsonLd(owt_vc::VerifiedLdCredential),
 }
@@ -171,6 +179,8 @@ pub enum StoredCredential {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CredentialFormat {
+    #[serde(rename = "mso_mdoc")]
+    Mdoc,
     /// SD-JWT VC (`dc+sd-jwt`, Aries RFC 0884).
     #[default]
     SdJwtVc,

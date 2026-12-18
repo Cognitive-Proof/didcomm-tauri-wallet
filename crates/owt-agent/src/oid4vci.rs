@@ -333,7 +333,13 @@ impl Agent {
             let format = config.get("format").and_then(Value::as_str).unwrap_or("").to_string();
             let methods = strings(config.get("cryptographic_binding_methods_supported"));
             let algs = strings(config.pointer("/proof_types_supported/jwt/proof_signing_alg_values_supported"));
-            let unsupported = if !SD_JWT_FORMATS.contains(&format.as_str()) {
+            let mdoc = format == "mso_mdoc";
+            let unsupported = if mdoc {
+                if config["doctype"].as_str().is_none_or(str::is_empty) || (!methods.is_empty() && !methods.iter().any(|m| m == "cose_key" || m == "jwk"))
+                    || (!algs.is_empty() && !algs.iter().any(|a| a == "ES256")) {
+                    Some("mdoc requires a doctype and P-256 device binding".to_string())
+                } else { None }
+            } else if !SD_JWT_FORMATS.contains(&format.as_str()) {
                 Some(format!("the {format} format is not supported yet"))
             } else if !methods.is_empty() && !methods.iter().any(|m| m == "did:key" || m == "jwk") {
                 Some("the issuer binds credentials to keys this wallet can't make".to_string())
@@ -345,7 +351,7 @@ impl Agent {
             credentials.push(OfferedCredential {
                 configuration_id: id,
                 format,
-                vct: config.get("vct").and_then(Value::as_str).map(str::to_string),
+                vct: config.get(if mdoc { "doctype" } else { "vct" }).and_then(Value::as_str).map(str::to_string),
                 name: display_name(config.pointer("/credential_metadata/display").or(config.get("display"))),
                 unsupported,
             });
@@ -664,8 +670,9 @@ impl Agent {
         let algs = offer.proof_algs.get(index).map(Vec::as_slice).unwrap_or_default();
         // The proof of possession: a fresh key (Ed25519 if the issuer takes it, else P-256), named by did:key when
         // the issuer takes it, else as a JWK
-        let key = new_key(pick_alg(algs).unwrap_or("EdDSA"));
-        let by_did = methods.is_empty() || methods.iter().any(|m| m == "did:key");
+        let mdoc = offered.format == "mso_mdoc";
+        let key = new_key(if mdoc { "ES256" } else { pick_alg(algs).unwrap_or("EdDSA") });
+        let by_did = !mdoc && (methods.is_empty() || methods.iter().any(|m| m == "did:key"));
         let (kid, jwk) = if by_did { (Some(did_key_url(&key.public())), None) } else { (None, Some(key.public().to_jwk())) };
         let mut header = json!({ "typ": PROOF_TYP, "alg": key.alg() });
         match (&kid, &jwk) {
@@ -701,27 +708,33 @@ impl Agent {
 
         let holder = HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key, created_at: now_seconds() };
         let issuer_anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
-        let vc = {
-            let store = self.store();
-            let sd_jwt = SdJwt::parse(&compact).map_err(|e| problem(e.to_string()))?;
-            if sd_jwt.kb_jwt.is_some() {
-                return Err(problem("an issued credential must not have a Key Binding JWT"));
+        let credential = if mdoc {
+            StoredCredential::Mdoc(owt_vc::mdoc::VerifiedMdoc::verify(&compact, offered.vct.as_deref().unwrap_or_default(),
+                &holder.key.public(), &issuer_anchors, now_seconds()).map_err(|e| problem(e.to_string()))?)
+        } else {
+            let vc = {
+                let store = self.store();
+                let sd_jwt = SdJwt::parse(&compact).map_err(|e| problem(e.to_string()))?;
+                if sd_jwt.kb_jwt.is_some() {
+                    return Err(problem("an issued credential must not have a Key Binding JWT"));
+                }
+                crate::status::verify_issued(&sd_jwt, &store, &issuer_anchors)?
+            };
+            if let Some(vct) = &offered.vct {
+                if &vc.vct != vct {
+                    return Err(problem(format!("the issuer sent a {} credential, not the {vct} offered", vc.vct)));
+                }
             }
-            crate::status::verify_issued(&sd_jwt, &store, &issuer_anchors)?
+            check_bound(vc.cnf(), &holder)?;
+            StoredCredential::SdJwt(vc)
         };
-        if let Some(vct) = &offered.vct {
-            if &vc.vct != vct {
-                return Err(problem(format!("the issuer sent a {} credential, not the {vct} offered", vc.vct)));
-            }
-        }
-        check_bound(vc.cnf(), &holder)?;
 
         let mut record = CredentialRecord {
             id: uuid::Uuid::new_v4().to_string(),
             connection_id: None,
             exchange_id: Some(offer.id.clone()),
             holder_key_id: Some(holder.id.clone()),
-            credential: StoredCredential::SdJwt(vc),
+            credential,
             received_at: now_seconds(),
             status: None,
         };

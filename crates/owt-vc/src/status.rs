@@ -172,6 +172,13 @@ pub fn verify_token_status_list(
     issuer_anchors: &[Certificate],
     now: u64,
 ) -> Result<TokenStatusList> {
+    verify_list_for(body, uri, &credential.iss, &credential.issuer_x5c, resolver, issuer_anchors, now)
+}
+
+/// Verify a list against the issuer and certificate chain of an already verified credential.
+pub fn verify_list_for(
+    body: &[u8], uri: &str, issuer: &str, certs: &[String], resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64,
+) -> Result<TokenStatusList> {
     let text = std::str::from_utf8(body).ok().map(str::trim).filter(|t| t.starts_with("ey"));
     let claims = match text {
         Some(jwt) => {
@@ -184,9 +191,9 @@ pub fn verify_token_status_list(
                 ListSigner::X509(x5c_chain(&jwt.header)?)
             } else {
                 let kid = jwt.kid().ok_or_else(|| invalid("the status list names no key (kid)"))?;
-                ListSigner::Kid(if kid.starts_with('#') { format!("{}{kid}", jwt.claim("iss").unwrap_or(&credential.iss)) } else { kid.to_string() })
+                ListSigner::Kid(if kid.starts_with('#') { format!("{}{kid}", jwt.claim("iss").unwrap_or(issuer)) } else { kid.to_string() })
             };
-            jwt.verify(&signer_key(signer, credential, resolver, issuer_anchors, now)?)?;
+            jwt.verify(&signer_key(signer, issuer, certs, resolver, issuer_anchors, now)?)?;
             let list = jwt.claims.get("status_list").ok_or_else(|| malformed("no status_list in the status list"))?;
             let lst = list.get("lst").and_then(Value::as_str).ok_or_else(|| malformed("status_list without lst"))?;
             ListClaims {
@@ -208,7 +215,7 @@ pub fn verify_token_status_list(
             if cose.x5chain.is_empty() {
                 return Err(Error::Unsupported("CWT status lists signed without an X.509 certificate (x5chain)".into()));
             }
-            let key = signer_key(ListSigner::X509(cose.x5chain.clone()), credential, resolver, issuer_anchors, now)?;
+            let key = signer_key(ListSigner::X509(cose.x5chain.clone()), issuer, certs, resolver, issuer_anchors, now)?;
             cose.verify(&key)?;
             cose::status_list_claims(&cose.payload)?
         }
@@ -228,20 +235,20 @@ pub fn verify_token_status_list(
 }
 
 /// The key a list's signer signs with, if it may sign the list of `credential`.
-fn signer_key(signer: ListSigner, credential: &VerifiedSdJwt, resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64) -> Result<PublicKey> {
+fn signer_key(signer: ListSigner, issuer: &str, certs: &[String], resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64) -> Result<PublicKey> {
     match signer {
         ListSigner::Kid(kid) => {
-            if !credential.issuer_x5c.is_empty() {
+            if !certs.is_empty() {
                 return Err(invalid("the credential's issuer signs with an X.509 certificate, its status list with a DID"));
             }
-            if !same_did(did_of(&kid), &credential.iss) {
-                return Err(invalid(format!("the status list is signed by {kid}, not by the credential's issuer {}", credential.iss)));
+            if !same_did(did_of(&kid), issuer) {
+                return Err(invalid(format!("the status list is signed by {kid}, not by the credential's issuer {}", issuer)));
             }
-            let doc = resolver.resolve(&credential.iss)?;
+            let doc = resolver.resolve(issuer)?;
             Ok(doc.assertion_key(&kid).ok_or_else(|| invalid(format!("{kid} is not a key the issuer signs with")))?.key.clone())
         }
         ListSigner::X509(chain) => {
-            let issuer_chain = credential.issuer_chain()?;
+            let issuer_chain = certs.iter().map(|c| Certificate::from_base64(c)).collect::<Result<Vec<_>>>()?;
             let Some(issuer_leaf) = issuer_chain.first() else {
                 return Err(invalid("the status list is signed with an X.509 certificate, but the credential's issuer is a DID"));
             };
@@ -366,7 +373,7 @@ fn inflate(reader: impl Read) -> Result<Vec<u8>> {
 
 /// The little of COSE (RFC 9052) and CWT (RFC 8392) a status list needs: a COSE_Sign1 with an `x5chain`, and the
 /// status list claims.
-mod cose {
+pub(crate) mod cose {
     use ciborium::Value as Cbor;
     use owt_didcomm::PublicKey;
 
@@ -383,7 +390,7 @@ mod cose {
     const STATUS_LIST: i128 = 65533;
     const TTL: i128 = 65534;
 
-    pub(super) struct Sign1 {
+    pub(crate) struct Sign1 {
         alg: &'static str,
         pub typ: Option<String>,
         pub x5chain: Vec<Certificate>,

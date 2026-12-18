@@ -102,7 +102,7 @@ pub(crate) fn ld_loader(store: &Store) -> StaticLoader {
 fn ld_records(store: &Store) -> impl Iterator<Item = (&CredentialRecord, &VerifiedLdCredential)> {
     store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| match &c.credential {
         StoredCredential::JsonLd(vc) => Some((c, vc)),
-        StoredCredential::SdJwt(_) => None,
+        StoredCredential::SdJwt(_) | StoredCredential::Mdoc(_) => None,
     })
 }
 

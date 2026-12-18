@@ -1692,3 +1692,64 @@ async fn pex_request(credo: &Credo, credo_connection: &Value, events: &mut broad
     agent.decline_proof_request(&request.id, None).await.unwrap();
     can_answer
 }
+
+#[tokio::test]
+async fn mdoc_openid() {
+    use owt_agent::oid4vp::TrustUse;
+    use owt_vc::status::Status;
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+    let root = credo.call("GET", "/x509/issuer-root", json!({})).await;
+    let list = credo.call("POST", "/status-list", json!({"bits":2,"expires":true,"format":"cwt","signer":"mdoc"})).await;
+    let ns = "org.iso.18013.5.1";
+    let doc = "org.iso.18013.5.1.mDL";
+    let offer = json!({"doctype":doc,"claims":{(ns):{"given_name":"Ann","family_name":"Hidden"}},
+        "status":{"status_list":{"idx":5,"uri":list["uri"]}}});
+    let created = credo.call("POST", "/oid4vci/offer", offer.clone()).await;
+    let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+    assert!(agent.accept_openid_offer(&received.id, None).await.is_err());
+    agent.trust_certificate_for(root["root"].as_str().unwrap(), &[TrustUse::Issuers]).unwrap();
+    let created = credo.call("POST", "/oid4vci/offer", offer).await;
+    let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_offer(&received.id, None).await.unwrap();
+    let credential = credential_received(&mut events).await;
+    assert_eq!(credential.claims[ns]["family_name"], "Hidden");
+    assert_eq!(credential.status.as_ref().unwrap().status, Some(Status::Valid));
+    let query = json!({"credentials":[{"id":"mdl","format":"mso_mdoc","meta":{"doctype_value":doc},
+        "claims":[{"path":[ns,"given_name"],"intent_to_retain":false}]}]});
+    for mode in ["direct_post.jwt", "direct_post"] {
+        let created = credo.call("POST", "/oid4vp/request", json!({"dcqlQuery":query,"responseMode":mode})).await;
+        let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+        let preview = agent.openid_request_preview(&request.id, &Default::default()).unwrap();
+        assert_eq!(preview["mdl"].disclosed.len(), 1);
+        assert_eq!(preview["mdl"].disclosed[0].1, "Ann");
+        agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+        let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified","Error"]).await;
+        assert_eq!(session["state"], "ResponseVerified", "{session}");
+        assert_eq!(session["dcql"]["presentations"]["mdl"][0]["claims"],json!({(doc):{(ns):{"given_name":"Ann"}}}));
+    }
+    assert!(agent.credential_sd_jwt(&credential.id).is_err());
+    let created = credo.call("POST", "/oid4vp/request", json!({"dcqlQuery":query})).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    agent.openid_request_preview(&request.id, &Default::default()).unwrap();
+    credo.call("POST", "/status-list/set", json!({"id":list["id"],"index":5,"status":1})).await;
+    agent.forget_status_lists();
+    assert!(agent.accept_openid_request(&request.id, &Default::default()).await.is_err());
+    assert_eq!(agent.check_credential_status(&credential.id).await.unwrap().unwrap().status, Some(Status::Revoked));
+    assert!(agent.openid_request_preview(&request.id, &Default::default()).is_err());
+
+    // A synthetic PID with a separate namespace and no status reference.
+    let pid = "eu.europa.ec.eudi.pid.1";
+    let created = credo.call("POST", "/oid4vci/offer", json!({"doctype":pid,
+        "claims":{(pid):{"age_over_18":true,"family_name":"Hidden"}}})).await;
+    let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_offer(&received.id, None).await.unwrap();
+    let query = json!({"credentials":[{"id":"pid","format":"mso_mdoc","meta":{"doctype_value":pid},
+        "claims":[{"path":[pid,"age_over_18"],"intent_to_retain":false}]}]});
+    let created = credo.call("POST", "/oid4vp/request", json!({"dcqlQuery":query})).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified","Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+    assert_eq!(session["dcql"]["presentations"]["pid"][0]["claims"], json!({(pid):{(pid):{"age_over_18":true}}}));
+}
