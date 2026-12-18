@@ -50,7 +50,7 @@ fn app_through_the_cloudflare_mediator() {
         return;
     };
     std::env::remove_var("OWT_BIND"); // reachable only through the mediator
-    std::env::set_var("OWT_PICKUP_SECONDS", "1");
+    std::env::set_var("OWT_PICKUP_SECONDS", "120");
     let dir = std::env::temp_dir().join(format!("owt-wallet-mediator-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -63,7 +63,7 @@ fn app_through_the_cloudflare_mediator() {
     ok(&w, "connect_mediator", json!({ "invitation": invitation }));
     let status = ok(&w, "status", json!({}));
     let mediation = &status["mediation"];
-    assert_eq!(mediation["live_delivery"], false, "{status}");
+    assert_eq!(mediation["live_delivery"], true, "{status}");
     let invite = ok(&w, "create_invitation", json!({ "goal": "mediator test", "reusable": false }));
     assert_eq!(ok(&w, "status", json!({}))["mediation"]["recipient_dids"], json!([invite["did"]]));
     eprintln!("connected to the mediator at {}", mediation["routing_did"].as_str().unwrap().get(..40).unwrap());

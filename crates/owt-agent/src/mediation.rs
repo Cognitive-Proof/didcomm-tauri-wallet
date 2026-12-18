@@ -357,8 +357,33 @@ impl Agent {
     /// Needs a WebSocket endpoint at the mediator. The agent asks again when the socket reopens.
     pub async fn start_live_delivery(&self) -> Result<()> {
         let connection_id = self.mediator_connection_id()?;
-        let status = self.send_and_wait(&connection_id, protocols::pickup_live_delivery_change(true)).await?;
-        if status.type_ != PICKUP_STATUS || status.body.get("live_delivery").and_then(Value::as_bool) == Some(false) {
+        let mut request = protocols::pickup_live_delivery_change(true);
+        let connection = self.connection(&connection_id)?;
+        let doc = owt_didcomm::did::resolve_local(&connection.their_did)?;
+        let endpoint = doc.didcomm_v2_services().first().map(|s| s.uri.clone()).unwrap_or_default();
+        let ticketed = crate::transport::is_http(&endpoint);
+        if ticketed && self.inner.ws.pickup(&connection_id).is_none() {
+            request.body["request_socket"] = Value::Bool(true);
+            let offer = self.send_and_wait(&connection_id, request).await?;
+            let invalid = || AgentError::Send("mediator does not offer ticketed live delivery".into());
+            if offer.type_ != PICKUP_STATUS || offer.from.as_ref() != Some(&connection.their_did) {
+                return Err(invalid());
+            }
+            let ticket = offer.body_str("socket_ticket").filter(|v| v.len() == 43).ok_or_else(invalid)?;
+            let nonce = offer.body_str("socket_nonce").filter(|v| v.len() == 36).ok_or_else(invalid)?;
+            self.inner.ws.open_pickup(self, &connection_id, &endpoint, ticket).await?;
+            request = protocols::pickup_live_delivery_change(true);
+            request.body["socket_nonce"] = Value::String(nonce.to_owned());
+        }
+        let status = match self.send_and_wait(&connection_id, request).await {
+            Ok(status) => status,
+            Err(e) => {
+                self.inner.ws.end_pickup(&connection_id);
+                return Err(e);
+            }
+        };
+        if status.type_ != PICKUP_STATUS || status.body.get("live_delivery").and_then(Value::as_bool) != Some(true) {
+            self.inner.ws.end_pickup(&connection_id);
             return Err(reply_error("live-delivery-change", &status));
         }
         {
@@ -382,22 +407,30 @@ impl Agent {
             }
             store.save()?;
         }
-        self.send_and_wait(&connection_id, protocols::pickup_live_delivery_change(false)).await?;
+        let result = self.send_and_wait(&connection_id, protocols::pickup_live_delivery_change(false)).await;
+        self.inner.ws.end_pickup(&connection_id);
+        result?;
         Ok(())
     }
 
     /// A WebSocket closed. When it carried live delivery from our mediator, reopen it and ask again, with backoff.
     pub(crate) fn websocket_closed(&self, uri: &str) {
         self.inner.ws.remove(uri);
+        self.restart_live_delivery();
+    }
+
+    pub(crate) fn restart_live_delivery(&self) {
         let live = self.store().data.mediation.as_ref().is_some_and(|m| m.live_delivery);
         if !live || self.inner.reconnecting.swap(true, Ordering::SeqCst) {
             return;
         }
-        let agent = self.clone();
+        let weak = std::sync::Arc::downgrade(&self.inner);
         tokio::spawn(async move {
             let mut delay = Duration::from_secs(1);
             loop {
                 tokio::time::sleep(delay).await;
+                let Some(inner) = weak.upgrade() else { return };
+                let agent = Agent { inner };
                 let still_live = agent.store().data.mediation.as_ref().is_some_and(|m| m.live_delivery);
                 if !still_live {
                     break;
@@ -410,7 +443,9 @@ impl Agent {
                     }
                 }
             }
-            agent.inner.reconnecting.store(false, Ordering::SeqCst);
+            if let Some(inner) = weak.upgrade() {
+                inner.reconnecting.store(false, Ordering::SeqCst);
+            }
         });
     }
 }

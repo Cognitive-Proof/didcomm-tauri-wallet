@@ -55,9 +55,79 @@ pub fn is_http(uri: &str) -> bool {
 #[derive(Default)]
 pub struct WsPool {
     sockets: Mutex<HashMap<String, mpsc::UnboundedSender<String>>>,
+    // Ticket sockets belong to one mediator connection, never to every user of its URL.
+    pickup: Mutex<HashMap<String, mpsc::Sender<String>>>,
 }
 
 impl WsPool {
+    pub(crate) fn pickup(&self, id: &str) -> Option<mpsc::Sender<String>> {
+        self.pickup.lock().unwrap().get(id).filter(|tx| !tx.is_closed()).cloned()
+    }
+
+    pub(crate) fn end_pickup(&self, id: &str) {
+        self.pickup.lock().unwrap().remove(id);
+    }
+
+    pub(crate) async fn open_pickup(&self, agent: &Agent, id: &str, endpoint: &str, token: &str) -> Result<()> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let fail = || AgentError::Send("mediator WebSocket handshake failed".into());
+        let mut url = url::Url::parse(endpoint).map_err(|_| fail())?;
+        let scheme = match url.scheme() {
+            "https" => "wss",
+            "http" if matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")) => "ws",
+            _ => return Err(fail()),
+        };
+        if url.query().is_some() || url.fragment().is_some() || !url.username().is_empty() || url.password().is_some() {
+            return Err(fail());
+        }
+        url.set_scheme(scheme).map_err(|_| fail())?;
+        let mut request = url.as_str().into_client_request().map_err(|_| fail())?;
+        let mut auth = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| fail())?;
+        auth.set_sensitive(true);
+        request.headers_mut().insert("authorization", auth);
+        let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(10),
+            tokio_tungstenite::connect_async(request)).await.map_err(|_| fail())?.map_err(|_| fail())?;
+        let (tx, mut rx) = mpsc::channel::<String>(16);
+        let weak_tx = tx.downgrade();
+        self.pickup.lock().unwrap().insert(id.to_owned(), tx);
+        let weak = std::sync::Arc::downgrade(&agent.inner);
+        let id = id.to_owned();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    outgoing = rx.recv() => {
+                        let Some(text) = outgoing else { break };
+                        if socket.send(WsMessage::Text(text.into())).await.is_err() { break }
+                    }
+                    incoming = socket.next() => {
+                        let data = match incoming {
+                            Some(Ok(WsMessage::Text(text))) if text.len() <= 1024 * 1024 => text.as_bytes().to_vec(),
+                            Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
+                            _ => break,
+                        };
+                        let Some(inner) = weak.upgrade() else { break };
+                        tokio::spawn(Agent { inner }.receive_owned(data));
+                    }
+                }
+            }
+            if let (Some(inner), Some(tx)) = (weak.upgrade(), weak_tx.upgrade()) {
+                let agent = Agent { inner };
+                let lost = {
+                    let mut channels = agent.inner.ws.pickup.lock().unwrap();
+                    let current = channels.get(&id).is_some_and(|v| v.same_channel(&tx));
+                    if current { channels.remove(&id); }
+                    current
+                };
+                if lost && agent.mediation().is_some_and(|m| m.connection_id == id) {
+                    agent.restart_live_delivery();
+                    agent.emit(AgentEvent::TransportClosed { uri: url.to_string() });
+                }
+            }
+            let _ = socket.close(None).await;
+        });
+        Ok(())
+    }
+
     /// Send on the open socket to `uri`, opening one if there is none.
     pub async fn send(&self, agent: &Agent, uri: &str, payload: String) -> Result<()> {
         let open = self.sockets.lock().unwrap().get(uri).filter(|tx| !tx.is_closed()).cloned();

@@ -544,7 +544,16 @@ impl Agent {
             (route, packed)
         };
         tracing::debug!(r#type = %message.type_, uri = %route.uri, hops = route.routing_keys.len(), "sending DIDComm v2 message");
-        self.deliver(&route.uri, serde_json::to_string(&packed).unwrap()).await
+        let payload = serde_json::to_string(&packed).unwrap();
+        if matches!(message.type_.as_str(), PICKUP_STATUS_REQUEST | PICKUP_DELIVERY_REQUEST | PICKUP_MESSAGES_RECEIVED | PICKUP_LIVE_DELIVERY_CHANGE) {
+            if let Some(tx) = self.inner.ws.pickup(connection_id) {
+                return tx.try_send(payload).map_err(|_| AgentError::Send("mediator WebSocket unavailable".into()));
+            }
+            if message.body.get("socket_nonce").is_some() {
+                return Err(AgentError::Send("mediator WebSocket disconnected".into()));
+            }
+        }
+        self.deliver(&route.uri, payload).await
     }
 
     /// Put an encrypted message on the wire to `uri`.
