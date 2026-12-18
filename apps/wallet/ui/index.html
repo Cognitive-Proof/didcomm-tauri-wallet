@@ -104,11 +104,20 @@
       <section id="tab-inbox" class="tab-page" hidden>
         <header class="page-head">
           <h2>Requests</h2>
-          <div class="actions"><button id="show-link">Paste a link</button></div>
+          <div class="actions"><button id="show-scan">Scan QR code</button><button id="show-link">Paste a link</button></div>
         </header>
+        <div id="scan-panel" class="panel" hidden>
+          <label>Hold the QR code up to the camera, or read it from an image</label>
+          <video id="scan-video" class="scan-video" autoplay muted playsinline></video>
+          <p id="scan-status" class="muted small"></p>
+          <div class="actions">
+            <button type="button" id="scan-image">Choose image…</button>
+            <button type="button" id="scan-stop">Close</button>
+          </div>
+        </div>
         <form id="link-form" class="panel" hidden>
           <label for="link-input">Credential offer or presentation request link</label>
-          <textarea id="link-input" rows="3" placeholder="openid-credential-offer://… or openid4vp://…"></textarea>
+          <textarea id="link-input" rows="3" placeholder="openid-credential-offer://… or openid4vp://… (or paste a QR code image)"></textarea>
           <div class="actions"><button type="submit" class="primary">Open</button></div>
         </form>
         <ul id="inbox-list" class="cards"></ul>
@@ -138,6 +147,19 @@
               <button type="button" id="live-toggle" hidden>Enable live delivery</button>
               <button type="button" id="pickup">Fetch messages</button>
               <button type="submit" class="primary">Use this mediator</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
+          <h3>Trusted verifiers</h3>
+          <p class="muted">Verifiers identified by an X.509 certificate are answered only when their certificate comes from a CA you trust here. Add the CA certificate a verifier (or its trust scheme) publishes.</p>
+          <ul id="trusted-list" class="list compact"></ul>
+          <form id="trust-form">
+            <label for="trust-input">CA certificate (PEM)</label>
+            <textarea id="trust-input" rows="3" class="mono" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+            <div class="actions">
+              <button type="button" id="trust-file">Choose file…</button>
+              <button type="submit" class="primary">Trust</button>
             </div>
           </form>
         </div>

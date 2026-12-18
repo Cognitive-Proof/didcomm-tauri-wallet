@@ -133,7 +133,8 @@ pub struct HolderKey {
     pub kid: Option<String>,
     /// The public JWK, when the binding carries the key itself.
     pub jwk: Option<Value>,
-    pub key: Ed25519KeyPair,
+    /// Ed25519, or P-256 for an OpenID4VCI issuer that takes ES256 proofs only.
+    pub key: owt_didcomm::SigningKey,
     pub created_at: u64,
 }
 
@@ -272,6 +273,9 @@ pub struct WalletData {
     /// OpenID4VP presentation requests (see [`crate::oid4vp`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub openid_requests: Vec<crate::oid4vp::OpenIdRequest>,
+    /// Certificates trusted to vouch for OpenID4VP verifiers (see [`crate::oid4vp`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trusted_certificates: Vec<crate::oid4vp::TrustedCertificate>,
     /// Backups, if set up (see [`crate::backup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSettings>,

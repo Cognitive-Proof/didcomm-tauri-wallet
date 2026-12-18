@@ -117,3 +117,5 @@ dialog pre { max-height: 60vh; overflow: auto; background: var(--bg); padding: 1
 #restore summary { cursor: pointer; }
 .recovery { border: 1px solid var(--accent, #3b6); border-radius: 8px; padding: 12px; margin: 8px 0; }
 .recovery-key { font-size: 1.25em; letter-spacing: 0.05em; user-select: all; word-break: break-all; }
+
+.scan-video { width: 100%; max-height: 320px; background: #111; border-radius: 6px; object-fit: contain; }

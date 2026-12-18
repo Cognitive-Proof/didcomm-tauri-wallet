@@ -245,3 +245,121 @@ fn app_commands_against_credo() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Invokes a command with a raw body (bytes), as the window does for images and camera frames.
+fn invoke_raw(window: &WebviewWindow<MockRuntime>, cmd: &str, bytes: Vec<u8>, headers: &[(&'static str, String)]) -> Result<Value, String> {
+    let mut map = tauri::http::HeaderMap::new();
+    for (name, value) in headers {
+        map.insert(*name, value.parse().unwrap());
+    }
+    get_ipc_response(
+        window,
+        InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: InvokeBody::Raw(bytes),
+            headers: map,
+            invoke_key: INVOKE_KEY.to_string(),
+        },
+    )
+    .map(|body| body.deserialize::<Value>().unwrap())
+    .map_err(|e| e.as_str().map(str::to_string).unwrap_or_else(|| e.to_string()))
+}
+
+/// A QR code of `text`: its luma (8 pixels a module, with a quiet zone), and its width.
+fn qr_luma(text: &str) -> (Vec<u8>, usize) {
+    let code = qrcode::QrCode::new(text.as_bytes()).unwrap();
+    let modules = code.width();
+    let colors = code.to_colors();
+    let (scale, quiet) = (8, 4);
+    let side = (modules + 2 * quiet) * scale;
+    let mut luma = vec![255u8; side * side];
+    for y in 0..side {
+        for x in 0..side {
+            let (mx, my) = ((x / scale).wrapping_sub(quiet), (y / scale).wrapping_sub(quiet));
+            if mx < modules && my < modules && colors[my * modules + mx] == qrcode::Color::Dark {
+                luma[y * side + x] = 0;
+            }
+        }
+    }
+    (luma, side)
+}
+
+/// The ways links reach the app (QR code image or camera frame, a pasted link), the sign-in some offers need (the
+/// browser comes back to the app on a loopback address), and verifiers identified by X.509 certificates.
+#[test]
+fn links_sign_in_and_trusted_verifiers() {
+    let Some(credo) = Credo::start() else { return };
+    std::env::set_var("OWT_NO_BROWSER", "1");
+    let dir = std::env::temp_dir().join(format!("owt-app-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, w) = app(&dir.join("wallet.owt"));
+    ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
+    assert_eq!(ok(&w, "take_links", json!({})), json!([]));
+
+    // A QR code, from an image and from a camera frame
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": "https://example.org/Membership", "claims": { "level": "silver" } }));
+    let link = offer["offer"].as_str().unwrap();
+    let (luma, side) = qr_luma(link);
+    let frame = invoke_raw(&w, "scan_frame", luma.clone(), &[("width", side.to_string()), ("height", side.to_string())]).unwrap();
+    assert_eq!(frame, json!(link));
+    let mut png = Vec::new();
+    image::GrayImage::from_raw(side as u32, side as u32, luma).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    assert_eq!(invoke_raw(&w, "scan_image", png, &[]).unwrap(), json!(link));
+    let blank = invoke_raw(&w, "scan_frame", vec![255; 100 * 100], &[("width", "100".into()), ("height", "100".into())]).unwrap();
+    assert_eq!(blank, Value::Null);
+    let opened = ok(&w, "open_link", json!({ "link": frame }));
+    assert_eq!(opened["kind"], "offer");
+    assert_eq!(ok(&w, "accept_openid_offer", json!({ "id": opened["offer"]["id"], "txCode": null }))["state"], "done");
+
+    // An offer that needs a sign-in: the app opens the issuer's page (here: the test fetches it, as a browser
+    // would) and takes the answer on a loopback address
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": "https://example.org/Membership", "claims": { "level": "gold" }, "signIn": true }));
+    let opened = ok(&w, "open_link", json!({ "link": offer["offer"] }));
+    assert_eq!(opened["offer"]["sign_in"], true);
+    let id = opened["offer"]["id"].clone();
+    let page = ok(&w, "sign_in_openid_offer", json!({ "id": id }));
+    let back = reqwest::blocking::get(page.as_str().unwrap()).unwrap();
+    assert!(back.url().as_str().starts_with("http://127.0.0.1:"), "{}", back.url());
+    assert!(back.text().unwrap().contains("You can close this tab"));
+    poll("the signed-in offer", || {
+        let offers = ok(&w, "openid_offers", json!({}));
+        offers.as_array().unwrap().iter().find(|o| o["id"] == id && o["state"] == "done").cloned()
+    });
+    assert_eq!(ok(&w, "credentials", json!({})).as_array().unwrap().len(), 2);
+
+    // A verifier identified by its certificate: refused, then trusted through its CA
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": membership_query(), "x509": "san_dns" }));
+    let untrusted = invoke(&w, "open_link", json!({ "link": created["request"] })).unwrap_err();
+    assert!(untrusted.contains("Trusted verifiers"), "{untrusted}");
+    let ca = credo.call("GET", "/x509/verifier-root", json!({}));
+    let pem_file = dir.join("verifier-ca.pem");
+    std::fs::write(&pem_file, ca["root"].as_str().unwrap()).unwrap();
+    let trusted = ok(&w, "trust_certificate", json!({ "certificate": null, "path": pem_file }));
+    assert_eq!(trusted["is_ca"], true);
+    assert_eq!(ok(&w, "trusted_certificates", json!({})).as_array().unwrap().len(), 1);
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": membership_query(), "x509": "san_dns" }));
+    let opened = ok(&w, "open_link", json!({ "link": created["request"] }));
+    assert_eq!(opened["kind"], "request");
+    assert_eq!(opened["request"]["verifier"], "localhost");
+    assert!(opened["request"]["certificate"]["trusted_via"].as_str().unwrap().contains("Credo test verifier CA"));
+    ok(&w, "present_openid_request", json!({ "id": opened["request"]["id"] }));
+    poll("Credo to verify", || {
+        let session = credo.call("POST", "/oid4vp/session", json!({ "id": created["sessionId"] }));
+        (session["state"] == "ResponseVerified").then_some(())
+    });
+    ok(&w, "untrust_certificate", json!({ "sha256": trusted["sha256"] }));
+    assert_eq!(ok(&w, "trusted_certificates", json!({})), json!([]));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn membership_query() -> Value {
+    json!({ "credentials": [{
+        "id": "membership", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/Membership"] },
+        "claims": [{ "path": ["level"] }]
+    }] })
+}

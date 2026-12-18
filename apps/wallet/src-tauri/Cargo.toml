@@ -17,12 +17,19 @@ tauri-build = { version = "2", features = [] }
 owt-agent.workspace = true
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+tauri-plugin-deep-link = "2"
+rqrr = "0.10"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
+
 [dev-dependencies]
 tauri = { version = "2", features = ["test"] }
 reqwest = { workspace = true, features = ["blocking"] }
+qrcode = { version = "0.14", default-features = false }

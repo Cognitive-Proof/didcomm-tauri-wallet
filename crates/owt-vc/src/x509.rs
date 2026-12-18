@@ -1,0 +1,242 @@
+//! X.509 certificates, as OpenID4VP verifiers present them (`x5c`): parsing, the names and key they carry, and
+//! validating a chain up to a certificate the wallet trusts.
+//!
+//! Signatures: ECDSA P-256 with SHA-256 and Ed25519, the algorithms of HAIP and the EUDI registrars. No revocation
+//! (CRL, OCSP) checks yet.
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use owt_didcomm::encoding::b64url_encode;
+use owt_didcomm::PublicKey;
+use sha2::{Digest, Sha256};
+use x509_cert::der::asn1::ObjectIdentifier;
+use x509_cert::der::{Decode, DecodePem, Encode};
+use x509_cert::ext::pkix::name::GeneralName;
+use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
+
+use crate::error::{malformed, Error, Result};
+
+const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+const PRIME256V1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
+const SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
+const BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+
+fn invalid(message: impl Into<String>) -> Error {
+    Error::Invalid(message.into())
+}
+
+/// A parsed certificate and its DER encoding.
+#[derive(Clone, Debug)]
+pub struct Certificate {
+    der: Vec<u8>,
+    cert: x509_cert::Certificate,
+}
+
+impl PartialEq for Certificate {
+    fn eq(&self, other: &Self) -> bool {
+        self.der == other.der
+    }
+}
+
+impl Certificate {
+    pub fn from_der(der: &[u8]) -> Result<Self> {
+        let cert = x509_cert::Certificate::from_der(der).map_err(|e| malformed(format!("certificate: {e}")))?;
+        Ok(Self { der: der.to_vec(), cert })
+    }
+
+    /// From an `x5c` entry: standard base64 of the DER.
+    pub fn from_base64(text: &str) -> Result<Self> {
+        let der = STANDARD.decode(text.trim()).map_err(|_| malformed("certificate: not base64"))?;
+        Self::from_der(&der)
+    }
+
+    /// From PEM (`-----BEGIN CERTIFICATE-----`) or base64 DER, as a user pastes it.
+    pub fn parse(text: &str) -> Result<Self> {
+        let text = text.trim();
+        if text.starts_with("-----BEGIN") {
+            let cert = x509_cert::Certificate::from_pem(text.as_bytes()).map_err(|e| malformed(format!("certificate: {e}")))?;
+            let der = cert.to_der().map_err(|e| malformed(format!("certificate: {e}")))?;
+            return Ok(Self { der, cert });
+        }
+        Self::from_base64(text)
+    }
+
+    pub fn der(&self) -> &[u8] {
+        &self.der
+    }
+
+    pub fn to_base64(&self) -> String {
+        STANDARD.encode(&self.der)
+    }
+
+    /// The SHA-256 of the DER, base64url: what an `x509_hash` client identifier names.
+    pub fn sha256(&self) -> String {
+        b64url_encode(Sha256::digest(&self.der))
+    }
+
+    pub fn subject(&self) -> String {
+        self.cert.tbs_certificate.subject.to_string()
+    }
+
+    pub fn issuer(&self) -> String {
+        self.cert.tbs_certificate.issuer.to_string()
+    }
+
+    /// The subject's common name, if it has one.
+    pub fn common_name(&self) -> Option<String> {
+        self.subject().split(',').find_map(|part| part.trim().strip_prefix("CN=").map(str::to_string))
+    }
+
+    fn validity(&self) -> (u64, u64) {
+        let validity = &self.cert.tbs_certificate.validity;
+        (validity.not_before.to_unix_duration().as_secs(), validity.not_after.to_unix_duration().as_secs())
+    }
+
+    /// The validity period, as Unix seconds.
+    pub fn not_after(&self) -> u64 {
+        self.validity().1
+    }
+
+    pub fn public_key(&self) -> Result<PublicKey> {
+        let spki = &self.cert.tbs_certificate.subject_public_key_info;
+        let bits = spki.subject_public_key.as_bytes().ok_or_else(|| malformed("certificate key"))?;
+        match spki.algorithm.oid {
+            EC_PUBLIC_KEY => {
+                let curve = spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<ObjectIdentifier>().ok());
+                if curve != Some(PRIME256V1) {
+                    return Err(Error::Unsupported("a certificate EC key on a curve other than P-256".into()));
+                }
+                Ok(PublicKey::p256_from_sec1(bits)?)
+            }
+            ED25519 => Ok(PublicKey::Ed25519(bits.try_into().map_err(|_| malformed("Ed25519 certificate key"))?)),
+            other => Err(Error::Unsupported(format!("certificate key algorithm {other}"))),
+        }
+    }
+
+    fn extension(&self, oid: ObjectIdentifier) -> Option<&[u8]> {
+        self.cert.tbs_certificate.extensions.as_ref()?.iter().find(|e| e.extn_id == oid).map(|e| e.extn_value.as_bytes())
+    }
+
+    /// The DNS names in its Subject Alternative Name.
+    pub fn dns_names(&self) -> Vec<String> {
+        let Some(san) = self.extension(SUBJECT_ALT_NAME).and_then(|der| SubjectAltName::from_der(der).ok()) else { return Vec::new() };
+        san.0
+            .into_iter()
+            .filter_map(|name| match name {
+                GeneralName::DnsName(dns) => Some(dns.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The URIs in its Subject Alternative Name.
+    pub fn uris(&self) -> Vec<String> {
+        let Some(san) = self.extension(SUBJECT_ALT_NAME).and_then(|der| SubjectAltName::from_der(der).ok()) else { return Vec::new() };
+        san.0
+            .into_iter()
+            .filter_map(|name| match name {
+                GeneralName::UniformResourceIdentifier(uri) => Some(uri.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether it may sign certificates (basicConstraints cA).
+    pub fn is_ca(&self) -> bool {
+        self.extension(BASIC_CONSTRAINTS).and_then(|der| BasicConstraints::from_der(der).ok()).is_some_and(|b| b.ca)
+    }
+
+    fn check_validity(&self, now: u64) -> Result<()> {
+        let (not_before, not_after) = self.validity();
+        if now < not_before {
+            return Err(invalid(format!("the certificate {} is not valid yet", self.subject())));
+        }
+        if now > not_after {
+            return Err(invalid(format!("the certificate {} has expired", self.subject())));
+        }
+        Ok(())
+    }
+
+    /// Whether `issuer` names this certificate's issuer and signed it.
+    fn check_signed_by(&self, issuer: &Certificate) -> Result<()> {
+        if self.cert.tbs_certificate.issuer != issuer.cert.tbs_certificate.subject {
+            return Err(invalid(format!("{} is not issued by {}", self.subject(), issuer.subject())));
+        }
+        let tbs = self.cert.tbs_certificate.to_der().map_err(|e| malformed(format!("certificate: {e}")))?;
+        let signature = self.cert.signature.as_bytes().ok_or_else(|| malformed("certificate signature"))?;
+        let key = issuer.public_key()?;
+        match (self.cert.signature_algorithm.oid, &key) {
+            (ECDSA_WITH_SHA256, PublicKey::P256(_)) => {
+                let raw = p256::ecdsa::Signature::from_der(signature).map_err(|_| malformed("ECDSA certificate signature"))?;
+                key.verify("ES256", &tbs, &raw.to_bytes())?;
+            }
+            (ED25519, PublicKey::Ed25519(_)) => key.verify("EdDSA", &tbs, signature)?,
+            (alg, key) => return Err(Error::Unsupported(format!("certificate signature {alg} with a {} key", key.crv()))),
+        }
+        Ok(())
+    }
+}
+
+/// Validate `chain` (leaf first, as `x5c` has it) at `now`: each certificate in its validity period and signed by
+/// the next, which must be a CA, and the last one a trust anchor or signed by one. Returns the anchor.
+pub fn verify_chain<'a>(chain: &[Certificate], anchors: &'a [Certificate], now: u64) -> Result<&'a Certificate> {
+    let leaf = chain.first().ok_or_else(|| malformed("an empty certificate chain"))?;
+    leaf.check_validity(now)?;
+    for pair in chain.windows(2) {
+        let (child, parent) = (&pair[0], &pair[1]);
+        if let Some(anchor) = anchors.iter().find(|a| *a == child) {
+            return Ok(anchor);
+        }
+        parent.check_validity(now)?;
+        if !parent.is_ca() {
+            return Err(invalid(format!("{} signs certificates but is not a CA", parent.subject())));
+        }
+        child.check_signed_by(parent)?;
+    }
+    let last = chain.last().unwrap();
+    if let Some(anchor) = anchors.iter().find(|a| *a == last) {
+        return Ok(anchor);
+    }
+    for anchor in anchors {
+        if anchor.is_ca() && anchor.check_validity(now).is_ok() && last.check_signed_by(anchor).is_ok() {
+            return Ok(anchor);
+        }
+    }
+    Err(invalid(format!("the certificate of {} (issued by {}) does not chain to a certificate this wallet trusts", leaf.subject(), last.issuer())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Made with openssl, valid 2026 to 2126: a P-256 CA, a leaf it issued (SAN dNSName verifier.example), and a
+    // CA that issued nothing here
+    const ROOT: &str = include_str!("../tests/x509/root.pem");
+    const LEAF: &str = include_str!("../tests/x509/leaf.pem");
+    const OTHER: &str = include_str!("../tests/x509/other-root.pem");
+    const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn chains_to_a_trusted_root() {
+        let (root, leaf, other) = (Certificate::parse(ROOT).unwrap(), Certificate::parse(LEAF).unwrap(), Certificate::parse(OTHER).unwrap());
+        assert!(root.is_ca() && !leaf.is_ca());
+        assert_eq!(leaf.dns_names(), vec!["verifier.example"]);
+        assert_eq!(leaf.common_name().as_deref(), Some("Test Verifier"));
+        assert!(matches!(leaf.public_key().unwrap(), PublicKey::P256(_)));
+        assert_eq!(Certificate::from_base64(&leaf.to_base64()).unwrap(), leaf);
+
+        assert_eq!(verify_chain(std::slice::from_ref(&leaf), &[other.clone(), root.clone()], NOW).unwrap(), &root);
+        assert_eq!(verify_chain(&[leaf.clone(), root.clone()], std::slice::from_ref(&root), NOW).unwrap(), &root);
+        // Trusting the leaf itself
+        assert!(verify_chain(std::slice::from_ref(&leaf), std::slice::from_ref(&leaf), NOW).is_ok());
+
+        assert!(verify_chain(std::slice::from_ref(&leaf), std::slice::from_ref(&other), NOW).is_err(), "another CA");
+        assert!(verify_chain(std::slice::from_ref(&leaf), &[], NOW).is_err(), "nothing trusted");
+        assert!(verify_chain(&[leaf.clone(), other.clone()], std::slice::from_ref(&other), NOW).is_err(), "a chain that lies");
+        assert!(verify_chain(std::slice::from_ref(&leaf), std::slice::from_ref(&root), 5_000_000_000).is_err(), "expired");
+        // A leaf can't vouch for another certificate
+        assert!(verify_chain(&[root.clone(), leaf.clone()], std::slice::from_ref(&leaf), NOW).is_err());
+    }
+}

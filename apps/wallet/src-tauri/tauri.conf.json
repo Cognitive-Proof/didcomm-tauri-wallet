@@ -31,5 +31,18 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "deep-link": {
+      "desktop": {
+        "schemes": [
+          "openid-credential-offer",
+          "haip-vci",
+          "openid4vp",
+          "haip-vp",
+          "org.openwallet.owt"
+        ]
+      }
+    }
   }
 }

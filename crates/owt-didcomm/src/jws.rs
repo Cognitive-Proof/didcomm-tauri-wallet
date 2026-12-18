@@ -126,10 +126,11 @@ impl Jwt {
         self.claims.get(name).and_then(Value::as_str)
     }
 
+    /// Verify the signature with `key`: EdDSA with an Ed25519 key, ES256 with a P-256 key.
     pub fn verify(&self, key: &PublicKey) -> Result<()> {
         match self.header.get("alg").and_then(Value::as_str) {
-            Some("EdDSA") => key.verify_ed25519(self.signing_input.as_bytes(), &self.signature),
-            other => Err(Error::Unsupported(format!("JWT alg {other:?} (only EdDSA)"))),
+            Some(alg @ ("EdDSA" | "Ed25519" | "ES256")) => key.verify(alg, self.signing_input.as_bytes(), &self.signature),
+            other => Err(Error::Unsupported(format!("JWT alg {other:?} (EdDSA and ES256 only)"))),
         }
     }
 }

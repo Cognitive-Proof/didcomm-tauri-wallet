@@ -6,6 +6,8 @@
 //! The app doesn't listen for DIDComm messages (a desktop is usually behind NAT): peers reach it through a mediator.
 //! For local testing, `OWT_BIND=127.0.0.1:7070` opens an HTTP endpoint instead.
 
+mod links;
+
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
@@ -376,6 +378,36 @@ async fn decline_openid_request(wallet: State<'_, Wallet>, id: String) -> CmdRes
     agent(&wallet).await?.decline_openid_request(&id).await.map(|_| ()).map_err(err)
 }
 
+/// The certificates verifiers are trusted through (their CAs, or verifiers' own).
+#[tauri::command]
+async fn trusted_certificates(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_agent::oid4vp::TrustedCertificate>> {
+    Ok(agent(&wallet).await?.trusted_certificates())
+}
+
+/// Trust a certificate for verifiers that chain to it: given as text (PEM, or base64 DER) or as a file (PEM or DER).
+#[tauri::command]
+async fn trust_certificate(wallet: State<'_, Wallet>, certificate: Option<String>, path: Option<PathBuf>) -> CmdResult<owt_agent::oid4vp::TrustedCertificate> {
+    let text = match (certificate, path) {
+        (Some(text), _) => text,
+        (None, Some(path)) => {
+            let bytes = std::fs::read(&path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
+            match String::from_utf8(bytes) {
+                Ok(pem) if pem.contains("-----BEGIN") => pem,
+                Ok(text) => text,
+                // DER: the agent reads base64
+                Err(e) => owt_agent::oid4vp::der_to_base64(e.as_bytes()),
+            }
+        }
+        (None, None) => return Err("give a certificate".into()),
+    };
+    agent(&wallet).await?.trust_certificate(&text).map_err(err)
+}
+
+#[tauri::command]
+async fn untrust_certificate(wallet: State<'_, Wallet>, sha256: String) -> CmdResult<()> {
+    agent(&wallet).await?.untrust_certificate(&sha256).map_err(err)
+}
+
 #[tauri::command]
 async fn proof_exchanges(wallet: State<'_, Wallet>) -> CmdResult<Vec<ProofExchange>> {
     Ok(agent(&wallet).await?.proof_exchanges())
@@ -418,6 +450,7 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
         }),
     };
     builder
+        .manage(links::Links::default())
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             status,
@@ -439,6 +472,14 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             openid_request_preview,
             present_openid_request,
             decline_openid_request,
+            trusted_certificates,
+            trust_certificate,
+            untrust_certificate,
+            links::take_links,
+            links::open_link,
+            links::sign_in_openid_offer,
+            links::scan_image,
+            links::scan_frame,
             connections,
             create_invitation,
             accept_invitation,
@@ -467,7 +508,39 @@ pub fn run() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("OWT_LOG").unwrap_or_else(|_| "warn".into()))
         .init();
-    setup(tauri::Builder::default(), None)
+    let builder = tauri::Builder::default();
+    // A link opened while the app runs goes to the running app (single instance), which takes it through the
+    // deep-link plugin
+    #[cfg(desktop)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, _argv, _cwd| {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.unminimize();
+            let _ = window.set_focus();
+        }
+    }));
+    let builder = builder.plugin(tauri_plugin_deep_link::init()).plugin(
+        tauri::plugin::Builder::<tauri::Wry>::new("owt-links")
+            .setup(|app, _| {
+                use tauri_plugin_deep_link::DeepLinkExt;
+                // Windows and Linux register schemes when the app runs (macOS from the bundle's Info.plist)
+                #[cfg(any(windows, target_os = "linux"))]
+                if let Err(e) = app.deep_link().register_all() {
+                    tracing::warn!("couldn't register the wallet's link schemes: {e}");
+                }
+                let links = app.state::<links::Links>();
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    links::arrived(app, &links, urls.into_iter().map(|u| u.to_string()));
+                }
+                let handle = app.clone();
+                app.deep_link().on_open_url(move |event| {
+                    let links = handle.state::<links::Links>();
+                    links::arrived(&handle, &links, event.urls().into_iter().map(|u| u.to_string()));
+                });
+                Ok(())
+            })
+            .build(),
+    );
+    setup(builder, None)
         .run(tauri::generate_context!())
         .expect("error while running Open Wallet");
 }

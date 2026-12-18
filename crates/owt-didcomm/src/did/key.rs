@@ -1,4 +1,4 @@
-//! did:key for Ed25519 (with its derived X25519 key agreement key) and X25519 keys.
+//! did:key for Ed25519 (with its derived X25519 key agreement key), X25519 and P-256 keys.
 
 use super::{DidDoc, VerificationMethod};
 use crate::error::{Error, Result};
@@ -33,6 +33,11 @@ pub fn resolve_did_key(did: &str) -> Result<DidDoc> {
         }
         PublicKey::X25519(_) => {
             doc.key_agreement.push(id.clone());
+            doc.verification_methods.push(VerificationMethod { id, key });
+        }
+        PublicKey::P256(_) => {
+            doc.authentication.push(id.clone());
+            doc.assertion_method.push(id.clone());
             doc.verification_methods.push(VerificationMethod { id, key });
         }
     }

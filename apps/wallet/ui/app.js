@@ -143,6 +143,7 @@ async function enter(status) {
   $('app').hidden = false
   if (status.migrated) notify('This wallet was stored unencrypted by an earlier version. It is encrypted now; old backups still hold its keys.')
   await refreshAll()
+  await takeLinks()
 }
 
 // ---- Tabs
@@ -244,18 +245,132 @@ $('show-invite').addEventListener('click', () => {
   $('invite-result').hidden = true
 })
 
-const isOfferLink = (text) => /^openid-credential-offer:/.test(text) || /[?&]credential_offer(_uri)?=/.test(text)
-const isRequestLink = (text) =>
-  /^(openid4vp|haip-vp|eudi-openid4vp|mdoc-openid4vp):/.test(text) || (/[?&]client_id=/.test(text) && /[?&](request_uri|request|dcql_query)=/.test(text))
-
+// A credential offer, a presentation request, or the issuer's answer to a sign-in: whatever the link is
 async function openOfferLink(link) {
-  if (isRequestLink(link)) await invoke('receive_openid_request', { link })
-  else await invoke('receive_openid_offer', { link })
+  const opened = await invoke('open_link', { link })
+  if (opened.kind === 'signed-in') notify('Signed in. Credential received')
   showTab('inbox')
   await refreshInbox()
 }
 
+// Links from the OS (a clicked openid-credential-offer:// or openid4vp:// link) wait until the wallet is open
+async function takeLinks() {
+  if (!state.status?.open) return
+  for (const link of await invoke('take_links')) {
+    try {
+      await openOfferLink(link)
+    } catch (e) {
+      notify(String(e), true)
+    }
+  }
+}
+listen('links-waiting', () => takeLinks())
+
+listen('sign-in-finished', ({ payload }) => {
+  if (payload.ok) notify('Signed in. Credential received')
+  else notify(`Sign-in: ${payload.error}`, true)
+  refreshSoon()
+})
+
+// ---- QR codes: camera frames (or an image) go to the wallet, which reads the code
+
+let scanStream = null
+let scanTimer = null
+async function scanned(text) {
+  stopScan()
+  $('scan-panel').hidden = true
+  try {
+    await openOfferLink(text)
+  } catch (e) {
+    notify(String(e), true)
+  }
+}
+function stopScan() {
+  clearInterval(scanTimer)
+  scanTimer = null
+  for (const track of scanStream?.getTracks() ?? []) track.stop()
+  scanStream = null
+  $('scan-video').srcObject = null
+}
+async function startScan() {
+  $('scan-panel').hidden = false
+  $('link-form').hidden = true
+  $('scan-status').textContent = 'Starting the camera…'
+  $('scan-video').hidden = false
+  try {
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false })
+  } catch (e) {
+    $('scan-status').textContent = `No camera (${e.message ?? e}). Choose an image of the QR code instead.`
+    $('scan-video').hidden = true
+    return
+  }
+  const video = $('scan-video')
+  video.srcObject = scanStream
+  $('scan-status').textContent = 'Looking for a QR code…'
+  const canvas = document.createElement('canvas')
+  const context = canvas.getContext('2d', { willReadFrequently: true })
+  let busy = false
+  scanTimer = setInterval(async () => {
+    if (busy || !video.videoWidth) return
+    busy = true
+    try {
+      const scale = Math.min(1, 800 / video.videoWidth)
+      const width = Math.round(video.videoWidth * scale)
+      const height = Math.round(video.videoHeight * scale)
+      canvas.width = width
+      canvas.height = height
+      context.drawImage(video, 0, 0, width, height)
+      const rgba = context.getImageData(0, 0, width, height).data
+      const luma = new Uint8Array(width * height)
+      for (let i = 0; i < luma.length; i++) luma[i] = (rgba[4 * i] * 77 + rgba[4 * i + 1] * 150 + rgba[4 * i + 2] * 29) >> 8
+      const text = await invoke('scan_frame', luma, { headers: { width: String(width), height: String(height) } })
+      if (text && scanTimer) await scanned(text)
+    } catch (e) {
+      $('scan-status').textContent = String(e)
+    } finally {
+      busy = false
+    }
+  }, 300)
+}
+async function scanImageBytes(bytes) {
+  const text = await invoke('scan_image', bytes)
+  if (!text) throw 'No QR code found in the image'
+  await scanned(text)
+}
+$('show-scan').addEventListener('click', () => (scanStream ? (stopScan(), ($('scan-panel').hidden = true)) : startScan()))
+$('scan-stop').addEventListener('click', () => {
+  stopScan()
+  $('scan-panel').hidden = true
+})
+$('scan-image').addEventListener('click', () => {
+  const input = el('input', { attrs: { type: 'file', accept: 'image/png,image/jpeg' } })
+  input.addEventListener('change', async () => {
+    const file = input.files?.[0]
+    if (!file) return
+    try {
+      await scanImageBytes(new Uint8Array(await file.arrayBuffer()))
+    } catch (e) {
+      notify(String(e), true)
+    }
+  })
+  input.click()
+})
+// A QR code image pasted into the link box
+$('link-input').addEventListener('paste', async (e) => {
+  const file = [...(e.clipboardData?.files ?? [])].find((f) => f.type.startsWith('image/'))
+  if (!file) return
+  e.preventDefault()
+  try {
+    await scanImageBytes(new Uint8Array(await file.arrayBuffer()))
+    $('link-form').hidden = true
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+
 $('show-link').addEventListener('click', () => {
+  stopScan()
+  $('scan-panel').hidden = true
   $('link-form').hidden = !$('link-form').hidden
   if (!$('link-form').hidden) $('link-input').focus()
 })
@@ -379,6 +494,8 @@ function openidOfferCard(offer) {
     el('span', { cls: 'kind', text: 'Credential offer · OpenID4VCI' }),
     el('div', { cls: 'title', text: offer.credentials.map((c) => c.name || c.vct || c.configuration_id).join(', ') }),
     el('div', { cls: 'muted small', text: `From ${from} · ${when(offer.created_at)}` }),
+    offer.sign_in ? el('div', { cls: 'small', text: 'The issuer asks you to sign in with it first. Its sign-in page opens in your browser.' }) : null,
+    offer.error ? el('div', { cls: 'warn', text: offer.error }) : null,
     ...offer.credentials.filter((c) => c.unsupported).map((c) => el('div', { cls: 'warn', text: `${c.name || c.vct || c.configuration_id}: ${c.unsupported}` })),
     code ? el('label', { text: offer.tx_code.description || 'The code the issuer sent you' }) : null,
     code,
@@ -389,7 +506,12 @@ function openidOfferCard(offer) {
         await invoke('decline_openid_offer', { id: offer.id })
         await refreshInbox()
       }, 'danger'),
-      takeable
+      takeable && offer.sign_in
+        ? button('Sign in…', async () => {
+            await invoke('sign_in_openid_offer', { id: offer.id })
+            notify('Continue in your browser. The wallet fetches the credential when you are signed in.')
+          }, 'primary')
+        : takeable
         ? button('Accept', async () => {
             const txCode = code ? code.value.trim() : null
             if (code && !txCode) {
@@ -406,13 +528,15 @@ function openidOfferCard(offer) {
 }
 
 async function openidRequestCard(request) {
-  const who = request.signed ? shortDid(request.verifier) : request.verifier
+  const cert = request.certificate
+  const who = cert ? request.verifier : request.signed ? shortDid(request.verifier) : request.verifier
   const card = el(
     'li',
     { cls: 'card' },
     el('span', { cls: 'kind', text: 'Presentation request · OpenID4VP' }),
     el('div', { cls: 'title', text: request.verifier_name ? `${request.verifier_name} asks for a proof` : 'A verifier asks for a proof' }),
     el('div', { cls: 'muted small', text: `${request.signed ? 'Signed by' : 'Unsigned; answers go to'} ${who} · ${when(request.created_at)}` }),
+    cert ? el('div', { cls: 'small', text: `Certificate ${cert.subject}, issued under ${cert.trusted_via}, which you trust` }) : null,
     request.verifier_name ? el('div', { cls: 'muted small', text: `"${request.verifier_name}" is the name the verifier gives itself.` }) : null,
   )
   let preview = null
@@ -574,7 +698,52 @@ async function refreshCredentials() {
 
 // ---- Settings
 
+async function refreshTrusted() {
+  const list = $('trusted-list')
+  list.replaceChildren()
+  for (const t of await invoke('trusted_certificates')) {
+    list.append(
+      el(
+        'li',
+        {},
+        el('div', {}, el('div', { text: t.subject }), el('div', { cls: 'muted small', text: `${t.is_ca ? 'CA' : 'Verifier'} · expires ${when(t.not_after)} · added ${when(t.added_at)}` })),
+        button('Remove', async () => {
+          await invoke('untrust_certificate', { sha256: t.sha256 })
+          await refreshTrusted()
+        }, 'danger'),
+      ),
+    )
+  }
+  if (!list.children.length) list.append(el('li', { cls: 'muted', text: 'None yet.' }))
+}
+async function trust(args) {
+  const added = await invoke('trust_certificate', args)
+  notify(`Trusting verifiers certified by ${added.subject}`)
+  $('trust-input').value = ''
+  await refreshTrusted()
+}
+$('trust-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const certificate = $('trust-input').value.trim()
+  if (!certificate) return
+  try {
+    await trust({ certificate, path: null })
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+$('trust-file').addEventListener('click', async () => {
+  const path = await dialog.open({ title: 'Choose a CA certificate', filters: [{ name: 'Certificate', extensions: ['pem', 'crt', 'cer', 'der'] }] })
+  if (!path) return
+  try {
+    await trust({ certificate: null, path })
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+
 async function refreshSettings() {
+  await refreshTrusted()
   const status = await invoke('status')
   state.status = status
   const m = status.mediation

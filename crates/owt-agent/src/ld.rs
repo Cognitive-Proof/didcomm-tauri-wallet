@@ -201,7 +201,7 @@ impl Agent {
         let mut message = Message::new(ISSUE_CREDENTIAL_PROPOSE, body);
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_LD_DETAIL, detail.clone())]);
         let holder_key =
-            HolderKey { id: uuid::Uuid::new_v4().to_string(), kid: Some(did_key_url(&key.public())), jwk: None, key, created_at: now_seconds() };
+            HolderKey { id: uuid::Uuid::new_v4().to_string(), kid: Some(did_key_url(&key.public())), jwk: None, key: key.into(), created_at: now_seconds() };
         let exchange = CredentialExchange {
             id: uuid::Uuid::new_v4().to_string(),
             thid: message.id.clone(),
@@ -467,7 +467,10 @@ impl Agent {
             // Bearer credentials alone: a key for this presentation only.
             let throwaway;
             let (key, kid) = match signer.and_then(|id| store.data.holder_keys.iter().find(|k| k.id == id)) {
-                Some(holder) => (&holder.key, holder.kid.clone().unwrap_or_default()),
+                Some(holder) => (
+                    holder.key.ed25519().ok_or_else(|| problem("a JSON-LD presentation needs an Ed25519 holder key"))?,
+                    holder.kid.clone().unwrap_or_default(),
+                ),
                 None => {
                     throwaway = Ed25519KeyPair::generate();
                     (&throwaway, did_key_url(&throwaway.public()))

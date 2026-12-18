@@ -1,0 +1,154 @@
+//! Links into the wallet, from the OS (deep links: `openid-credential-offer://`, `haip-vci://`, `openid4vp://`,
+//! `haip-vp://`, and the app's own scheme), a pasted text or a QR code; and the browser sign-in some credential
+//! offers need.
+//!
+//! The OS can hand over a link before the wallet is open: links wait in [`Links`] until the window takes them
+//! (`take_links`, after `links-waiting`).
+
+use std::sync::Mutex;
+use std::time::Duration;
+
+use owt_agent::oid4vci::{self, LoopbackRedirect};
+use owt_agent::{oid4vp, Agent};
+use serde::Serialize;
+use serde_json::{json, Value};
+use tauri::ipc::{InvokeBody, Request};
+use tauri::{AppHandle, Emitter, Runtime, State};
+
+use crate::{agent, err, CmdResult, Wallet};
+
+/// The app's own link scheme (its identifier, as RFC 8252 suggests for private-use schemes): sign-in answers come
+/// back on it on platforms where the app can't listen on the loopback interface.
+pub const APP_SCHEME: &str = "org.openwallet.owt";
+
+/// Links the OS handed over that the window hasn't taken yet.
+#[derive(Default)]
+pub struct Links(Mutex<Vec<String>>);
+
+/// Queue links from the OS and tell the window.
+pub fn arrived<R: Runtime>(app: &AppHandle<R>, links: &Links, urls: impl IntoIterator<Item = String>) {
+    let mut queue = links.0.lock().unwrap();
+    let before = queue.len();
+    queue.extend(urls.into_iter().filter(|u| is_wallet_link(u)));
+    if queue.len() > before {
+        let _ = app.emit("links-waiting", ());
+    }
+}
+
+fn is_wallet_link(link: &str) -> bool {
+    oid4vci::is_offer_link(link) || oid4vp::is_request_link(link) || link.starts_with(&format!("{APP_SCHEME}:"))
+}
+
+#[tauri::command]
+pub fn take_links(links: State<'_, Links>) -> Vec<String> {
+    std::mem::take(&mut *links.0.lock().unwrap())
+}
+
+/// What a link turned out to be, and what the wallet now holds for it.
+#[derive(Serialize)]
+#[serde(tag = "kind", rename_all = "kebab-case")]
+pub enum Opened {
+    Offer { offer: Value },
+    Request { request: Value },
+    SignedIn { offer: Value },
+}
+
+/// Open any link the wallet takes: a credential offer, a presentation request, or a sign-in answer.
+#[tauri::command]
+pub async fn open_link(wallet: State<'_, Wallet>, link: String) -> CmdResult<Opened> {
+    let agent = agent(&wallet).await?;
+    open(&agent, link.trim()).await
+}
+
+async fn open(agent: &Agent, link: &str) -> CmdResult<Opened> {
+    if link.starts_with(&format!("{APP_SCHEME}:")) {
+        let offer = agent.complete_openid_sign_in(link).await.map_err(err)?;
+        Ok(Opened::SignedIn { offer: offer.public() })
+    } else if oid4vp::is_request_link(link) {
+        let request = agent.receive_openid_request(link).await.map_err(err)?;
+        Ok(Opened::Request { request: request.public() })
+    } else if oid4vci::is_offer_link(link) {
+        let offer = agent.receive_openid_offer(link).await.map_err(err)?;
+        Ok(Opened::Offer { offer: offer.public() })
+    } else {
+        Err("this isn't a credential offer or a presentation request".into())
+    }
+}
+
+/// How long the wallet waits for the browser to come back from a sign-in.
+const SIGN_IN_WAIT: Duration = Duration::from_secs(15 * 60);
+
+/// Sign in with an offer's issuer: open its sign-in page in the user's browser, and wait (in the background) for the
+/// browser to come back on a loopback address (RFC 8252), then fetch the credentials. The outcome comes as
+/// `sign-in-finished` (`{ ok, offer | error }`). Returns the page's URL, for the window to show.
+#[tauri::command]
+pub async fn sign_in_openid_offer<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, id: String) -> CmdResult<String> {
+    let agent = agent(&wallet).await?;
+    let redirect = LoopbackRedirect::bind().await.map_err(err)?;
+    let url = agent.begin_openid_sign_in(&id, &redirect.redirect_uri()).await.map_err(err)?;
+    open_in_browser(&url)?;
+    tauri::async_runtime::spawn(async move {
+        let outcome = match tokio::time::timeout(SIGN_IN_WAIT, redirect.wait()).await {
+            Ok(Ok(back)) => agent.complete_openid_sign_in(&back).await.map_err(err),
+            Ok(Err(e)) => Err(err(e)),
+            Err(_) => Err("the sign-in took too long; try again".into()),
+        };
+        let event = match outcome {
+            Ok(offer) => json!({ "ok": true, "offer": offer.public() }),
+            Err(error) => json!({ "ok": false, "error": error, "offer_id": id }),
+        };
+        let _ = app.emit("sign-in-finished", event);
+    });
+    Ok(url)
+}
+
+/// Open a web page in the user's default browser.
+fn open_in_browser(url: &str) -> CmdResult<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("only web pages are opened".into());
+    }
+    if std::env::var_os("OWT_NO_BROWSER").is_some() {
+        // Tests: the page is fetched by the test instead
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    let mut command = std::process::Command::new("open");
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut c = std::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut command = std::process::Command::new("xdg-open");
+    command.arg(url).spawn().map(|_| ()).map_err(|e| format!("couldn't open the browser: {e}"))
+}
+
+// ---- QR codes
+
+/// Read a QR code from an image file's bytes (PNG or JPEG, as the raw request body).
+#[tauri::command]
+pub fn scan_image(request: Request<'_>) -> CmdResult<Option<String>> {
+    let InvokeBody::Raw(bytes) = request.body() else { return Err("send the image as bytes".into()) };
+    let image = image::load_from_memory(bytes).map_err(|e| format!("not an image this wallet reads: {e}"))?.to_luma8();
+    let (width, height) = image.dimensions();
+    Ok(decode(width as usize, height as usize, image.as_raw()))
+}
+
+/// Read a QR code from a camera frame: the raw body is its luma (one byte per pixel), `width` and `height` are
+/// headers.
+#[tauri::command]
+pub fn scan_frame(request: Request<'_>) -> CmdResult<Option<String>> {
+    let InvokeBody::Raw(luma) = request.body() else { return Err("send the frame as bytes".into()) };
+    let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
+    let (Some(width), Some(height)) = (header("width"), header("height")) else { return Err("the frame's width and height are missing".into()) };
+    if width.checked_mul(height) != Some(luma.len()) {
+        return Err("the frame's size doesn't match its width and height".into());
+    }
+    Ok(decode(width, height, luma))
+}
+
+fn decode(width: usize, height: usize, luma: &[u8]) -> Option<String> {
+    let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| luma[y * width + x]);
+    image.detect_grids().into_iter().find_map(|grid| grid.decode().ok().map(|(_, content)| content))
+}

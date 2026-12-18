@@ -425,7 +425,7 @@ impl Agent {
                 binding.data = json!({ "base64": payload_b64, "jws": { "protected": protected_b64, "signature": signature } });
                 attachments.push(binding);
                 request = json!({ "binding_proof": { "didcomm_signed_attachment": { "attachment_id": binding_id } } });
-                holder_key = Some(HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key, created_at: now_seconds() });
+                holder_key = Some(HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key: key.into(), created_at: now_seconds() });
             } else if required {
                 return Err(problem("the issuer requires a key binding this wallet cannot make (it needs EdDSA with did:key or a JWK)"));
             }
@@ -751,7 +751,7 @@ mod tests {
 
     #[test]
     fn credential_must_match_offer() {
-        let key = HolderKey { id: "k".into(), kid: Some("did:key:zH#zH".into()), jwk: None, key: Ed25519KeyPair::generate(), created_at: 0 };
+        let key = HolderKey { id: "k".into(), kid: Some("did:key:zH#zH".into()), jwk: None, key: Ed25519KeyPair::generate().into(), created_at: 0 };
         let offer = json!({ "credential": { "iss": "did:key:z6Mk", "vct": "v", "name": "Ann" }, "selectively_disclosable_claims": [["name"]] });
         let name = vec![owt_vc::PathElement::Key("name".into())];
         let good = vc(json!({ "iss": "did:key:z6Mk", "vct": "v", "name": "Ann", "iat": 1, "cnf": { "kid": "did:key:zH#zH" } }), vec![name.clone()]);

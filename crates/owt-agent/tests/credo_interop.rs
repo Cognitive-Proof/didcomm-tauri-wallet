@@ -1340,3 +1340,139 @@ async fn openid4vp_unsigned_requests() {
 fn urlencode(s: &str) -> String {
     url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
 }
+
+/// An issuer that takes ES256 proofs only and signs with a P-256 did:key: the credential is bound to a P-256 key
+/// of ours, and a verifier signing its request with ES256 gets an ES256 Key Binding JWT, which Credo verifies.
+#[tokio::test]
+async fn openid4vc_with_p256_keys() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, _events) = wallet().await;
+    let offer = credo
+        .call("POST", "/oid4vci/offer", json!({
+            "vct": VCT, "claims": { "given_name": "Ann", "age_over_18": true }, "proofAlgs": ["ES256"], "issuerKey": "P-256"
+        }))
+        .await;
+    let received = agent.receive_openid_offer(offer["offer"].as_str().unwrap()).await.unwrap();
+    assert!(received.credentials[0].unsupported.is_none(), "{:?}", received.credentials[0]);
+    let done = agent.accept_openid_offer(&received.id, None).await.unwrap();
+    assert_eq!(done.state, owt_agent::OpenIdOfferState::Done, "{:?}", done.error);
+    let credential = &agent.credentials()[0];
+    assert!(credential.issuer.starts_with("did:key:zDn"), "a P-256 issuer: {}", credential.issuer);
+    let cnf = credential.claims["cnf"].to_string();
+    assert!(cnf.contains("did:key:zDn") || cnf.contains("P-256"), "bound to a P-256 key: {cnf}");
+
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "signerKey": "P-256" })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    assert!(request.verifier.starts_with("did:key:zDn"), "{}", request.verifier);
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+}
+
+/// A verifier identified by its X.509 certificate (x509_san_dns, x509_hash), as EU verifiers are: refused until
+/// the wallet trusts its CA, then checked (chain, signature, DNS name or hash) and answered.
+#[tokio::test]
+async fn openid4vp_x509_verifier() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, _events) = openid_holder(&credo).await;
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "x509": "san_dns" })).await;
+    let link = created["request"].as_str().unwrap();
+    assert!(link.contains("client_id=x509_san_dns%3Alocalhost"), "{link}");
+    let untrusted = agent.receive_openid_request(link).await.unwrap_err();
+    assert!(untrusted.to_string().contains("Trusted verifiers"), "{untrusted}");
+    assert!(agent.openid_requests().is_empty());
+
+    let ca = credo.call("GET", "/x509/verifier-root", json!({})).await;
+    let trusted = agent.trust_certificate(ca["root"].as_str().unwrap()).unwrap();
+    assert!(trusted.is_ca);
+    assert_eq!(agent.trust_certificate(ca["root"].as_str().unwrap()).unwrap().sha256, trusted.sha256, "trusting twice keeps one");
+    assert_eq!(agent.trusted_certificates().len(), 1);
+
+    // A request object can be fetched once: ask for a new one
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "x509": "san_dns" })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    assert_eq!(request.verifier, "localhost");
+    let certificate = request.certificate.as_ref().expect("the certificate it was checked with");
+    assert!(certificate.subject.contains("CN=Credo test verifier"), "{certificate:?}");
+    assert!(certificate.trusted_via.contains("Credo test verifier CA"), "{certificate:?}");
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "x509": "hash" })).await;
+    let link = created["request"].as_str().unwrap();
+    assert!(link.contains(&format!("x509_hash%3A{}", ca["leafSha256"].as_str().unwrap())), "{link}");
+    let request = agent.receive_openid_request(link).await.unwrap();
+    assert_eq!(request.verifier, "Credo test verifier");
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+
+    agent.untrust_certificate(&trusted.sha256).unwrap();
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "x509": "san_dns" })).await;
+    assert!(agent.receive_openid_request(created["request"].as_str().unwrap()).await.is_err());
+}
+
+// --- OpenID4VCI sign-in (authorization code flow) ----------------------------------------------------------------
+
+const REDIRECT_URI: &str = "org.openwallet.owt:/sign-in";
+
+/// The user's browser: follows the issuer's redirects (its sign-in page signs everyone in at once) until they come
+/// back to the wallet, and returns that URL.
+async fn browse_until_redirected(start: &str, redirect_prefix: &str) -> String {
+    let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
+    let mut url = start.to_string();
+    for _ in 0..10 {
+        if url.starts_with(redirect_prefix) {
+            return url;
+        }
+        let response = http.get(&url).send().await.unwrap();
+        let location = response.headers().get("location").unwrap_or_else(|| panic!("no redirect from {url}: {}", response.status())).to_str().unwrap().to_string();
+        url = reqwest::Url::parse(&url).unwrap().join(&location).unwrap().to_string();
+    }
+    panic!("too many redirects")
+}
+
+/// An offer that needs a sign-in: PAR, PKCE, DPoP, the issuer's state; a forged or replayed answer is refused.
+#[tokio::test]
+async fn openid4vci_sign_in() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": VCT, "claims": { "given_name": "Ann" }, "signIn": true })).await;
+    let received = agent.receive_openid_offer(offer["offer"].as_str().unwrap()).await.unwrap();
+    assert!(received.sign_in);
+    assert!(received.public().get("pending").is_none());
+    let refused = agent.accept_openid_offer(&received.id, None).await.unwrap_err();
+    assert!(refused.to_string().contains("sign in"), "{refused}");
+
+    let sign_in = agent.begin_openid_sign_in(&received.id, REDIRECT_URI).await.unwrap();
+    assert!(sign_in.contains("request_uri="), "pushed: {sign_in}");
+    let back = browse_until_redirected(&sign_in, REDIRECT_URI).await;
+    assert!(back.contains("code=") && back.contains("state="), "{back}");
+
+    // Another state, or another server's iss: not ours
+    let forged_state = back.replace("state=", "state=x");
+    assert!(agent.complete_openid_sign_in(&forged_state).await.unwrap_err().to_string().contains("no sign-in waits"));
+    let mixed_up = reqwest::Url::parse_with_params(REDIRECT_URI, reqwest::Url::parse(&back).unwrap().query_pairs().map(|(k, v)| (k.to_string(), if k == "iss" { "https://evil.example".to_string() } else { v.to_string() }))).unwrap();
+    if back.contains("iss=") {
+        assert!(agent.complete_openid_sign_in(mixed_up.as_str()).await.unwrap_err().to_string().contains("not the issuer's sign-in"));
+    }
+
+    let done = agent.complete_openid_sign_in(&back).await.unwrap();
+    assert_eq!(done.state, owt_agent::OpenIdOfferState::Done, "{:?}", done.error);
+    let credential = credential_received(&mut events).await;
+    assert_eq!(credential.claims.get("given_name"), Some(&json!("Ann")));
+    assert!(agent.complete_openid_sign_in(&back).await.is_err(), "an answer counts once");
+
+    // The user cancels at the issuer: the offer waits for another try
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": VCT, "claims": { "given_name": "Bo" }, "signIn": true })).await;
+    let received = agent.receive_openid_offer(offer["offer"].as_str().unwrap()).await.unwrap();
+    let sign_in = agent.begin_openid_sign_in(&received.id, REDIRECT_URI).await.unwrap();
+    let state = browse_until_redirected(&sign_in, REDIRECT_URI).await;
+    let state = reqwest::Url::parse(&state).unwrap().query_pairs().find(|(k, _)| k == "state").unwrap().1.to_string();
+    let cancelled = format!("{REDIRECT_URI}?error=access_denied&state={state}");
+    assert!(agent.complete_openid_sign_in(&cancelled).await.unwrap_err().to_string().contains("access_denied"));
+    let after = agent.openid_offer(&received.id).unwrap();
+    assert_eq!(after.state, owt_agent::OpenIdOfferState::OfferReceived);
+    assert!(after.error.is_some());
+}

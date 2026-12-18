@@ -20,6 +20,7 @@ pub mod pex;
 pub mod sdjwt;
 pub mod time;
 pub mod w3c;
+pub mod x509;
 
 pub use error::{Error, Result};
 pub use path::{ClaimPath, PathElement};

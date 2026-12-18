@@ -9,9 +9,12 @@
 //! Verifiers are identified by their client identifier prefix:
 //! - `decentralized_identifier:<did>` (and the earlier bare `did:…`): the request object must be signed with a key
 //!   of that DID (did:key and did:peer for now).
+//! - `x509_san_dns:<name>` and `x509_hash:<sha256>`: the request object is signed with the key of the certificate
+//!   in its `x5c`, whose chain must lead to a certificate the wallet trusts ([`Agent::trust_certificate`]); the
+//!   certificate must name that DNS name (and the answer go to that host), or be the one with that hash.
 //! - `redirect_uri:<uri>`: an unsigned request that names no one; the response goes back to that URI only.
 //!
-//! Not yet: X.509 verifiers (`x509_san_dns`, `x509_hash`), verifier attestations, Presentation Exchange over
+//! Not yet: verifier attestations, trust lists (LoTL), certificate revocation, Presentation Exchange over
 //! OpenID4VP, the Digital Credentials API, and formats other than SD-JWT VC.
 
 use std::collections::BTreeMap;
@@ -21,6 +24,7 @@ use owt_didcomm::jwe::ecdh_es_compact;
 use owt_didcomm::jws::Jwt;
 use owt_didcomm::message::now_seconds;
 use owt_vc::dcql::DcqlQuery;
+use owt_vc::x509::{verify_chain, Certificate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use url::Url;
@@ -31,9 +35,12 @@ use crate::error::{AgentError, Result};
 use crate::oid4vci::checked_url;
 
 /// Schemes a request link may use: the generic one and the profiles' own.
-const SCHEMES: &[&str] = &["openid4vp", "haip-vp", "eudi-openid4vp", "mdoc-openid4vp"];
+/// The link schemes of presentation requests.
+pub const SCHEMES: &[&str] = &["openid4vp", "haip-vp", "eudi-openid4vp", "mdoc-openid4vp"];
 const DID_PREFIX: &str = "decentralized_identifier:";
 const REDIRECT_URI_PREFIX: &str = "redirect_uri:";
+const X509_SAN_DNS_PREFIX: &str = "x509_san_dns:";
+const X509_HASH_PREFIX: &str = "x509_hash:";
 const CLOCK_SKEW: u64 = 60;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +65,9 @@ pub struct OpenIdRequest {
     pub signed: bool,
     /// The name the verifier gives itself (`client_metadata.client_name`): its claim, not checked.
     pub verifier_name: Option<String>,
+    /// For a verifier identified by X.509: its certificate, and the trusted certificate it chains to.
+    #[serde(default)]
+    pub certificate: Option<VerifierCertificate>,
     pub dcql_query: Value,
     pub state: OpenIdRequestState,
     /// What was shared, by Credential Query, once sent.
@@ -93,6 +103,35 @@ impl OpenIdRequest {
     }
 }
 
+/// The certificate a verifier signed its request with, as the wallet checked it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct VerifierCertificate {
+    pub subject: String,
+    /// SHA-256 of the certificate, base64url.
+    pub sha256: String,
+    /// The subject of the trusted certificate its chain leads to.
+    pub trusted_via: String,
+}
+
+/// A certificate the wallet trusts to vouch for verifiers (a registrar's CA, or a verifier's own certificate).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct TrustedCertificate {
+    pub subject: String,
+    pub sha256: String,
+    /// Expiry, as Unix seconds.
+    pub not_after: u64,
+    pub is_ca: bool,
+    pub added_at: u64,
+    /// The certificate, base64 DER.
+    pub certificate: String,
+}
+
+/// A DER certificate as the base64 text [`Agent::trust_certificate`] reads.
+pub fn der_to_base64(der: &[u8]) -> String {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD.encode(der)
+}
+
 /// Whether a link is an OpenID4VP request.
 pub fn is_request_link(link: &str) -> bool {
     let Ok(url) = Url::parse(link.trim()) else { return false };
@@ -124,7 +163,7 @@ impl Agent {
             (None, None) => None,
             _ => return Err(problem("a request has request_uri or request, not both")),
         };
-        let (params, signed_by) = match &request_jwt {
+        let (params, signed_by): (Map<String, Value>, Option<Signer>) = match &request_jwt {
             Some(compact) => {
                 let jwt = Jwt::parse(compact).map_err(|e| problem(format!("the request object: {e}")))?;
                 let alg = jwt.header.get("alg").and_then(Value::as_str).unwrap_or("none");
@@ -169,7 +208,17 @@ impl Agent {
 
         // Who the verifier is
         let verifier = match (&signed_by, client_id.strip_prefix(REDIRECT_URI_PREFIX)) {
-            (Some(did), _) => did.clone(),
+            (Some(Signer::Did(did)), _) => did.clone(),
+            (Some(Signer::Certificate { name, dns, .. }), _) => {
+                // A DNS name vouched for by the certificate: the answer must go to that host
+                if let Some(dns) = dns {
+                    let host = checked_url(&response_uri, "response URI")?.host_str().unwrap_or_default().to_string();
+                    if &host != dns {
+                        return Err(problem(format!("the verifier's certificate names {dns}, but the answer would go to {host}")));
+                    }
+                }
+                name.clone()
+            }
             (None, Some(redirect)) => {
                 if redirect != response_uri {
                     return Err(problem("an unsigned request must send the answer to its own client_id URI"));
@@ -199,6 +248,10 @@ impl Agent {
             verifier,
             signed: signed_by.is_some(),
             verifier_name: metadata.get("client_name").and_then(Value::as_str).map(str::to_string),
+            certificate: match signed_by {
+                Some(Signer::Certificate { certificate, .. }) => Some(certificate),
+                _ => None,
+            },
             dcql_query,
             state: OpenIdRequestState::RequestReceived,
             shared: None,
@@ -221,8 +274,23 @@ impl Agent {
         Ok(record)
     }
 
-    /// The DID of a verifier whose request object is signed with a key of the DID its client_id names.
-    fn verify_request_object(&self, jwt: &Jwt, client_id: &str) -> Result<String> {
+    /// Who signed a request object, checked against the identity its client_id claims.
+    fn verify_request_object(&self, jwt: &Jwt, client_id: &str) -> Result<Signer> {
+        if let Some(dns) = client_id.strip_prefix(X509_SAN_DNS_PREFIX) {
+            let (leaf, certificate) = self.verify_x5c(jwt)?;
+            if !leaf.dns_names().iter().any(|n| n.eq_ignore_ascii_case(dns)) {
+                return Err(problem(format!("the verifier's certificate is not for {dns} (it names {})", leaf.dns_names().join(", "))));
+            }
+            return Ok(Signer::Certificate { name: dns.to_string(), dns: Some(dns.to_ascii_lowercase()), certificate });
+        }
+        if let Some(hash) = client_id.strip_prefix(X509_HASH_PREFIX) {
+            let (leaf, certificate) = self.verify_x5c(jwt)?;
+            if leaf.sha256() != hash {
+                return Err(problem("the verifier's certificate is not the one its client_id names"));
+            }
+            let name = leaf.common_name().unwrap_or_else(|| leaf.subject());
+            return Ok(Signer::Certificate { name, dns: None, certificate });
+        }
         let did = client_id
             .strip_prefix(DID_PREFIX)
             .or_else(|| client_id.starts_with("did:").then_some(client_id))
@@ -238,7 +306,60 @@ impl Agent {
         let doc = self.store().resolve(did).map_err(|e| problem(format!("can't resolve the verifier {did}: {e}")))?;
         let key = doc.authentication_key(&kid).or_else(|| doc.assertion_key(&kid)).ok_or_else(|| problem(format!("{kid} is not a signing key of {did}")))?;
         jwt.verify(&key.key).map_err(|e| problem(format!("the request's signature: {e}")))?;
-        Ok(did.to_string())
+        Ok(Signer::Did(did.to_string()))
+    }
+
+    /// The request object's `x5c` chain, validated up to a trusted certificate, and the signature by its leaf.
+    fn verify_x5c(&self, jwt: &Jwt) -> Result<(Certificate, VerifierCertificate)> {
+        let entries = jwt.header.get("x5c").and_then(Value::as_array).ok_or_else(|| problem("the request object has no x5c certificate chain"))?;
+        let chain = entries
+            .iter()
+            .map(|e| e.as_str().ok_or_else(|| problem("an x5c entry is not a string")).and_then(|t| Certificate::from_base64(t).map_err(|e| problem(e.to_string()))))
+            .collect::<Result<Vec<_>>>()?;
+        let anchors: Vec<Certificate> = self.store().data.trusted_certificates.iter().filter_map(|t| Certificate::from_base64(&t.certificate).ok()).collect();
+        let anchor = verify_chain(&chain, &anchors, now_seconds()).map_err(|e| {
+            problem(format!("{e}. If you trust this verifier, add the certificate of its CA ({}) under Settings → Trusted verifiers", chain.last().unwrap().issuer()))
+        })?;
+        let leaf = chain[0].clone();
+        jwt.verify(&leaf.public_key().map_err(|e| problem(e.to_string()))?).map_err(|e| problem(format!("the request's signature: {e}")))?;
+        let certificate = VerifierCertificate { subject: leaf.subject(), sha256: leaf.sha256(), trusted_via: anchor.subject() };
+        Ok((leaf, certificate))
+    }
+
+    pub fn trusted_certificates(&self) -> Vec<TrustedCertificate> {
+        self.store().data.trusted_certificates.clone()
+    }
+
+    /// Trust a certificate (PEM or base64 DER) to vouch for verifiers: a CA's (any verifier it issued a certificate
+    /// to), or a verifier's own.
+    pub fn trust_certificate(&self, text: &str) -> Result<TrustedCertificate> {
+        let certificate = Certificate::parse(text).map_err(|e| problem(e.to_string()))?;
+        certificate.public_key().map_err(|e| problem(e.to_string()))?;
+        let trusted = TrustedCertificate {
+            subject: certificate.subject(),
+            sha256: certificate.sha256(),
+            not_after: certificate.not_after(),
+            is_ca: certificate.is_ca(),
+            added_at: now_seconds(),
+            certificate: certificate.to_base64(),
+        };
+        let mut store = self.store();
+        if let Some(known) = store.data.trusted_certificates.iter().find(|t| t.sha256 == trusted.sha256) {
+            return Ok(known.clone());
+        }
+        store.data.trusted_certificates.push(trusted.clone());
+        store.save()?;
+        Ok(trusted)
+    }
+
+    pub fn untrust_certificate(&self, sha256: &str) -> Result<()> {
+        let mut store = self.store();
+        let before = store.data.trusted_certificates.len();
+        store.data.trusted_certificates.retain(|t| t.sha256 != sha256);
+        if store.data.trusted_certificates.len() == before {
+            return Err(AgentError::NotFound(format!("trusted certificate {sha256}")));
+        }
+        store.save()
     }
 
     pub fn openid_requests(&self) -> Vec<OpenIdRequest> {
@@ -337,12 +458,18 @@ impl Agent {
     }
 }
 
+/// Who signed a request object.
+enum Signer {
+    Did(String),
+    Certificate { name: String, dns: Option<String>, certificate: VerifierCertificate },
+}
+
 /// What this wallet supports, for a verifier that asks (`request_uri_method=post`).
 fn wallet_metadata() -> Value {
     json!({
-        "vp_formats_supported": { "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA"], "kb-jwt_alg_values": ["EdDSA"] } },
-        "client_id_prefixes_supported": ["decentralized_identifier", "redirect_uri"],
-        "request_object_signing_alg_values_supported": ["EdDSA"],
+        "vp_formats_supported": { "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "ES256"], "kb-jwt_alg_values": ["EdDSA", "ES256"] } },
+        "client_id_prefixes_supported": ["decentralized_identifier", "x509_san_dns", "x509_hash", "redirect_uri"],
+        "request_object_signing_alg_values_supported": ["EdDSA", "ES256"],
         "authorization_encryption_alg_values_supported": ["ECDH-ES"],
         "authorization_encryption_enc_values_supported": ["A128GCM", "A256GCM"],
     })

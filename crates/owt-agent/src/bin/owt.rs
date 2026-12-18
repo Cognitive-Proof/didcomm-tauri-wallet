@@ -42,13 +42,17 @@ commands:
   propose <conn> <file.json> [Ed25519Signature2020]
                                 ask for a JSON-LD credential (the file is the credential: issuer DID, @context,
                                 type, credentialSubject claims); its subject is a new did:key of ours
-  accept-offer <id> [code]      ask for an offered credential (OpenID4VCI: with the issuer's transaction code)
+  accept-offer <id> [code]      ask for an offered credential (OpenID4VCI: with the issuer's transaction code;
+                                an offer that needs a sign-in opens the issuer's page in the browser)
   decline-offer <id> [reason]   decline a credential offer
   proofs                        list proof requests and exchanges
   preview <id> [query=cred …]   what answering a proof request would share
   present <id> [query=cred …]   answer a proof request (optionally choosing a credential per DCQL query or
                                 Presentation Exchange input descriptor)
   decline-proof <id> [reason]   decline a proof request
+  trusted                       list the certificates X.509 verifiers are trusted through
+  trust <file>                  trust a CA (or verifier) certificate, PEM or DER, for OpenID4VP verifiers
+  untrust <sha256>              stop trusting a certificate
   security                      how the wallet file opens (keychain, passphrase)
   passphrase [remove]           set or change the wallet's passphrase (a way in without the keychain), or remove it
   keychain [remove]             keep the wallet key in the OS keychain, or take it out (the passphrase stays)
@@ -221,7 +225,8 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         "accept" if rest.first().is_some_and(|link| owt_agent::oid4vci::is_offer_link(link)) => {
             let offer = agent.receive_openid_offer(rest[0]).await?;
             print_openid_offer(&offer);
-            println!("accept-offer {}{} to take it", &offer.id[..8], if offer.tx_code.is_some() { " <code>" } else { "" });
+            let how = if offer.sign_in { " (opens the issuer's sign-in page)" } else if offer.tx_code.is_some() { " <code>" } else { "" };
+            println!("accept-offer {}{how} to take it", &offer.id[..8]);
         }
         "accept" if rest.first().is_some_and(|link| owt_agent::oid4vp::is_request_link(link)) => {
             let request = agent.receive_openid_request(rest[0]).await?;
@@ -301,10 +306,41 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             let exchange = agent.propose_ld_credential(&find_connection(agent, conn)?, credential, proof_type.first().copied(), None).await?;
             println!("proposed ({})", &exchange.id[..8]);
         }
+        "trusted" => {
+            for t in agent.trusted_certificates() {
+                println!("{}  {}  {}  until {}", &t.sha256[..12], if t.is_ca { "CA      " } else { "verifier" }, t.subject, t.not_after);
+            }
+        }
+        "trust" => {
+            let [file] = rest.as_slice() else { bail!("trust <file>") };
+            let bytes = std::fs::read(file)?;
+            let text = match String::from_utf8(bytes) {
+                Ok(text) => text,
+                Err(e) => owt_agent::oid4vp::der_to_base64(e.as_bytes()),
+            };
+            let t = agent.trust_certificate(&text)?;
+            println!("trusting verifiers certified by {} ({})", t.subject, &t.sha256[..12]);
+        }
+        "untrust" => {
+            let [prefix] = rest.as_slice() else { bail!("untrust <sha256>") };
+            let sha256 = find_id("certificate", agent.trusted_certificates().into_iter().map(|t| t.sha256), prefix)?;
+            agent.untrust_certificate(&sha256)?;
+            println!("no longer trusted");
+        }
         "accept-offer" if rest.first().is_some_and(|id| agent.openid_offers().iter().any(|o| o.id.starts_with(id))) => {
             let [id, code @ ..] = rest.as_slice() else { bail!("accept-offer <id> [code]") };
             let id = find_id("offer", agent.openid_offers().into_iter().map(|o| o.id), id)?;
-            let offer = agent.accept_openid_offer(&id, code.first().copied()).await?;
+            let offer = if agent.openid_offer(&id)?.sign_in {
+                let redirect = owt_agent::oid4vci::LoopbackRedirect::bind().await?;
+                let page = agent.begin_openid_sign_in(&id, &redirect.redirect_uri()).await?;
+                println!("Sign in with the issuer in your browser:\n  {page}");
+                let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                let _ = std::process::Command::new(opener).arg(&page).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn();
+                let back = redirect.wait().await?;
+                agent.complete_openid_sign_in(&back).await?
+            } else {
+                agent.accept_openid_offer(&id, code.first().copied()).await?
+            };
             println!("received {} credential(s)", offer.credential_ids.len());
         }
         "decline-offer" if rest.first().is_some_and(|id| agent.openid_offers().iter().any(|o| o.id.starts_with(id))) => {
@@ -505,7 +541,7 @@ fn print_openid_offer(offer: &owt_agent::OpenIdOffer) {
             }
         })
         .collect();
-    let code = if offer.tx_code.is_some() { "  needs a code" } else { "" };
+    let code = if offer.sign_in { "  needs a sign-in" } else if offer.tx_code.is_some() { "  needs a code" } else { "" };
     println!(
         "{}  OpenID4VCI  {:?}  {}  from {}{code}  {}",
         &offer.id[..8],
@@ -521,7 +557,11 @@ fn print_openid_request(request: &owt_agent::OpenIdRequest) {
         Some(name) => format!("{} (says it is {name})", request.verifier),
         None => request.verifier.clone(),
     };
-    let signed = if request.signed { "" } else { "  unsigned" };
+    let signed = match (&request.certificate, request.signed) {
+        (Some(c), _) => format!("  certificate {} under {}", c.subject, c.trusted_via),
+        (None, true) => String::new(),
+        (None, false) => "  unsigned".to_string(),
+    };
     println!(
         "{}  OpenID4VP  {:?}  {}  from {who}{signed}  {}",
         &request.id[..8],

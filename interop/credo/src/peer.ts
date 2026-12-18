@@ -21,7 +21,7 @@ import { createServer as createHttpServer, type IncomingMessage, type ServerResp
 import { createServer as createNetServer } from 'node:net'
 
 import { AskarModule } from '@credo-ts/askar'
-import { Agent, ConsoleLogger, DidsModule, KeyDidResolver, LogLevel, PeerDidResolver } from '@credo-ts/core'
+import { Agent, ConsoleLogger, DidsModule, KeyDidResolver, Kms, LogLevel, PeerDidResolver, X509Certificate } from '@credo-ts/core'
 import * as credoCore from '@credo-ts/core'
 import {
   DidCommAutoAcceptCredential,
@@ -77,8 +77,30 @@ const didcommPort = await freePort()
 const didcommEndpoint = `${isMediator ? 'ws' : 'http'}://127.0.0.1:${didcommPort}`
 // OpenID4VCI issuer (and OpenID4VP verifier) endpoints, served by Express
 const openidPort = await freePort()
-const openidBase = `http://127.0.0.1:${openidPort}`
+// localhost, not 127.0.0.1: the verifier's X.509 certificate names it (a DNS name), and the answer must go there
+const openidBase = `http://localhost:${openidPort}`
 const openidApp = express()
+
+// An identity provider for the sign-in flow, standing in for the issuer's real login: it signs everyone in at once
+// as Ann (no page), and answers the code with a token
+const idpIssuer = `${openidBase}/idp`
+const idpMetadata = () => ({
+  issuer: idpIssuer,
+  authorization_endpoint: `${idpIssuer}/authorize`,
+  token_endpoint: `${idpIssuer}/token`,
+  response_types_supported: ['code'],
+})
+openidApp.get('/.well-known/oauth-authorization-server/idp', (_req, res) => res.json(idpMetadata()))
+openidApp.get('/idp/.well-known/oauth-authorization-server', (_req, res) => res.json(idpMetadata()))
+openidApp.get('/idp/authorize', (req, res) => {
+  const redirect = new URL(String(req.query.redirect_uri))
+  redirect.searchParams.set('state', String(req.query.state))
+  redirect.searchParams.set('code', crypto.randomUUID())
+  res.redirect(redirect.toString())
+})
+openidApp.post('/idp/token', express.urlencoded({ extended: false }), (_req, res) => {
+  res.json({ access_token: crypto.randomUUID(), token_type: 'Bearer', expires_in: 600, scope: 'profile' })
+})
 
 const logLevel = process.env.CREDO_LOG ? LogLevel[process.env.CREDO_LOG as keyof typeof LogLevel] : LogLevel.Off
 
@@ -397,14 +419,20 @@ const routes: Record<string, Handler> = {
   // OpenID4VCI issuer: one SD-JWT VC configuration per vct, made on first use
   'POST /oid4vci/offer': async (body) => {
     const vct = String(body.vct ?? 'https://example.org/Membership')
-    const issuer = await openidIssuer(vct)
-    const didUrl = await issuerDidUrl()
+    const proofAlgs = (body.proofAlgs as string[] | undefined) ?? ['EdDSA', 'ES256']
+    const signIn = body.signIn === true
+    const issuer = await openidIssuer(vct, proofAlgs, signIn)
+    const didUrl = await issuerDidUrl(body.issuerKey === 'P-256' ? 'P-256' : 'Ed25519')
     const { credentialOffer, issuanceSession } = await agent.modules.openid4vc.issuer!.createCredentialOffer({
       issuerId: issuer,
       credentialConfigurationIds: [configurationId(vct)],
-      preAuthorizedCodeFlowConfig: body.txCode
-        ? { txCode: { input_mode: 'numeric', length: String(body.txCode).length, description: 'The code from the issuer' } }
-        : {},
+      ...(signIn
+        ? { authorizationCodeFlowConfig: { authorizationServerUrl: idpIssuer, issuerState: crypto.randomUUID() } }
+        : {
+            preAuthorizedCodeFlowConfig: body.txCode
+              ? { txCode: { input_mode: 'numeric', length: String(body.txCode).length, description: 'The code from the issuer' } }
+              : {},
+          }),
       issuanceMetadata: { issuerDidUrl: didUrl, claims: body.claims ?? {}, selectivelyDisclosable: body.selectivelyDisclosable },
       version: 'v1',
     })
@@ -419,15 +447,28 @@ const routes: Record<string, Handler> = {
   // decentralized_identifier), answered by direct_post.jwt (encrypted) unless responseMode says direct_post
   'POST /oid4vp/request': async (body) => {
     const verifierId = await openidVerifier()
-    const didUrl = await issuerDidUrl()
+    const didUrl = await issuerDidUrl(body.signerKey === 'P-256' ? 'P-256' : 'Ed25519')
     const { authorizationRequest, verificationSession } = await agent.modules.openid4vc.verifier!.createAuthorizationRequest({
       verifierId,
-      requestSigner: body.unsigned ? { method: 'none' } : { method: 'did', didUrl },
+      requestSigner: body.unsigned
+        ? { method: 'none' }
+        : body.x509
+          ? {
+              method: 'x5c',
+              x5c: (await verifierCertificates()).chain,
+              clientIdPrefix: body.x509 === 'hash' ? 'x509_hash' : 'x509_san_dns',
+            }
+          : { method: 'did', didUrl },
       dcql: { query: body.dcqlQuery as never },
       responseMode: (body.responseMode as never) ?? 'direct_post.jwt',
       version: 'v1',
     })
     return { request: authorizationRequest, sessionId: verificationSession.id }
+  },
+  // The verifier's X.509 root (to trust), and its leaf certificate (SAN dNSName localhost), both P-256
+  'GET /x509/verifier-root': async () => {
+    const { root, leaf } = await verifierCertificates()
+    return { root: root.toString('pem'), leafSha256: Buffer.from(await crypto.subtle.digest('SHA-256', leaf.rawCertificate)).toString('base64url') }
   },
   'POST /oid4vp/session': async (body) => {
     const api = agent.modules.openid4vc.verifier!
@@ -457,23 +498,65 @@ const routes: Record<string, Handler> = {
 
 const openidIssuers = new Map<string, string>()
 const configurationId = (vct: string) => vct.replace(/[^A-Za-z0-9]/g, '_')
-async function openidIssuer(vct: string): Promise<string> {
-  const known = openidIssuers.get(vct)
+// One issuer per vct and proof algorithms (an issuer that takes ES256 proofs only, say)
+async function openidIssuer(vct: string, proofAlgs: string[], signIn = false): Promise<string> {
+  const known = openidIssuers.get(`${vct} ${proofAlgs} ${signIn}`)
   if (known) return known
   const { issuerId } = await agent.modules.openid4vc.issuer!.createIssuer({
     credentialConfigurationsSupported: {
       [configurationId(vct)]: {
         format: OpenId4VciCredentialFormatProfile.SdJwtDc,
         vct,
-        proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['EdDSA', 'ES256'] } },
+        proof_types_supported: { jwt: { proof_signing_alg_values_supported: proofAlgs as never } },
         cryptographic_binding_methods_supported: ['did:key', 'jwk'],
+        scope: configurationId(vct),
       },
     },
+    // Sign-in (authorization code flow): Credo is the authorization server, and sends the user on to the
+    // identity provider below
+    authorizationServerConfigs: signIn
+      ? [
+          {
+            type: 'chained',
+            issuer: idpIssuer,
+            dpop: { policy: 'disallowed' },
+            clientAuthentication: { type: 'clientSecret', clientId: 'credo', clientSecret: 'credo-secret' },
+            scopesMapping: { [configurationId(vct)]: ['profile'] },
+          },
+        ]
+      : undefined,
     display: [{ name: 'Credo test issuer', locale: 'en' }],
   })
-  openidIssuers.set(vct, issuerId)
+  openidIssuers.set(`${vct} ${proofAlgs} ${signIn}`, issuerId)
   return issuerId
 }
+let certificates: { root: X509Certificate; leaf: X509Certificate; chain: X509Certificate[] } | undefined
+async function verifierCertificates() {
+  if (certificates) return certificates
+  const p256 = async () => (await agent.kms.createKey({ type: { kty: 'EC', crv: 'P-256' } })).publicJwk
+  const rootKey = Kms.PublicJwk.fromPublicJwk(await p256())
+  const leafKey = Kms.PublicJwk.fromPublicJwk(await p256())
+  const root = await agent.x509.createCertificate({
+    authorityKey: rootKey,
+    issuer: { commonName: 'Credo test verifier CA', countryName: 'NL' },
+    extensions: { basicConstraints: { ca: true, markAsCritical: true }, keyUsage: { usages: ['keyCertSign' as never] } },
+  })
+  const leaf = await agent.x509.createCertificate({
+    authorityKey: rootKey,
+    subjectPublicKey: leafKey,
+    issuer: { commonName: 'Credo test verifier CA', countryName: 'NL' },
+    subject: { commonName: 'Credo test verifier', countryName: 'NL' },
+    extensions: {
+      subjectAlternativeName: { name: [{ type: 'dns', value: 'localhost' }] },
+      keyUsage: { usages: ['digitalSignature' as never] },
+    },
+  })
+  leaf.keyId = leafKey.keyId
+  agent.x509.config.addTrustedCertificate(root.toString('base64'))
+  certificates = { root, leaf, chain: [leaf] }
+  return certificates
+}
+
 let openidVerifierId: string | undefined
 async function openidVerifier(): Promise<string> {
   if (!openidVerifierId) {
@@ -482,14 +565,18 @@ async function openidVerifier(): Promise<string> {
   }
   return openidVerifierId
 }
-let openidIssuerDidUrl: string | undefined
-async function issuerDidUrl(): Promise<string> {
-  if (openidIssuerDidUrl) return openidIssuerDidUrl
-  const result = await agent.dids.create({ method: 'key', options: { createKey: { type: { kty: 'OKP', crv: 'Ed25519' } } } })
+// A did:key per key type, to sign credentials (and requests) with
+const openidDidUrls = new Map<string, string>()
+async function issuerDidUrl(crv: 'Ed25519' | 'P-256' = 'Ed25519'): Promise<string> {
+  const known = openidDidUrls.get(crv)
+  if (known) return known
+  const type = crv === 'P-256' ? { kty: 'EC', crv: 'P-256' } : { kty: 'OKP', crv: 'Ed25519' }
+  const result = await agent.dids.create({ method: 'key', options: { createKey: { type: type as never } } })
   const did = result.didState.did
   if (!did) throw new Error('could not create a did:key')
-  openidIssuerDidUrl = `${did}#${did.slice('did:key:'.length)}`
-  return openidIssuerDidUrl
+  const didUrl = `${did}#${did.slice('did:key:'.length)}`
+  openidDidUrls.set(crv, didUrl)
+  return didUrl
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {

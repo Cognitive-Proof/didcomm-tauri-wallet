@@ -16,7 +16,7 @@ pub mod message;
 pub use did::{DidDoc, DidResolver, LocalResolver};
 pub use envelope::{pack_authcrypt, unpack, SecretsResolver, Unpacked, UnpackMetadata};
 pub use error::{Error, Result};
-pub use keys::{Ed25519KeyPair, PublicKey, X25519KeyPair};
+pub use keys::{Ed25519KeyPair, P256KeyPair, PublicKey, SigningKey, X25519KeyPair};
 pub use message::{Attachment, Message};
 
 /// Media type of a DIDComm v2 message over HTTP.

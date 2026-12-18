@@ -11,7 +11,7 @@ use owt_didcomm::did::{did_of, same_did, DidResolver};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode};
 use owt_didcomm::jws::Jwt;
 use owt_didcomm::message::now_seconds;
-use owt_didcomm::{Ed25519KeyPair, PublicKey};
+use owt_didcomm::{Ed25519KeyPair, PublicKey, SigningKey};
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -100,7 +100,8 @@ pub struct VerifiedSdJwt {
 pub struct KeyBinding<'a> {
     pub audience: &'a str,
     pub nonce: &'a str,
-    pub key: &'a Ed25519KeyPair,
+    /// The holder key (Ed25519 or P-256), as the credential's `cnf` names it.
+    pub key: &'a SigningKey,
 }
 
 impl SdJwt {
@@ -295,7 +296,7 @@ impl VerifiedSdJwt {
             out.push('~');
         }
         if let Some(kb) = key_binding {
-            let header = json!({ "typ": KB_TYP, "alg": "EdDSA" });
+            let header = json!({ "typ": KB_TYP, "alg": kb.key.alg() });
             let payload = json!({ "iat": now_seconds(), "aud": kb.audience, "nonce": kb.nonce, "sd_hash": sha256_b64url(out.as_bytes()) });
             let input = format!("{}.{}", b64url_encode(serde_json::to_vec(&header)?), b64url_encode(serde_json::to_vec(&payload)?));
             let signature = kb.key.sign(input.as_bytes());
@@ -403,9 +404,12 @@ mod tests {
         serde_json::from_value(v).unwrap()
     }
 
-    fn issued() -> (String, Ed25519KeyPair) {
+    fn issued() -> (String, SigningKey) {
+        issued_to(Ed25519KeyPair::generate().into())
+    }
+
+    fn issued_to(holder: SigningKey) -> (String, SigningKey) {
         let issuer = Ed25519KeyPair::generate();
-        let holder = Ed25519KeyPair::generate();
         let claims = json!({
             "iss": did_key(&issuer.public()),
             "vct": "https://example.org/identity",
@@ -448,6 +452,17 @@ mod tests {
         assert_eq!(seen.claims["address"], json!({ "locality": "Springfield", "street": "1 Main St" }));
         assert!(!seen.claims.contains_key("family_name"));
         assert_eq!(seen.claims["nationalities"], json!(["NZ"]));
+    }
+
+    #[test]
+    fn key_binding_with_a_p256_holder() {
+        let (compact, holder) = issued_to(owt_didcomm::P256KeyPair::generate().into());
+        let vc = SdJwt::parse(&compact).unwrap().verify(&LocalResolver).unwrap();
+        let kb = KeyBinding { audience: "x509_san_dns:verifier.example", nonce: "n-2", key: &holder };
+        let presentation = vc.present(&[path(json!(["given_name"]))], Some(kb)).unwrap();
+        let kb_jwt = presentation.rsplit('~').next().unwrap();
+        assert_eq!(Jwt::parse(kb_jwt).unwrap().header["alg"], "ES256");
+        verify_key_binding(&presentation, &holder.public(), "x509_san_dns:verifier.example", "n-2").unwrap();
     }
 
     #[test]

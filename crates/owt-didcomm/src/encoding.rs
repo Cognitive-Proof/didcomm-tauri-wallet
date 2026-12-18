@@ -9,6 +9,7 @@ use crate::error::{malformed, Result};
 /// Multicodec codes used by DIDComm peer DIDs.
 pub const MULTICODEC_ED25519_PUB: u64 = 0xed;
 pub const MULTICODEC_X25519_PUB: u64 = 0xec;
+pub const MULTICODEC_P256_PUB: u64 = 0x1200;
 pub const MULTICODEC_JSON: u64 = 0x0200;
 const MULTIHASH_SHA2_256: u64 = 0x12;
 

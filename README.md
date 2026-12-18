@@ -58,15 +58,25 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
 
 - OpenID4VC, as wallet, against Credo's OpenID4VC issuer and verifier (`@credo-ts/openid4vc`, OpenID4VCI 1.0 and
   OpenID4VP 1.0):
-  - OpenID4VCI: a credential offer link (`openid-credential-offer://`, by value or `credential_offer_uri`) is read,
-    with the issuer's and authorization server's metadata, and kept until the user accepts. The pre-authorized code
-    flow, with a transaction code when the issuer sends one (a wrong code may be typed again), DPoP-bound tokens
-    (RFC 9449, a fresh Ed25519 key per offer, with `DPoP-Nonce` retries), the nonce endpoint, a `jwt` proof from a
-    fresh did:key (or JWK) per credential, and the notification endpoint. The SD-JWT VC is verified and must be the
-    `vct` offered, bound to our key. Credo then also verifies a DIDComm presentation of it
+  - OpenID4VCI: a credential offer link (`openid-credential-offer://` or `haip-vci://`, by value or
+    `credential_offer_uri`) is read, with the issuer's and authorization server's metadata, and kept until the user
+    accepts. The pre-authorized code flow, with a transaction code when the issuer sends one (a wrong code may be
+    typed again), and the authorization code flow for an offer that needs the user to sign in with the issuer:
+    a pushed authorization request (PAR) with PKCE (S256) and the offer's `issuer_state`, the browser sent to the
+    issuer and back (to a loopback address in the app and CLI), `state` and the answer's `iss` checked, a cancelled
+    sign-in may be tried again. Credo runs it as a chained authorization server in front of a stand-in identity
+    provider. DPoP-bound tokens (RFC 9449, a fresh key per offer, with `DPoP-Nonce` retries), the nonce endpoint, a
+    `jwt` proof from a fresh did:key (or JWK) per credential, and the notification endpoint. The SD-JWT VC is
+    verified and must be the `vct` offered, bound to our key. Credo then also verifies a DIDComm presentation of it
+  - Key types: proofs, DPoP and Key Binding JWTs use Ed25519 (EdDSA) when the other side takes it, else P-256
+    (ES256): an issuer that only takes ES256 proofs gets a P-256 key, and an issuer signing with P-256 is verified
   - OpenID4VP: a request link (`openid4vp://`, `haip-vp://`…) is read, its request object fetched (`request_uri`,
-    GET or POST) and checked: signed with a key of the DID its `client_id` names (`decentralized_identifier:`), or
-    unsigned only from a `redirect_uri:` client whose answer goes back to that URI. The DCQL query is answered with
+    GET or POST) and checked: signed with a key of the DID its `client_id` names (`decentralized_identifier:`); or
+    by an X.509 certificate (`x509_san_dns:`, whose DNS name the certificate must hold and the `response_uri` must
+    be on, or `x509_hash:`, the certificate's hash), whose `x5c` chain must lead to a certificate the user trusts
+    (Settings → Trusted verifiers, or `owt trust`), checked for validity and CA constraints; or unsigned only from a
+    `redirect_uri:` client whose answer goes back to that URI. An untrusted verifier is refused with the CA to
+    trust. The DCQL query is answered with
     only the claims asked for and a Key Binding JWT for the verifier's `client_id` and nonce, by `direct_post` or
     `direct_post.jwt` (encrypted with ECDH-ES to the verifier's P-256 key, Credo's default); Credo decrypts and
     verifies it. Declining tells the verifier (`access_denied`) and shares nothing
@@ -122,6 +132,8 @@ OpenID4VC links go through `accept` too, and then wait in the same lists:
 ```bash
 > accept 'openid-credential-offer://?credential_offer_uri=…'
 > accept-offer 1f3a 493536   # with the transaction code, if the issuer sent one
+> accept-offer 2b07          # an offer that needs a sign-in: opens the issuer's page in the browser
+> trust verifier-ca.pem      # trust verifiers certified by this CA (trusted, untrust <sha256> to list and undo)
 > accept 'openid4vp://?client_id=…&request_uri=…'
 > preview 77c0
 > present 77c0               # or decline-proof 77c0
@@ -198,9 +210,17 @@ pickup every 20 s (`OWT_PICKUP_SECONDS`) when live delivery is unavailable. The 
 an upgraded mediator and disables polling for the duration of the test.
 `OWT_TEST_MEDIATOR_INVITATION=<invitation> cargo test -p owt-wallet --test mediator` checks the app against it.
 
+The app opens `openid-credential-offer://`, `haip-vci://`, `openid4vp://` and `haip-vp://` links clicked
+anywhere (and its own `org.openwallet.owt:` scheme). On macOS this needs the bundled app (`cargo tauri build`):
+the schemes are in its Info.plist. Windows and Linux register them when the app runs. A link that comes while the
+wallet is locked waits until it is open. Requests → Scan QR code reads a QR code from the camera or from an image
+(chosen, or pasted into the link box). An offer that needs a sign-in opens the issuer's page in the default
+browser, and the wallet fetches the credential when the browser comes back.
+
 `cargo test -p owt-wallet` drives the app's commands (Tauri's mock runtime, the same IPC the UI uses) against a
 Credo peer: unlock, connect, chat, accept a JSON-LD credential, answer a Presentation Exchange request, and checks
-the file on disk is encrypted. It skips when the Credo peer isn't installed.
+the file on disk is encrypted; and QR codes, links, the sign-in flow and trusted X.509 verifiers. It skips when
+the Credo peer isn't installed.
 
 ## Not yet
 
@@ -208,8 +228,7 @@ the file on disk is encrypted. It skips when the Credo peer isn't installed.
 - **Reusable invitations** don't move to a new mediator: their DID is in the invitation, so it stays registered at
   the mediator it names (kept as a retired mediator, still picked up from).
 - **More credential formats**: Data Integrity (`DataIntegrityProof` cryptosuites such as `eddsa-rdfc-2022`), BBS+
-  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc. Issuers signing with P-256/ES256 or naming themselves by X.509
-  (`x5c`) or did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists
+  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc. Issuers naming themselves by X.509 (`x5c`) or did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists
   (revocation) are not checked.
 - **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
   don't use them). Contexts outside Credo's bundled set are fetched once over https and kept in the wallet; a
@@ -222,17 +241,17 @@ the file on disk is encrypted. It skips when the Credo peer isn't installed.
   selectively) and frames. One presentation per request, so credentials bound to different keys can't be shared
   together.
 - **Credential roles**: we are a holder only, not an issuer or a verifier. Proposals for SD-JWT VC.
-- **OpenID4VC**: the authorization code flow (an offer that needs a sign-in at the issuer), deferred issuance,
-  encrypted credential responses, wallet and key attestations, and batch issuance. Verifiers identified by X.509
-  (`x509_san_dns`, `x509_hash`), verifier attestations or OpenID Federation; Presentation Exchange over OpenID4VP;
-  the Digital Credentials API; mdoc. Issuers and verifiers that only take P-256 proofs (we prove with Ed25519).
-  The app reads offer and request links pasted into it, but isn't registered as the handler for
-  `openid-credential-offer://` and `openid4vp://` links yet, and doesn't scan QR codes.
+- **OpenID4VC**: deferred issuance, encrypted credential responses, wallet and key attestations (and so wallet
+  authentication at PAR), and batch issuance. Verifiers identified by verifier attestations or OpenID Federation;
+  certificate revocation (CRLs, OCSP) for X.509 verifiers, and trust lists (the wallet trusts only the CAs the user
+  adds); Presentation Exchange over OpenID4VP; the Digital Credentials API; mdoc. The sign-in redirect uses a
+  loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted
+  domain. The camera scanner needs a camera the system webview lets the app use.
 - **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but
   the process holds them); no hardware-backed keys (Secure Enclave, StrongBox, TPM), whose curves DIDComm doesn't
   use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
-- **Curves**: X25519/Ed25519 for our own keys; P-256 only to encrypt OpenID4VP responses to a verifier. No P-256
-  signatures (ES256), as issuers, verifiers or holder keys.
+- **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
+  Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
 - **DID methods**: did:peer:2/4 and did:key only, no did:web or did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - Mobile builds (Tauri iOS/Android) of the app.
