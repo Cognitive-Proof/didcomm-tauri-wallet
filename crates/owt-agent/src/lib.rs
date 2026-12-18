@@ -13,6 +13,8 @@
 
 pub mod agent;
 pub mod backup;
+pub mod oid4vci;
+pub mod oid4vp;
 pub mod credentials;
 pub mod error;
 pub mod ld;
@@ -23,6 +25,8 @@ pub mod transport;
 pub mod vault;
 
 pub use backup::{BackupStatus, RecoveryKey};
+pub use oid4vci::{OpenIdOffer, OpenIdOfferState};
+pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
 pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};
 pub use error::{AgentError, Result};
 pub use mediation::Migration;

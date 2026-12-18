@@ -23,6 +23,7 @@ aes = "0.8"
 cbc = { version = "0.1", features = ["alloc", "block-padding"] }
 aes-kw = { version = "0.2", features = ["alloc"] }
 aes-gcm = "0.10"
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "std"] }
 chacha20poly1305 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 ed25519-dalek = { version = "2", features = ["rand_core"] }

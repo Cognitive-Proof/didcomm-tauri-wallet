@@ -329,6 +329,54 @@ async fn decline_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
+async fn openid_offers(wallet: State<'_, Wallet>) -> CmdResult<Vec<Value>> {
+    Ok(agent(&wallet).await?.openid_offers().iter().map(|o| o.public()).collect())
+}
+
+/// Read an OpenID4VCI offer link: the offer waits in Requests for the user.
+#[tauri::command]
+async fn receive_openid_offer(wallet: State<'_, Wallet>, link: String) -> CmdResult<Value> {
+    agent(&wallet).await?.receive_openid_offer(&link).await.map(|o| o.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn accept_openid_offer(wallet: State<'_, Wallet>, id: String, tx_code: Option<String>) -> CmdResult<Value> {
+    agent(&wallet).await?.accept_openid_offer(&id, tx_code.as_deref()).await.map(|o| o.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn decline_openid_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.decline_openid_offer(&id).map(|_| ()).map_err(err)
+}
+
+#[tauri::command]
+async fn openid_requests(wallet: State<'_, Wallet>) -> CmdResult<Vec<Value>> {
+    Ok(agent(&wallet).await?.openid_requests().iter().map(|r| r.public()).collect())
+}
+
+/// Read an OpenID4VP request link: the request waits in Requests for the user.
+#[tauri::command]
+async fn receive_openid_request(wallet: State<'_, Wallet>, link: String) -> CmdResult<Value> {
+    agent(&wallet).await?.receive_openid_request(&link).await.map(|r| r.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn openid_request_preview(wallet: State<'_, Wallet>, id: String) -> CmdResult<Value> {
+    let preview = agent(&wallet).await?.openid_request_preview(&id, &Default::default()).map_err(err)?;
+    Ok(serde_json::to_value(preview).unwrap_or_default())
+}
+
+#[tauri::command]
+async fn present_openid_request(wallet: State<'_, Wallet>, id: String) -> CmdResult<Value> {
+    agent(&wallet).await?.accept_openid_request(&id, &Default::default()).await.map(|r| r.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn decline_openid_request(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.decline_openid_request(&id).await.map(|_| ()).map_err(err)
+}
+
+#[tauri::command]
 async fn proof_exchanges(wallet: State<'_, Wallet>) -> CmdResult<Vec<ProofExchange>> {
     Ok(agent(&wallet).await?.proof_exchanges())
 }
@@ -382,6 +430,15 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             set_backup_folder,
             export_backup,
             turn_off_backup,
+            openid_offers,
+            receive_openid_offer,
+            accept_openid_offer,
+            decline_openid_offer,
+            openid_requests,
+            receive_openid_request,
+            openid_request_preview,
+            present_openid_request,
+            decline_openid_request,
             connections,
             create_invitation,
             accept_invitation,

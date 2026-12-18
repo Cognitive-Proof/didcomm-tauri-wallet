@@ -62,7 +62,7 @@
           </div>
         </header>
         <form id="accept-form" class="panel" hidden>
-          <label for="accept-input">Invitation URL or JSON</label>
+          <label for="accept-input">Invitation URL or JSON, or an OpenID offer or request link</label>
           <textarea id="accept-input" rows="3" placeholder="https://…?_oob=…"></textarea>
           <div class="actions"><button type="submit" class="primary">Accept</button></div>
         </form>
@@ -102,7 +102,15 @@
 
       <!-- Offers and proof requests -->
       <section id="tab-inbox" class="tab-page" hidden>
-        <header class="page-head"><h2>Requests</h2></header>
+        <header class="page-head">
+          <h2>Requests</h2>
+          <div class="actions"><button id="show-link">Paste a link</button></div>
+        </header>
+        <form id="link-form" class="panel" hidden>
+          <label for="link-input">Credential offer or presentation request link</label>
+          <textarea id="link-input" rows="3" placeholder="openid-credential-offer://… or openid4vp://…"></textarea>
+          <div class="actions"><button type="submit" class="primary">Open</button></div>
+        </form>
         <ul id="inbox-list" class="cards"></ul>
         <p id="inbox-empty" class="empty muted">Nothing waiting. Credential offers and proof requests show up here.</p>
         <h3 class="muted">History</h3>

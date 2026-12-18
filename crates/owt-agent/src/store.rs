@@ -266,6 +266,12 @@ pub struct WalletData {
     /// Long forms of peers' did:peer:4, by short form: a peer may name its DID in the short form once it sent the long.
     #[serde(default)]
     pub long_forms: BTreeMap<String, String>,
+    /// OpenID4VCI credential offers (see [`crate::oid4vci`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openid_offers: Vec<crate::oid4vci::OpenIdOffer>,
+    /// OpenID4VP presentation requests (see [`crate::oid4vp`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub openid_requests: Vec<crate::oid4vp::OpenIdRequest>,
     /// Backups, if set up (see [`crate::backup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSettings>,

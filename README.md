@@ -1,6 +1,6 @@
 # Open Wallet Tauri
 
-A DIDComm v2 wallet agent in pure Rust, meant to sit behind a Tauri app. No AnonCreds. No UI yet: a command
+A DIDComm v2 and OpenID4VC wallet agent in pure Rust, meant to sit behind a Tauri app. No AnonCreds. No UI yet: a command
 line wallet (`owt`) stands in for one.
 
 It is tested for interop against [Credo](https://github.com/openwallet-foundation/credo-ts) 0.8
@@ -10,11 +10,11 @@ It is tested for interop against [Credo](https://github.com/openwallet-foundatio
 
 | Path | What |
 | --- | --- |
-| `crates/owt-didcomm` | DIDComm v2 without I/O: messages, JWE authcrypt (`ECDH-1PU+A256KW`, `A256CBC-HS512`) and anoncrypt (`ECDH-ES+A256KW`; `A256CBC-HS512`, `A256GCM`, `XC20P`), JWS (EdDSA), forward wrapping, `from_prior`, did:peer:4, did:peer:2, did:key |
+| `crates/owt-didcomm` | DIDComm v2 without I/O: messages, JWE authcrypt (`ECDH-1PU+A256KW`, `A256CBC-HS512`) and anoncrypt (`ECDH-ES+A256KW`; `A256CBC-HS512`, `A256GCM`, `XC20P`), JWS (EdDSA), forward wrapping, `from_prior`, did:peer:4, did:peer:2, did:key; also the compact `ECDH-ES` JWE to a P-256 key (`A128GCM`, `A256GCM`) that OpenID4VP responses use |
 | `crates/owt-vc` | Credentials without I/O: SD-JWT VC (`dc+sd-jwt`) verification, selective presentation with a Key Binding JWT, DCQL matching; W3C JSON-LD credentials with Linked Data Proofs (Ed25519Signature2018/2020 over our own JSON-LD expansion and RDFC-1.0 canonicalization, in safe mode, with Credo's bundled contexts), signed presentations, DIF Presentation Exchange matching |
-| `crates/owt-agent` | The agent: wallet store (encrypted at rest, key in the OS keychain or behind a passphrase), connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP transport, events. Also the `owt` CLI |
-| `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers, proof requests, credentials, wallet-file security |
-| `interop/credo` | A Credo peer (also an issuer, verifier or mediator) with a JSON control API that the interop tests drive |
+| `crates/owt-agent` | The agent: wallet store (encrypted at rest, key in the OS keychain or behind a passphrase), connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP transport, events; OpenID4VCI and OpenID4VP as wallet. Also the `owt` CLI |
+| `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers and proof requests (DIDComm and OpenID4VC links), credentials, backups, wallet-file security |
+| `interop/credo` | A Credo peer (also an issuer, verifier or mediator, over DIDComm and OpenID4VC) with a JSON control API that the interop tests drive |
 
 ## What works with Credo
 
@@ -55,6 +55,22 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
     `is_holder`, submission requirements; one JSON-LD presentation, signed by the credentials' subject for the
     verifier's challenge and domain, with the `presentation_submission` in it; Credo verifies it
   - Declining an offer or a request it cannot (or won't) answer
+
+- OpenID4VC, as wallet, against Credo's OpenID4VC issuer and verifier (`@credo-ts/openid4vc`, OpenID4VCI 1.0 and
+  OpenID4VP 1.0):
+  - OpenID4VCI: a credential offer link (`openid-credential-offer://`, by value or `credential_offer_uri`) is read,
+    with the issuer's and authorization server's metadata, and kept until the user accepts. The pre-authorized code
+    flow, with a transaction code when the issuer sends one (a wrong code may be typed again), DPoP-bound tokens
+    (RFC 9449, a fresh Ed25519 key per offer, with `DPoP-Nonce` retries), the nonce endpoint, a `jwt` proof from a
+    fresh did:key (or JWK) per credential, and the notification endpoint. The SD-JWT VC is verified and must be the
+    `vct` offered, bound to our key. Credo then also verifies a DIDComm presentation of it
+  - OpenID4VP: a request link (`openid4vp://`, `haip-vp://`…) is read, its request object fetched (`request_uri`,
+    GET or POST) and checked: signed with a key of the DID its `client_id` names (`decentralized_identifier:`), or
+    unsigned only from a `redirect_uri:` client whose answer goes back to that URI. The DCQL query is answered with
+    only the claims asked for and a Key Binding JWT for the verifier's `client_id` and nonce, by `direct_post` or
+    `direct_post.jwt` (encrypted with ECDH-ES to the verifier's P-256 key, Credo's default); Credo decrypts and
+    verifies it. Declining tells the verifier (`access_denied`) and shares nothing
+  - Every URL must be https, except on the loopback interface, where the tests' issuer and verifier run
 
 Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over
 `crates/owt-vc/tests/jsonld_fixtures.json`, including the documents both must refuse.
@@ -99,6 +115,16 @@ Credentials: offers and proof requests wait for you.
 > proofs                     # proof requests
 > preview 8470               # what answering would share
 > present 8470               # or: present 8470 identity=af59, decline-proof 8470
+```
+
+OpenID4VC links go through `accept` too, and then wait in the same lists:
+
+```bash
+> accept 'openid-credential-offer://?credential_offer_uri=…'
+> accept-offer 1f3a 493536   # with the transaction code, if the issuer sent one
+> accept 'openid4vp://?client_id=…&request_uri=…'
+> preview 77c0
+> present 77c0               # or decline-proof 77c0
 ```
 
 The mediation is saved in the wallet file, so `--mediator` is needed once; live delivery restarts on its own.
@@ -196,10 +222,17 @@ the file on disk is encrypted. It skips when the Credo peer isn't installed.
   selectively) and frames. One presentation per request, so credentials bound to different keys can't be shared
   together.
 - **Credential roles**: we are a holder only, not an issuer or a verifier. Proposals for SD-JWT VC.
+- **OpenID4VC**: the authorization code flow (an offer that needs a sign-in at the issuer), deferred issuance,
+  encrypted credential responses, wallet and key attestations, and batch issuance. Verifiers identified by X.509
+  (`x509_san_dns`, `x509_hash`), verifier attestations or OpenID Federation; Presentation Exchange over OpenID4VP;
+  the Digital Credentials API; mdoc. Issuers and verifiers that only take P-256 proofs (we prove with Ed25519).
+  The app reads offer and request links pasted into it, but isn't registered as the handler for
+  `openid-credential-offer://` and `openid4vp://` links yet, and doesn't scan QR codes.
 - **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but
   the process holds them); no hardware-backed keys (Secure Enclave, StrongBox, TPM), whose curves DIDComm doesn't
   use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
-- **Curves**: X25519/Ed25519 only, no P-256/P-384 (Credo uses X25519 by default).
+- **Curves**: X25519/Ed25519 for our own keys; P-256 only to encrypt OpenID4VP responses to a verifier. No P-256
+  signatures (ES256), as issuers, verifiers or holder keys.
 - **DID methods**: did:peer:2/4 and did:key only, no did:web or did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - Mobile builds (Tauri iOS/Android) of the app.

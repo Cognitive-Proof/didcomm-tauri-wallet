@@ -24,7 +24,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 const HELP: &str = "\
 commands:
   invite [--reusable] [goal…]   make an out-of-band 2.0 invitation URL
-  accept <url-or-json>          accept an invitation (sends a trust ping)
+  accept <url-or-json>          accept an invitation (sends a trust ping), or read an OpenID4VCI credential offer
+                                or OpenID4VP presentation request link
   connections                   list connections
   send <conn> <text…>           send a basic message
   ping <conn>                   send a trust ping
@@ -41,7 +42,7 @@ commands:
   propose <conn> <file.json> [Ed25519Signature2020]
                                 ask for a JSON-LD credential (the file is the credential: issuer DID, @context,
                                 type, credentialSubject claims); its subject is a new did:key of ours
-  accept-offer <id>             ask for an offered credential
+  accept-offer <id> [code]      ask for an offered credential (OpenID4VCI: with the issuer's transaction code)
   decline-offer <id> [reason]   decline a credential offer
   proofs                        list proof requests and exchanges
   preview <id> [query=cred …]   what answering a proof request would share
@@ -217,6 +218,16 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             let invitation = agent.create_invitation(goal, None, reusable).await?;
             println!("{}", invitation.url);
         }
+        "accept" if rest.first().is_some_and(|link| owt_agent::oid4vci::is_offer_link(link)) => {
+            let offer = agent.receive_openid_offer(rest[0]).await?;
+            print_openid_offer(&offer);
+            println!("accept-offer {}{} to take it", &offer.id[..8], if offer.tx_code.is_some() { " <code>" } else { "" });
+        }
+        "accept" if rest.first().is_some_and(|link| owt_agent::oid4vp::is_request_link(link)) => {
+            let request = agent.receive_openid_request(rest[0]).await?;
+            print_openid_request(&request);
+            println!("preview {0} to see what answering shares, present {0} to answer", &request.id[..8]);
+        }
         "accept" => {
             let connection = agent.accept_invitation(&rest.join(" ")).await?;
             println!("connection {} (ping sent)", connection.id);
@@ -280,12 +291,26 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
                     .unwrap_or_else(|| "?".into());
                 println!("{}  {:?}  {:?}  {}  {}", &e.id[..8], e.format, e.state, kind, e.error.unwrap_or_default());
             }
+            for offer in agent.openid_offers() {
+                print_openid_offer(&offer);
+            }
         }
         "propose" => {
             let [conn, file, proof_type @ ..] = rest.as_slice() else { bail!("propose <conn> <file.json> [proof type]") };
             let credential: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file)?)?;
             let exchange = agent.propose_ld_credential(&find_connection(agent, conn)?, credential, proof_type.first().copied(), None).await?;
             println!("proposed ({})", &exchange.id[..8]);
+        }
+        "accept-offer" if rest.first().is_some_and(|id| agent.openid_offers().iter().any(|o| o.id.starts_with(id))) => {
+            let [id, code @ ..] = rest.as_slice() else { bail!("accept-offer <id> [code]") };
+            let id = find_id("offer", agent.openid_offers().into_iter().map(|o| o.id), id)?;
+            let offer = agent.accept_openid_offer(&id, code.first().copied()).await?;
+            println!("received {} credential(s)", offer.credential_ids.len());
+        }
+        "decline-offer" if rest.first().is_some_and(|id| agent.openid_offers().iter().any(|o| o.id.starts_with(id))) => {
+            let id = find_id("offer", agent.openid_offers().into_iter().map(|o| o.id), rest[0])?;
+            agent.decline_openid_offer(&id)?;
+            println!("declined (the issuer is not told)");
         }
         "accept-offer" => {
             let [id] = rest.as_slice() else { bail!("accept-offer <id>") };
@@ -304,6 +329,29 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
                 let query = e.request.get("dcql_query").or_else(|| e.request.get("presentation_definition")).cloned().unwrap_or_default();
                 println!("{}  {:?}  {:?}  {}  {}", &e.id[..8], e.format, e.state, query, e.error.unwrap_or_default());
             }
+            for request in agent.openid_requests() {
+                print_openid_request(&request);
+            }
+        }
+        "preview" | "present" if rest.first().is_some_and(|id| agent.openid_requests().iter().any(|r| r.id.starts_with(id))) => {
+            let [id, picks @ ..] = rest.as_slice() else { bail!("{command} <id> [query=credential …]") };
+            let id = find_id("request", agent.openid_requests().into_iter().map(|r| r.id), id)?;
+            let chosen = choices(agent, picks)?;
+            for (query, shared) in agent.openid_request_preview(&id, &chosen)? {
+                println!("{query}: credential {} ({})", &shared.credential_id[..8], shared.credential_type);
+                for (path, value) in shared.disclosed {
+                    println!("    {} = {value}", serde_json::to_string(&path)?);
+                }
+            }
+            if command == "present" {
+                let sent = agent.accept_openid_request(&id, &chosen).await?;
+                println!("presentation sent{}", sent.redirect_uri.map(|u| format!("; the verifier continues at {u}")).unwrap_or_default());
+            }
+        }
+        "decline-proof" if rest.first().is_some_and(|id| agent.openid_requests().iter().any(|r| r.id.starts_with(id))) => {
+            let id = find_id("request", agent.openid_requests().into_iter().map(|r| r.id), rest[0])?;
+            agent.decline_openid_request(&id).await?;
+            println!("declined");
         }
         "preview" | "present" => {
             let [id, picks @ ..] = rest.as_slice() else { bail!("{command} <id> [query=credential …]") };
@@ -443,4 +491,42 @@ async fn connect_mediator(agent: &Agent, url: &str) -> anyhow::Result<()> {
         println!("connection {connection} did not move: {error}");
     }
     Ok(())
+}
+
+fn print_openid_offer(offer: &owt_agent::OpenIdOffer) {
+    let what: Vec<String> = offer
+        .credentials
+        .iter()
+        .map(|c| {
+            let name = c.name.clone().or_else(|| c.vct.clone()).unwrap_or_else(|| c.configuration_id.clone());
+            match &c.unsupported {
+                Some(why) => format!("{name} (can't take: {why})"),
+                None => name,
+            }
+        })
+        .collect();
+    let code = if offer.tx_code.is_some() { "  needs a code" } else { "" };
+    println!(
+        "{}  OpenID4VCI  {:?}  {}  from {}{code}  {}",
+        &offer.id[..8],
+        offer.state,
+        what.join(", "),
+        offer.issuer_name.as_deref().unwrap_or(&offer.credential_issuer),
+        offer.error.as_deref().unwrap_or_default()
+    );
+}
+
+fn print_openid_request(request: &owt_agent::OpenIdRequest) {
+    let who = match &request.verifier_name {
+        Some(name) => format!("{} (says it is {name})", request.verifier),
+        None => request.verifier.clone(),
+    };
+    let signed = if request.signed { "" } else { "  unsigned" };
+    println!(
+        "{}  OpenID4VP  {:?}  {}  from {who}{signed}  {}",
+        &request.id[..8],
+        request.state,
+        request.dcql_query,
+        request.error.as_deref().unwrap_or_default()
+    );
 }

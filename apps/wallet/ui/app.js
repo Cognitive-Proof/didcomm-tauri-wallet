@@ -244,10 +244,48 @@ $('show-invite').addEventListener('click', () => {
   $('invite-result').hidden = true
 })
 
+const isOfferLink = (text) => /^openid-credential-offer:/.test(text) || /[?&]credential_offer(_uri)?=/.test(text)
+const isRequestLink = (text) =>
+  /^(openid4vp|haip-vp|eudi-openid4vp|mdoc-openid4vp):/.test(text) || (/[?&]client_id=/.test(text) && /[?&](request_uri|request|dcql_query)=/.test(text))
+
+async function openOfferLink(link) {
+  if (isRequestLink(link)) await invoke('receive_openid_request', { link })
+  else await invoke('receive_openid_offer', { link })
+  showTab('inbox')
+  await refreshInbox()
+}
+
+$('show-link').addEventListener('click', () => {
+  $('link-form').hidden = !$('link-form').hidden
+  if (!$('link-form').hidden) $('link-input').focus()
+})
+$('link-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const link = $('link-input').value.trim()
+  if (!link) return
+  try {
+    await openOfferLink(link)
+    $('link-input').value = ''
+    $('link-form').hidden = true
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+
 $('accept-form').addEventListener('submit', async (e) => {
   e.preventDefault()
   const invitation = $('accept-input').value.trim()
   if (!invitation) return
+  if (isOfferLink(invitation) || isRequestLink(invitation)) {
+    try {
+      await openOfferLink(invitation)
+      $('accept-input').value = ''
+      $('accept-form').hidden = true
+    } catch (err) {
+      notify(String(err), true)
+    }
+    return
+  }
   try {
     const c = await invoke('accept_invitation', { invitation })
     $('accept-input').value = ''
@@ -314,6 +352,106 @@ function offerCard(exchange) {
   )
 }
 
+const hostOf = (url) => {
+  try {
+    return new URL(url).host
+  } catch {
+    return url
+  }
+}
+
+function openidOfferCard(offer) {
+  const from = offer.issuer_name ? `${offer.issuer_name} (${hostOf(offer.credential_issuer)})` : hostOf(offer.credential_issuer)
+  const code = offer.tx_code
+    ? el('input', {
+        attrs: {
+          inputmode: offer.tx_code.input_mode === 'numeric' ? 'numeric' : 'text',
+          autocomplete: 'one-time-code',
+          placeholder: offer.tx_code.length ? `${offer.tx_code.length} characters` : 'Code',
+          'aria-label': 'Transaction code',
+        },
+      })
+    : null
+  const takeable = offer.credentials.some((c) => !c.unsupported)
+  return el(
+    'li',
+    { cls: 'card' },
+    el('span', { cls: 'kind', text: 'Credential offer · OpenID4VCI' }),
+    el('div', { cls: 'title', text: offer.credentials.map((c) => c.name || c.vct || c.configuration_id).join(', ') }),
+    el('div', { cls: 'muted small', text: `From ${from} · ${when(offer.created_at)}` }),
+    ...offer.credentials.filter((c) => c.unsupported).map((c) => el('div', { cls: 'warn', text: `${c.name || c.vct || c.configuration_id}: ${c.unsupported}` })),
+    code ? el('label', { text: offer.tx_code.description || 'The code the issuer sent you' }) : null,
+    code,
+    el(
+      'div',
+      { cls: 'actions' },
+      button('Decline', async () => {
+        await invoke('decline_openid_offer', { id: offer.id })
+        await refreshInbox()
+      }, 'danger'),
+      takeable
+        ? button('Accept', async () => {
+            const txCode = code ? code.value.trim() : null
+            if (code && !txCode) {
+              code.focus()
+              throw 'Type the code the issuer sent you'
+            }
+            await invoke('accept_openid_offer', { id: offer.id, txCode })
+            notify('Credential received')
+            await refreshInbox()
+          }, 'primary')
+        : null,
+    ),
+  )
+}
+
+async function openidRequestCard(request) {
+  const who = request.signed ? shortDid(request.verifier) : request.verifier
+  const card = el(
+    'li',
+    { cls: 'card' },
+    el('span', { cls: 'kind', text: 'Presentation request · OpenID4VP' }),
+    el('div', { cls: 'title', text: request.verifier_name ? `${request.verifier_name} asks for a proof` : 'A verifier asks for a proof' }),
+    el('div', { cls: 'muted small', text: `${request.signed ? 'Signed by' : 'Unsigned; answers go to'} ${who} · ${when(request.created_at)}` }),
+    request.verifier_name ? el('div', { cls: 'muted small', text: `"${request.verifier_name}" is the name the verifier gives itself.` }) : null,
+  )
+  let preview = null
+  try {
+    preview = await invoke('openid_request_preview', { id: request.id })
+  } catch (e) {
+    card.append(el('div', { cls: 'warn', text: `You can't answer this: ${e}` }))
+  }
+  if (preview) {
+    card.append(el('div', { text: 'Answering shares:' }))
+    for (const [query, shared] of Object.entries(preview)) {
+      const dl = el('dl', { cls: 'claims' })
+      for (const [path, value] of shared.disclosed) {
+        dl.append(el('dt', { text: pathText(path) }), el('dd', { text: typeof value === 'object' ? JSON.stringify(value) : value }))
+      }
+      card.append(el('div', { cls: 'small muted', text: `${query}: ${shared.credential_type} from ${shortDid(shared.issuer)}` }), dl)
+    }
+  }
+  card.append(
+    el(
+      'div',
+      { cls: 'actions' },
+      button('Query', () => showDetail('DCQL query', request.dcql_query)),
+      button('Decline', async () => {
+        await invoke('decline_openid_request', { id: request.id })
+        await refreshInbox()
+      }, 'danger'),
+      preview
+        ? button('Share', async () => {
+            const sent = await invoke('present_openid_request', { id: request.id })
+            notify(sent.redirect_uri ? `Presentation sent. The verifier continues at ${sent.redirect_uri}` : 'Presentation sent')
+            await refreshInbox()
+          }, 'primary')
+        : null,
+    ),
+  )
+  return card
+}
+
 const pathText = (path) => path.map((p) => (typeof p === 'number' ? `[${p}]` : p === null ? '[*]' : p)).join('.').replaceAll('.[', '[')
 
 async function proofCard(exchange, canAnswer) {
@@ -362,12 +500,19 @@ async function proofCard(exchange, canAnswer) {
 }
 
 async function refreshInbox() {
-  const [offers, proofs] = await Promise.all([invoke('credential_exchanges'), invoke('proof_exchanges')])
+  const [offers, proofs, openid, vp] = await Promise.all([
+    invoke('credential_exchanges'),
+    invoke('proof_exchanges'),
+    invoke('openid_offers'),
+    invoke('openid_requests'),
+  ])
   const waiting = [
     ...offers.filter((o) => o.state === 'offer-received').map((o) => ({ kind: 'offer', at: o.created_at, x: o })),
+    ...openid.filter((o) => o.state === 'offer-received').map((o) => ({ kind: 'openid', at: o.created_at, x: o })),
+    ...vp.filter((r) => r.state === 'request-received').map((r) => ({ kind: 'vp', at: r.created_at, x: r })),
     ...proofs.filter((p) => p.state === 'request-received').map((p) => ({ kind: 'proof', at: p.created_at, x: p })),
   ].sort((a, b) => b.at - a.at)
-  const cards = await Promise.all(waiting.map((w) => (w.kind === 'offer' ? offerCard(w.x) : proofCard(w.x))))
+  const cards = await Promise.all(waiting.map((w) => (w.kind === 'offer' ? offerCard(w.x) : w.kind === 'openid' ? openidOfferCard(w.x) : w.kind === 'vp' ? openidRequestCard(w.x) : proofCard(w.x))))
   $('inbox-list').replaceChildren(...cards)
   $('inbox-empty').hidden = waiting.length > 0
   $('inbox-count').hidden = waiting.length === 0
@@ -376,13 +521,19 @@ async function refreshInbox() {
   const history = [
     ...offers.filter((o) => o.state !== 'offer-received').map((o) => ({ at: o.created_at, text: `Credential · ${formatName[o.format]} · ${o.state}`, x: o })),
     ...proofs.filter((p) => p.state !== 'request-received').map((p) => ({ at: p.created_at, text: `Proof · ${formatName[p.format]} · ${p.state}`, x: p })),
+    ...openid
+      .filter((o) => o.state !== 'offer-received')
+      .map((o) => ({ at: o.created_at, text: `Credential · OpenID4VCI · ${o.state}`, from: o.issuer_name || hostOf(o.credential_issuer), x: o })),
+    ...vp
+      .filter((r) => r.state !== 'request-received')
+      .map((r) => ({ at: r.created_at, text: `Proof · OpenID4VP · ${r.state}`, from: r.verifier_name || (r.signed ? shortDid(r.verifier) : r.verifier), x: r })),
   ].sort((a, b) => b.at - a.at)
   $('history-list').replaceChildren(
     ...history.map((h) =>
       el(
         'li',
         {},
-        el('div', { cls: 'row' }, el('span', { text: `${h.text} · ${connectionName(h.x.connection_id)}` }), el('span', { cls: 'state', text: when(h.at) })),
+        el('div', { cls: 'row' }, el('span', { text: `${h.text} · ${h.from ?? connectionName(h.x.connection_id)}` }), el('span', { cls: 'state', text: when(h.at) })),
         h.x.error ? el('div', { cls: 'warn', text: h.x.error }) : null,
       ),
     ),
@@ -607,6 +758,10 @@ listen('agent-event', ({ payload: event }) => {
       break
     case 'credential-offered':
       notify(`Credential offer from ${connectionName(event.exchange.connection_id)}`)
+      break
+    case 'open-id-offer-updated':
+      break
+    case 'open-id-request-updated':
       break
     case 'credential-received':
       notify(`New credential: ${event.credential.credential_type}`)

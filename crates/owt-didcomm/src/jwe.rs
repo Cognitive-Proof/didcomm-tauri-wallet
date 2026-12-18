@@ -3,7 +3,8 @@
 //! - authcrypt: `ECDH-1PU+A256KW` key wrapping with `A256CBC-HS512` content encryption
 //! - anoncrypt: `ECDH-ES+A256KW` key wrapping with `A256CBC-HS512`, `A256GCM` or `XC20P`
 //!
-//! Only X25519 key agreement keys are supported for now.
+//! Only X25519 key agreement keys are supported for DIDComm. [`ecdh_es_compact`] makes the compact ECDH-ES JWE to a
+//! P-256 key that OpenID4VP responses use.
 
 use aes::cipher::{block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 use aes_gcm::aead::{Aead, KeyInit, Payload};
@@ -412,6 +413,98 @@ impl Jwe {
     }
 }
 
+/// A compact JWE with direct key agreement (`ECDH-ES`, RFC 7518 §4.6) to one recipient's P-256 key (a JWK), with
+/// `A128GCM` or `A256GCM`: what OpenID4VP uses to encrypt a response to the verifier (`direct_post.jwt`). `extra`
+/// header parameters (such as `kid`) go in the protected header.
+pub fn ecdh_es_compact(plaintext: &[u8], recipient: &Value, enc: &str, extra: &Map<String, Value>) -> Result<String> {
+    use p256::elliptic_curve::sec1::{EncodedPoint, FromEncodedPoint, ToEncodedPoint};
+    let key_bits = match enc {
+        "A128GCM" => 128,
+        "A256GCM" => 256,
+        other => return Err(Error::Unsupported(format!("content encryption {other}"))),
+    };
+    if recipient.get("kty").and_then(Value::as_str) != Some("EC") || recipient.get("crv").and_then(Value::as_str) != Some("P-256") {
+        return Err(Error::Unsupported("a recipient key other than EC P-256".into()));
+    }
+    let coordinate = |name: &str| -> Result<Vec<u8>> {
+        let bytes = b64url_decode(recipient.get(name).and_then(Value::as_str).ok_or_else(|| malformed(format!("JWK without {name}")))?)?;
+        if bytes.len() != 32 {
+            return Err(malformed(format!("JWK {name} is not 32 bytes")));
+        }
+        Ok(bytes)
+    };
+    let (x, y) = (coordinate("x")?, coordinate("y")?);
+    let point = EncodedPoint::<p256::NistP256>::from_affine_coordinates(x.as_slice().into(), y.as_slice().into(), false);
+    let public = Option::<p256::PublicKey>::from(p256::PublicKey::from_encoded_point(&point)).ok_or_else(|| crypto("the recipient key is not on P-256"))?;
+
+    let ephemeral = p256::ecdh::EphemeralSecret::random(&mut OsRng);
+    let epk = ephemeral.public_key().to_encoded_point(false);
+    let shared = ephemeral.diffie_hellman(&public);
+    let mut header = extra.clone();
+    header.insert("alg".into(), json!("ECDH-ES"));
+    header.insert("enc".into(), json!(enc));
+    header.insert(
+        "epk".into(),
+        json!({ "kty": "EC", "crv": "P-256", "x": b64url_encode(epk.x().unwrap()), "y": b64url_encode(epk.y().unwrap()) }),
+    );
+    let decode_opt = |name: &str| -> Result<Vec<u8>> { header.get(name).and_then(Value::as_str).map(b64url_decode).transpose().map(Option::unwrap_or_default) };
+    let (apu, apv) = (decode_opt("apu")?, decode_opt("apv")?);
+    // Direct key agreement: the Concat KDF's AlgorithmID is the content encryption algorithm
+    let cek = concat_kdf(shared.raw_secret_bytes().as_slice(), enc, &apu, &apv, key_bits, None);
+    let protected = b64url_encode(serde_json::to_vec(&Value::Object(header))?);
+    let mut iv = [0u8; 12];
+    OsRng.fill_bytes(&mut iv);
+    let payload = Payload { msg: plaintext, aad: protected.as_bytes() };
+    let sealed = if key_bits == 128 {
+        aes_gcm::Aes128Gcm::new_from_slice(&cek).unwrap().encrypt((&iv).into(), payload)
+    } else {
+        aes_gcm::Aes256Gcm::new_from_slice(&cek).unwrap().encrypt((&iv).into(), payload)
+    }
+    .map_err(|_| crypto("AES-GCM encryption failed"))?;
+    let (ciphertext, tag) = sealed.split_at(sealed.len() - 16);
+    Ok(format!("{protected}..{}.{}.{}", b64url_encode(iv), b64url_encode(ciphertext), b64url_encode(tag)))
+}
+
+/// Decrypt what [`ecdh_es_compact`] makes, with the recipient's P-256 secret key (for tests and verifiers).
+pub fn ecdh_es_compact_decrypt(jwe: &str, secret: &p256::SecretKey) -> Result<Vec<u8>> {
+    use p256::elliptic_curve::sec1::{EncodedPoint, FromEncodedPoint};
+    let parts: Vec<&str> = jwe.split('.').collect();
+    let [protected, key, iv, ciphertext, tag] = parts.as_slice() else { return Err(malformed("not a compact JWE")) };
+    if !key.is_empty() {
+        return Err(malformed("ECDH-ES has no encrypted key"));
+    }
+    let header: Value = serde_json::from_slice(&b64url_decode(protected)?)?;
+    let enc = header.get("enc").and_then(Value::as_str).unwrap_or_default();
+    let key_bits = match enc {
+        "A128GCM" => 128,
+        "A256GCM" => 256,
+        other => return Err(Error::Unsupported(format!("content encryption {other}"))),
+    };
+    let epk = header.get("epk").ok_or_else(|| malformed("no epk"))?;
+    let coordinate = |name: &str| b64url_decode(epk.get(name).and_then(Value::as_str).unwrap_or_default());
+    let (x, y) = (coordinate("x")?, coordinate("y")?);
+    if x.len() != 32 || y.len() != 32 {
+        return Err(malformed("epk coordinates are not 32 bytes"));
+    }
+    let point = EncodedPoint::<p256::NistP256>::from_affine_coordinates(x.as_slice().into(), y.as_slice().into(), false);
+    let public = Option::<p256::PublicKey>::from(p256::PublicKey::from_encoded_point(&point)).ok_or_else(|| crypto("epk is not on P-256"))?;
+    let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), public.as_affine());
+    let decode_opt = |name: &str| -> Result<Vec<u8>> { header.get(name).and_then(Value::as_str).map(b64url_decode).transpose().map(Option::unwrap_or_default) };
+    let cek = concat_kdf(shared.raw_secret_bytes().as_slice(), enc, &decode_opt("apu")?, &decode_opt("apv")?, key_bits, None);
+    let iv = b64url_decode(iv)?;
+    if iv.len() != 12 {
+        return Err(malformed("the IV is not 12 bytes"));
+    }
+    let msg = [b64url_decode(ciphertext)?, b64url_decode(tag)?].concat();
+    let payload = Payload { msg: &msg, aad: protected.as_bytes() };
+    if key_bits == 128 {
+        aes_gcm::Aes128Gcm::new_from_slice(&cek).unwrap().decrypt(iv.as_slice().into(), payload)
+    } else {
+        aes_gcm::Aes256Gcm::new_from_slice(&cek).unwrap().decrypt(iv.as_slice().into(), payload)
+    }
+    .map_err(|_| crypto("the JWE does not decrypt"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -480,5 +573,24 @@ mod tests {
         ];
         let key = concat_kdf(&z, "A128GCM", b"Alice", b"Bob", 128, None);
         assert_eq!(b64url_encode(key.as_slice()), "VqqN6vgjbSBcIijNcacQGg");
+    }
+
+    #[test]
+    fn ecdh_es_compact_roundtrip() {
+        use p256::elliptic_curve::sec1::ToEncodedPoint;
+        let secret = p256::SecretKey::random(&mut OsRng);
+        let point = secret.public_key().to_encoded_point(false);
+        let jwk = json!({ "kty": "EC", "crv": "P-256", "x": b64url_encode(point.x().unwrap()), "y": b64url_encode(point.y().unwrap()) });
+        let mut extra = Map::new();
+        extra.insert("kid".into(), json!("k1"));
+        for enc in ["A128GCM", "A256GCM"] {
+            let jwe = ecdh_es_compact(b"hello", &jwk, enc, &extra).unwrap();
+            assert_eq!(ecdh_es_compact_decrypt(&jwe, &secret).unwrap(), b"hello");
+            let mut tampered = jwe.clone();
+            tampered.pop();
+            tampered.push(if jwe.ends_with('A') { 'B' } else { 'A' });
+            assert!(ecdh_es_compact_decrypt(&tampered, &secret).is_err());
+        }
+        assert!(ecdh_es_compact(b"x", &json!({ "kty": "OKP", "crv": "X25519", "x": "" }), "A128GCM", &extra).is_err());
     }
 }

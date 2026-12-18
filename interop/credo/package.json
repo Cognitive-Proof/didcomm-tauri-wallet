@@ -4,7 +4,9 @@
   "license": "Apache-2.0",
   "description": "A Credo (@credo-ts/node) DIDComm v2 peer that the Rust agent's interop tests drive over a small JSON control API",
   "type": "module",
-  "engines": { "node": ">=22" },
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "peer": "tsx src/peer.ts"
   },
@@ -13,7 +15,9 @@
     "@credo-ts/core": "0.8.0-alpha-20261203095846",
     "@credo-ts/didcomm": "0.8.0-alpha-20261203095846",
     "@credo-ts/node": "0.8.0-alpha-20261203095846",
+    "@credo-ts/openid4vc": "0.8.0-alpha-20261203095846",
     "@openwallet-foundation/askar-nodejs": "0.6.1",
+    "express": "5.3.0",
     "reflect-metadata": "0.2.2"
   },
   "devDependencies": {

@@ -621,6 +621,11 @@ impl Agent {
             return self.pex_preview(&exchange, chosen);
         }
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
+        self.dcql_preview(&query, chosen)
+    }
+
+    /// Which held SD-JWT VC answers each Credential Query of a DCQL query, and what of it would be shared.
+    pub(crate) fn dcql_preview(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
         let store = self.store();
         let records: Vec<(&CredentialRecord, &VerifiedSdJwt)> = sd_jwt_records(&store).collect();
         let claims: Vec<Value> = records.iter().map(|(_, vc)| Value::Object(vc.claims.clone())).collect();
@@ -673,32 +678,7 @@ impl Agent {
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
         let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
-        let vp_token = {
-            let store = self.store();
-            let records: Vec<(&CredentialRecord, &VerifiedSdJwt)> = sd_jwt_records(&store).collect();
-            let claims: Vec<Value> = records.iter().map(|(_, vc)| Value::Object(vc.claims.clone())).collect();
-            let candidates: Vec<Candidate<'_>> = records
-                .iter()
-                .zip(&claims)
-                .map(|((c, vc), claims)| Candidate {
-                    id: &c.id,
-                    format: SD_JWT_VC_FORMAT,
-                    vct: &vc.vct,
-                    claims,
-                    holder_bound: c.holder_key_id.is_some() && vc.cnf().is_some(),
-                })
-                .collect();
-            let selection = query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))?;
-            let mut vp_token = Map::new();
-            for (query_id, m) in selection {
-                let (record, vc) = records.iter().find(|(c, _)| c.id == m.credential_id).unwrap();
-                let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
-                let key_binding = holder.map(|h| KeyBinding { audience: &audience, nonce: &nonce, key: &h.key });
-                let presentation = vc.present(&m.disclose, key_binding).map_err(|e| problem(e.to_string()))?;
-                vp_token.insert(query_id, json!([presentation]));
-            }
-            vp_token
-        };
+        let vp_token = self.dcql_vp_token(&query, chosen, &audience, &nonce)?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
@@ -708,6 +688,35 @@ impl Agent {
             e.state = ProofExchangeState::PresentationSent;
             e.shared = Some(shared);
         })
+    }
+
+    /// A DCQL `vp_token`: for each Credential Query, the chosen credential with only the claims asked for, and a
+    /// Key Binding JWT for this audience and nonce when it is bound to a key of ours.
+    pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, audience: &str, nonce: &str) -> Result<Map<String, Value>> {
+        let store = self.store();
+        let records: Vec<(&CredentialRecord, &VerifiedSdJwt)> = sd_jwt_records(&store).collect();
+        let claims: Vec<Value> = records.iter().map(|(_, vc)| Value::Object(vc.claims.clone())).collect();
+        let candidates: Vec<Candidate<'_>> = records
+            .iter()
+            .zip(&claims)
+            .map(|((c, vc), claims)| Candidate {
+                id: &c.id,
+                format: SD_JWT_VC_FORMAT,
+                vct: &vc.vct,
+                claims,
+                holder_bound: c.holder_key_id.is_some() && vc.cnf().is_some(),
+            })
+            .collect();
+        let selection = query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))?;
+        let mut vp_token = Map::new();
+        for (query_id, m) in selection {
+            let (record, vc) = records.iter().find(|(c, _)| c.id == m.credential_id).unwrap();
+            let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
+            let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key });
+            let presentation = vc.present(&m.disclose, key_binding).map_err(|e| problem(e.to_string()))?;
+            vp_token.insert(query_id, json!([presentation]));
+        }
+        Ok(vp_token)
     }
 
     pub async fn decline_proof_request(&self, exchange_id: &str, reason: Option<&str>) -> Result<ProofExchange> {

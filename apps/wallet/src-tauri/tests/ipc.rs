@@ -198,13 +198,41 @@ fn app_commands_against_credo() {
         credo.call("GET", "/proof-exchanges", json!({})).as_array().unwrap().iter().find(|e| e["state"] == "done").cloned()
     });
 
+    // OpenID4VCI and OpenID4VP, from links pasted into the app
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": "https://example.org/Membership", "claims": { "level": "gold" }, "txCode": "000000" }));
+    let received = ok(&w, "receive_openid_offer", json!({ "link": offer["offer"] }));
+    assert!(received.get("pre_authorized_code").is_none(), "the window never sees the code");
+    assert_eq!(received["tx_code"]["length"], 6);
+    let wrong = invoke(&w, "accept_openid_offer", json!({ "id": received["id"], "txCode": "999999" })).unwrap_err();
+    assert!(wrong.contains("invalid_grant"), "{wrong}");
+    let done = ok(&w, "accept_openid_offer", json!({ "id": received["id"], "txCode": offer["txCode"] }));
+    assert_eq!(done["state"], "done");
+    assert_eq!(ok(&w, "openid_offers", json!({}))[0]["state"], "done");
+    let query = json!({ "credentials": [{
+        "id": "membership", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/Membership"] },
+        "claims": [{ "path": ["level"] }]
+    }] });
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": query }));
+    let request = ok(&w, "receive_openid_request", json!({ "link": created["request"] }));
+    assert!(request.get("nonce").is_none());
+    assert_eq!(request["verifier_name"], "Credo test verifier");
+    let preview = ok(&w, "openid_request_preview", json!({ "id": request["id"] }));
+    assert!(preview["membership"]["disclosed"].to_string().contains("gold"));
+    let sent = ok(&w, "present_openid_request", json!({ "id": request["id"] }));
+    assert_eq!(sent["state"], "presentation-sent");
+    poll("Credo to verify the OpenID4VP response", || {
+        let session = credo.call("POST", "/oid4vp/session", json!({ "id": created["sessionId"] }));
+        (session["state"] == "ResponseVerified").then_some(())
+    });
+    assert_eq!(ok(&w, "openid_requests", json!({}))[0]["state"], "presentation-sent");
+
     // A file on disk, encrypted; opens again only with the passphrase
     drop(w);
     drop(_app);
     let file = std::fs::read_to_string(&wallet).unwrap();
     // (strings long enough, and with characters, that base64 ciphertext can't hold them by chance)
     assert!(file.contains("\"owt_wallet\": 1"));
-    for clear in ["givenName", "hello back", "IdentityCredential", &connection_id] {
+    for clear in ["givenName", "hello back", "IdentityCredential", "example.org/Membership", "Credo test verifier", &connection_id] {
         assert!(!file.contains(clear), "{clear} is in the wallet file");
     }
     let (_app, w) = app(&wallet);
@@ -212,7 +240,8 @@ fn app_commands_against_credo() {
     assert_eq!(invoke(&w, "open_wallet", json!({ "passphrase": "not the passphrase" })).unwrap_err(), "cannot unlock the wallet: wrong passphrase");
     ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
     assert_eq!(ok(&w, "connections", json!({})).as_array().unwrap().len(), 1);
-    assert_eq!(ok(&w, "credentials", json!({})).as_array().unwrap().len(), 1);
+    assert_eq!(ok(&w, "credentials", json!({})).as_array().unwrap().len(), 2);
+    assert_eq!(ok(&w, "openid_offers", json!({})).as_array().unwrap().len(), 1);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

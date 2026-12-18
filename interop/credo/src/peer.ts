@@ -1,5 +1,8 @@
 // A Credo DIDComm v2 peer for the Rust agent's interop tests.
 //
+// It is also an OpenID4VCI issuer (pre-authorized code flow, SD-JWT VC) and an OpenID4VP verifier (DCQL) on its own
+// port: `openid` in the ready line.
+//
 // It runs one Credo agent (@credo-ts/node, Askar in memory) that speaks DIDComm v2 over HTTP, and a small
 // JSON control API that the tests call to make the agent create or accept invitations, send messages and
 // report what it received. On start it prints one line of JSON to stdout:
@@ -49,6 +52,8 @@ import {
   DidCommWsOutboundTransport,
 } from '@credo-ts/didcomm'
 import { agentDependencies, DidCommHttpInboundTransport, DidCommWsInboundTransport } from '@credo-ts/node'
+import { OpenId4VcModule, OpenId4VciCredentialFormatProfile } from '@credo-ts/openid4vc'
+import express from 'express'
 import { askarNodeJS } from '@openwallet-foundation/askar-nodejs'
 
 // Stdout carries only the ready line: everything else that Credo or this script logs goes to stderr
@@ -70,10 +75,16 @@ async function freePort(): Promise<number> {
 const isMediator = process.argv.includes('--mediator')
 const didcommPort = await freePort()
 const didcommEndpoint = `${isMediator ? 'ws' : 'http'}://127.0.0.1:${didcommPort}`
+// OpenID4VCI issuer (and OpenID4VP verifier) endpoints, served by Express
+const openidPort = await freePort()
+const openidBase = `http://127.0.0.1:${openidPort}`
+const openidApp = express()
+
 const logLevel = process.env.CREDO_LOG ? LogLevel[process.env.CREDO_LOG as keyof typeof LogLevel] : LogLevel.Off
 
 const agent = new Agent({
-  config: { logger: new ConsoleLogger(logLevel) },
+  // allowInsecureHttpUrls: the OpenID issuer runs on plain http on 127.0.0.1 (real issuers must use https)
+  config: { logger: new ConsoleLogger(logLevel), allowInsecureHttpUrls: true },
   dependencies: agentDependencies,
   modules: {
     askar: new AskarModule({
@@ -83,6 +94,32 @@ const agent = new Agent({
         key: 'credo-peer',
         database: { type: 'sqlite', config: { inMemory: true } },
       },
+    }),
+    openid4vc: new OpenId4VcModule({
+      app: openidApp,
+      issuer: {
+        baseUrl: `${openidBase}/oid4vci`,
+        // Issue what the offer's issuanceMetadata says, signed with the did:key it names, bound to each proof's key
+        credentialRequestToCredentialMapper: async ({ issuanceSession, holderBinding, credentialConfiguration }) => {
+          const meta = (issuanceSession.issuanceMetadata ?? {}) as {
+            issuerDidUrl: string
+            claims: Record<string, unknown>
+            selectivelyDisclosable?: string[]
+          }
+          const vct = (credentialConfiguration as { vct?: string }).vct
+          return {
+            type: 'credentials',
+            format: 'dc+sd-jwt',
+            credentials: holderBinding.keys.map((holder) => ({
+              payload: { vct, ...meta.claims },
+              holder,
+              issuer: { method: 'did', didUrl: meta.issuerDidUrl },
+              disclosureFrame: { _sd: meta.selectivelyDisclosable ?? Object.keys(meta.claims) },
+            })),
+          } as never
+        },
+      },
+      verifier: { baseUrl: `${openidBase}/oid4vp` },
     }),
     dids: new DidsModule({ resolvers: [new PeerDidResolver(), new KeyDidResolver()] }),
     didcomm: new DidCommModule({
@@ -357,10 +394,102 @@ const routes: Record<string, Handler> = {
     ),
 
   'GET /received': async () => received,
+  // OpenID4VCI issuer: one SD-JWT VC configuration per vct, made on first use
+  'POST /oid4vci/offer': async (body) => {
+    const vct = String(body.vct ?? 'https://example.org/Membership')
+    const issuer = await openidIssuer(vct)
+    const didUrl = await issuerDidUrl()
+    const { credentialOffer, issuanceSession } = await agent.modules.openid4vc.issuer!.createCredentialOffer({
+      issuerId: issuer,
+      credentialConfigurationIds: [configurationId(vct)],
+      preAuthorizedCodeFlowConfig: body.txCode
+        ? { txCode: { input_mode: 'numeric', length: String(body.txCode).length, description: 'The code from the issuer' } }
+        : {},
+      issuanceMetadata: { issuerDidUrl: didUrl, claims: body.claims ?? {}, selectivelyDisclosable: body.selectivelyDisclosable },
+      version: 'v1',
+    })
+    return { offer: credentialOffer, sessionId: issuanceSession.id, txCode: issuanceSession.userPin ?? null }
+  },
+  'POST /oid4vci/session': async (body) => {
+    const s = await agent.modules.openid4vc.issuer!.getIssuanceSessionById(String(body.id))
+    return { id: s.id, state: s.state, errorMessage: s.errorMessage ?? null }
+  },
+
+  // OpenID4VP verifier: an authorization request for a DCQL query, signed with a did:key (client_id prefix
+  // decentralized_identifier), answered by direct_post.jwt (encrypted) unless responseMode says direct_post
+  'POST /oid4vp/request': async (body) => {
+    const verifierId = await openidVerifier()
+    const didUrl = await issuerDidUrl()
+    const { authorizationRequest, verificationSession } = await agent.modules.openid4vc.verifier!.createAuthorizationRequest({
+      verifierId,
+      requestSigner: body.unsigned ? { method: 'none' } : { method: 'did', didUrl },
+      dcql: { query: body.dcqlQuery as never },
+      responseMode: (body.responseMode as never) ?? 'direct_post.jwt',
+      version: 'v1',
+    })
+    return { request: authorizationRequest, sessionId: verificationSession.id }
+  },
+  'POST /oid4vp/session': async (body) => {
+    const api = agent.modules.openid4vc.verifier!
+    const session = await api.getVerificationSessionById(String(body.id))
+    let dcql: unknown = null
+    if (session.state === 'ResponseVerified') {
+      const verified = await api.getVerifiedAuthorizationResponse(session.id)
+      dcql = verified.dcql
+        ? {
+            presentations: Object.fromEntries(
+              Object.entries(verified.dcql.presentations).map(([id, list]) => [
+                id,
+                (list as Array<{ prettyClaims?: unknown; compact?: string }>).map((p) => ({ claims: p.prettyClaims, compact: p.compact })),
+              ])
+            ),
+          }
+        : null
+    }
+    return { id: session.id, state: session.state, errorMessage: session.errorMessage ?? null, dcql }
+  },
+
   'POST /reset': async () => {
     received.length = 0
     return {}
   },
+}
+
+const openidIssuers = new Map<string, string>()
+const configurationId = (vct: string) => vct.replace(/[^A-Za-z0-9]/g, '_')
+async function openidIssuer(vct: string): Promise<string> {
+  const known = openidIssuers.get(vct)
+  if (known) return known
+  const { issuerId } = await agent.modules.openid4vc.issuer!.createIssuer({
+    credentialConfigurationsSupported: {
+      [configurationId(vct)]: {
+        format: OpenId4VciCredentialFormatProfile.SdJwtDc,
+        vct,
+        proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['EdDSA', 'ES256'] } },
+        cryptographic_binding_methods_supported: ['did:key', 'jwk'],
+      },
+    },
+    display: [{ name: 'Credo test issuer', locale: 'en' }],
+  })
+  openidIssuers.set(vct, issuerId)
+  return issuerId
+}
+let openidVerifierId: string | undefined
+async function openidVerifier(): Promise<string> {
+  if (!openidVerifierId) {
+    const verifier = await agent.modules.openid4vc.verifier!.createVerifier({ clientMetadata: { client_name: 'Credo test verifier' } })
+    openidVerifierId = verifier.verifierId
+  }
+  return openidVerifierId
+}
+let openidIssuerDidUrl: string | undefined
+async function issuerDidUrl(): Promise<string> {
+  if (openidIssuerDidUrl) return openidIssuerDidUrl
+  const result = await agent.dids.create({ method: 'key', options: { createKey: { type: { kty: 'OKP', crv: 'Ed25519' } } } })
+  const did = result.didState.did
+  if (!did) throw new Error('could not create a did:key')
+  openidIssuerDidUrl = `${did}#${did.slice('did:key:'.length)}`
+  return openidIssuerDidUrl
 }
 
 async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> {
@@ -387,11 +516,16 @@ const control = createHttpServer(async (req, res) => {
 })
 const controlPort = await freePort()
 control.listen(controlPort, '127.0.0.1', () => {
-  printReady(JSON.stringify({ ready: true, control: `http://127.0.0.1:${controlPort}`, didcomm: didcommEndpoint }))
+  printReady(
+    JSON.stringify({ ready: true, control: `http://127.0.0.1:${controlPort}`, didcomm: didcommEndpoint, openid: openidBase })
+  )
 })
+
+const openidServer = openidApp.listen(openidPort, '127.0.0.1')
 
 const shutdown = async () => {
   control.close()
+  openidServer.close()
   await agent.shutdown().catch(() => undefined)
   process.exit(0)
 }

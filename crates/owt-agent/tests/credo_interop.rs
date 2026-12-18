@@ -1122,3 +1122,221 @@ async fn cloudflare_mediator_restore_from_backup() {
     credo.assert_no_failures().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// --- OpenID4VCI -------------------------------------------------------------------------------------------------
+
+/// Credo as an OpenID4VCI issuer: a credential offer link for an SD-JWT VC with these claims.
+async fn openid_offer(credo: &Credo, claims: Value, tx_code: bool) -> (String, Option<String>, String) {
+    let offer = credo
+        .call("POST", "/oid4vci/offer", json!({ "vct": VCT, "claims": claims, "txCode": if tx_code { json!("000000") } else { Value::Null } }))
+        .await;
+    (offer["offer"].as_str().unwrap().to_string(), offer["txCode"].as_str().map(str::to_string), offer["sessionId"].as_str().unwrap().to_string())
+}
+
+/// Pre-authorized code flow with a transaction code: a wrong code may be retried; the credential is bound to our
+/// key, and Credo then verifies a DIDComm presentation of it.
+#[tokio::test]
+async fn openid4vci_pre_authorized_with_tx_code() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, _, credo_connection) = connected(&credo).await;
+    let claims = json!({ "given_name": "Ann", "age_over_18": true });
+    let (link, tx_code, session) = openid_offer(&credo, claims.clone(), true).await;
+    let tx_code = tx_code.expect("Credo made a transaction code");
+    assert!(owt_agent::oid4vci::is_offer_link(&link));
+
+    let offer = agent.receive_openid_offer(&link).await.unwrap();
+    assert_eq!(offer.state, owt_agent::OpenIdOfferState::OfferReceived);
+    assert_eq!(offer.issuer_name.as_deref(), Some("Credo test issuer"));
+    assert_eq!(offer.credentials.len(), 1);
+    assert_eq!(offer.credentials[0].vct.as_deref(), Some(VCT));
+    assert!(offer.credentials[0].unsupported.is_none(), "{:?}", offer.credentials[0]);
+    assert_eq!(offer.tx_code.as_ref().and_then(|t| t.length), Some(tx_code.len() as u64));
+    // What the app sees carries no code
+    assert!(offer.public().get("pre_authorized_code").is_none());
+
+    let missing = agent.accept_openid_offer(&offer.id, None).await.unwrap_err();
+    assert!(missing.to_string().contains("transaction code"), "{missing}");
+    let wrong = agent.accept_openid_offer(&offer.id, Some("000000")).await.unwrap_err();
+    assert!(wrong.to_string().contains("invalid_grant"), "{wrong}");
+    assert_eq!(agent.openid_offer(&offer.id).unwrap().state, owt_agent::OpenIdOfferState::OfferReceived);
+
+    let done = agent.accept_openid_offer(&offer.id, Some(&tx_code)).await.unwrap();
+    assert_eq!(done.state, owt_agent::OpenIdOfferState::Done, "{:?}", done.error);
+    assert_eq!(done.credential_ids.len(), 1);
+    let received = credential_received(&mut events).await;
+    assert_eq!(received.id, done.credential_ids[0]);
+    assert_eq!(received.claims.get("given_name"), Some(&json!("Ann")));
+    let state = credo.call("POST", "/oid4vci/session", json!({ "id": session })).await;
+    assert_eq!(state["state"], "Completed", "{state}");
+
+    // The credential works over DIDComm too: Credo checks the key binding
+    credo
+        .call("POST", "/request-proof", json!({
+            "connectionId": credo_connection["id"],
+            "dcqlQuery": { "credentials": [{
+                "id": "identity", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] },
+                "claims": [{ "path": ["given_name"] }]
+            }] }
+        }))
+        .await;
+    let request = next_event(&mut events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer: true } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    agent.accept_proof_request(&request.id, &Default::default()).await.unwrap();
+    let verified = poll(|| async {
+        let exchanges = credo.call("GET", "/proof-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().find(|e| e["state"] == "done" || e["state"] == "abandoned").cloned()
+    })
+    .await
+    .expect("Credo did not finish the proof exchange");
+    assert_eq!(verified["isVerified"], true, "{verified}");
+    credo.assert_no_failures().await;
+}
+
+/// No transaction code; declining sends nothing, and a redeemed or declined offer can't be accepted again.
+#[tokio::test]
+async fn openid4vci_without_tx_code_and_decline() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, _events) = wallet().await;
+    let (link, tx_code, _) = openid_offer(&credo, json!({ "given_name": "Bo" }), false).await;
+    assert!(tx_code.is_none());
+    let offer = agent.receive_openid_offer(&link).await.unwrap();
+    assert!(offer.tx_code.is_none());
+    let done = agent.accept_openid_offer(&offer.id, None).await.unwrap();
+    assert_eq!(done.state, owt_agent::OpenIdOfferState::Done, "{:?}", done.error);
+    assert_eq!(agent.credentials().len(), 1);
+    assert!(agent.accept_openid_offer(&offer.id, None).await.is_err());
+
+    let (link, _, session) = openid_offer(&credo, json!({ "given_name": "Cy" }), false).await;
+    let offer = agent.receive_openid_offer(&link).await.unwrap();
+    assert_eq!(agent.decline_openid_offer(&offer.id).unwrap().state, owt_agent::OpenIdOfferState::Declined);
+    assert!(agent.accept_openid_offer(&offer.id, None).await.is_err());
+    let state = credo.call("POST", "/oid4vci/session", json!({ "id": session })).await;
+    // Fetched (to show the user), never redeemed
+    assert_eq!(state["state"], "OfferUriRetrieved", "{state}");
+    assert_eq!(agent.credentials().len(), 1);
+
+    // Not an https issuer: refused before anything is fetched
+    let plain = "openid-credential-offer://?credential_offer=%7B%22credential_issuer%22%3A%22http%3A%2F%2Fissuer.example%22%2C%22credential_configuration_ids%22%3A%5B%22x%22%5D%7D";
+    let refused = agent.receive_openid_offer(plain).await.unwrap_err();
+    assert!(refused.to_string().contains("https"), "{refused}");
+}
+
+// --- OpenID4VP --------------------------------------------------------------------------------------------------
+
+/// A wallet holding an SD-JWT VC from Credo's OpenID4VCI issuer.
+async fn openid_holder(credo: &Credo) -> (Agent, broadcast::Receiver<AgentEvent>) {
+    let (agent, events) = wallet().await;
+    let (link, _, _) = openid_offer(credo, json!({ "given_name": "Ann", "family_name": "Smith", "age_over_18": true }), false).await;
+    let offer = agent.receive_openid_offer(&link).await.unwrap();
+    agent.accept_openid_offer(&offer.id, None).await.unwrap();
+    (agent, events)
+}
+
+fn identity_query() -> Value {
+    json!({ "credentials": [{
+        "id": "identity", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] },
+        "claims": [{ "path": ["given_name"] }, { "path": ["age_over_18"], "values": [true] }]
+    }] })
+}
+
+async fn openid_session(credo: &Credo, session: &str, done: &[&str]) -> Value {
+    poll(|| async {
+        let s = credo.call("POST", "/oid4vp/session", json!({ "id": session })).await;
+        done.contains(&s["state"].as_str().unwrap_or_default()).then_some(s)
+    })
+    .await
+    .expect("the verification session did not finish")
+}
+
+/// Credo's default: a request object signed with its did:key, answered encrypted (direct_post.jwt) to its P-256
+/// key. Credo decrypts it and verifies the SD-JWT, its disclosures and the key binding.
+#[tokio::test]
+async fn openid4vp_encrypted_response_to_credo() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = openid_holder(&credo).await;
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query() })).await;
+    let link = created["request"].as_str().unwrap();
+    assert!(owt_agent::oid4vp::is_request_link(link));
+
+    let request = agent.receive_openid_request(link).await.unwrap();
+    assert!(request.signed);
+    assert!(request.verifier.starts_with("did:key:"), "{}", request.verifier);
+    assert_eq!(request.verifier_name.as_deref(), Some("Credo test verifier"));
+    assert!(request.public().get("nonce").is_none());
+    let can_answer = next_event(&mut events, |e| match e {
+        AgentEvent::OpenIdRequestUpdated { can_answer, .. } => Some(*can_answer),
+        _ => None,
+    })
+    .await;
+    assert!(can_answer);
+    let preview = agent.openid_request_preview(&request.id, &Default::default()).unwrap();
+    let disclosed: Vec<Value> = preview["identity"].disclosed.iter().map(|(path, _)| json!(path)).collect();
+    assert_eq!(disclosed, vec![json!(["given_name"]), json!(["age_over_18"])]);
+
+    let sent = agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    assert_eq!(sent.state, owt_agent::OpenIdRequestState::PresentationSent);
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+    let claims = &session["dcql"]["presentations"]["identity"][0]["claims"];
+    assert_eq!(claims["given_name"], "Ann", "{session}");
+    assert!(claims.get("family_name").is_none(), "not asked for, not disclosed: {claims}");
+    assert!(agent.accept_openid_request(&request.id, &Default::default()).await.is_err(), "answered once only");
+}
+
+/// Plain direct_post; and a declined request tells the verifier, and shares nothing.
+#[tokio::test]
+async fn openid4vp_direct_post_and_decline() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, _events) = openid_holder(&credo).await;
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "responseMode": "direct_post" })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query() })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    let declined = agent.decline_openid_request(&request.id).await.unwrap();
+    assert_eq!(declined.state, owt_agent::OpenIdRequestState::Declined);
+    let session = credo.call("POST", "/oid4vp/session", json!({ "id": created["sessionId"] })).await;
+    assert_ne!(session["state"], "ResponseVerified", "{session}");
+
+    // A query nothing answers: the preview says so, and accepting sends nothing
+    let none = json!({ "credentials": [{ "id": "x", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/Other"] } }] });
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": none })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    assert!(agent.openid_request_preview(&request.id, &Default::default()).is_err());
+    assert!(agent.accept_openid_request(&request.id, &Default::default()).await.is_err());
+}
+
+/// An unsigned request (redirect_uri client) is taken only when the answer goes back to that URI; one claiming a
+/// DID without a signature is refused.
+#[tokio::test]
+async fn openid4vp_unsigned_requests() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, _events) = openid_holder(&credo).await;
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "unsigned": true })).await;
+    let link = created["request"].as_str().unwrap();
+    let request = agent.receive_openid_request(link).await.unwrap();
+    assert!(!request.signed);
+    assert!(request.client_id.starts_with("redirect_uri:"), "{}", request.client_id);
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+
+    let forged = format!(
+        "openid4vp://?client_id={}&response_type=vp_token&response_mode=direct_post&response_uri={}&nonce=n&dcql_query={}",
+        urlencode("decentralized_identifier:did:key:z6MkhaXgBZDvotDkL5257faiztiGiC2QtKLGpbnnEGta2doK"),
+        urlencode("http://127.0.0.1:9/cb"),
+        urlencode(&identity_query().to_string())
+    );
+    let refused = agent.receive_openid_request(&forged).await.unwrap_err();
+    assert!(refused.to_string().contains("unsigned"), "{refused}");
+}
+
+fn urlencode(s: &str) -> String {
+    url::form_urlencoded::byte_serialize(s.as_bytes()).collect()
+}

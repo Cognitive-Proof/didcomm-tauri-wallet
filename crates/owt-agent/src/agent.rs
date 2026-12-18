@@ -63,6 +63,10 @@ pub enum AgentEvent {
     CredentialOffered { exchange: crate::store::CredentialExchange },
     CredentialExchangeUpdated { exchange: crate::store::CredentialExchange },
     CredentialReceived { credential: crate::credentials::CredentialSummary },
+    /// An OpenID4VCI offer came in or changed (as [`crate::oid4vci::OpenIdOffer::public`] shows it).
+    OpenIdOfferUpdated { offer: Value },
+    /// An OpenID4VP request came in or changed (as [`crate::oid4vp::OpenIdRequest::public`] shows it).
+    OpenIdRequestUpdated { request: Value, can_answer: bool },
     /// A proof request waits for `accept_proof_request` or `decline_proof_request`; `can_answer` says whether the
     /// wallet holds what it asks for.
     ProofRequested { exchange: crate::store::ProofExchange, can_answer: bool },
