@@ -183,7 +183,39 @@ impl Agent {
 
     /// Add our DID to, or remove it from, the keylist of the mediator we reach over `connection_id`.
     async fn keylist_update(&self, connection_id: &str, did: &str, action: &str) -> Result<()> {
-        let reply = self.send_and_wait(connection_id, protocols::keylist_update(&[(did, action)])).await?;
+        let mut reply = self.send_and_wait(connection_id, protocols::keylist_update(&[(did, action)])).await?;
+        // Private route-proof extension. Only answer for the locally requested DID and
+        // the mediator connection we initiated this exchange with. Never sign supplied content.
+        if action == "add" && reply.type_ == KEYLIST_UPDATE_RESPONSE {
+            let update = &reply.body["updated"][0];
+            if let Some(nonce) = update["challenge"].as_str() {
+                if nonce.len() != 36 || update["recipient_did"] != did || update["action"] != "add" {
+                    return Err(AgentError::Protocol("invalid route challenge".into()));
+                }
+                let proof = {
+                    let store = self.store();
+                    let connection = store.connection(connection_id)?;
+                    let own = store.own_did(did).ok_or_else(|| AgentError::NotFound("local route".into()))?;
+                    let mediator = &connection.their_did;
+                    if own.did != did || own.service.as_ref() != Some(mediator) || reply.from.as_ref() != Some(mediator) {
+                        return Err(AgentError::Protocol("route challenge for a different mediator".into()));
+                    }
+                    let mut proof = Message::new(
+                        "https://cognitive-proof.org/route-proof/1.0/add",
+                        serde_json::json!({"nonce": nonce, "controller": connection.our_did}),
+                    );
+                    proof.from = Some(did.to_owned());
+                    proof.to = Some(vec![mediator.clone()]);
+                    owt_didcomm::pack_authcrypt(
+                        &proof, &own.key_agreement_kid(), &own.key_agreement,
+                        &owt_didcomm::did::resolve_local(mediator)?,
+                    )?
+                };
+                let mut retry = protocols::keylist_update(&[(did, action)]);
+                retry.body["updates"][0]["proof"] = proof;
+                reply = self.send_and_wait(connection_id, retry).await?;
+            }
+        }
         if reply.type_ != KEYLIST_UPDATE_RESPONSE {
             return Err(reply_error("keylist-update", &reply));
         }
