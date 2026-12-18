@@ -132,8 +132,11 @@ Without a mediator (Settings) the app is reachable only if it listens itself, fo
 
 For a mediator, the app works with
 [didcomm-mediator-durable-object](https://github.com/Cognitive-Proof/didcomm-mediator-durable-object), a Cloudflare
-Worker: paste an invitation from `npm run invite` there into Settings → Mediator. It has no live delivery yet, so the
-app picks up every 20 s (`OWT_PICKUP_SECONDS`) while a mediator without live delivery is set.
+Worker: paste an invitation from `npm run invite` there into Settings → Mediator. The agent requests a new single-use ticket
+over authenticated DIDComm for a WebSocket at the same endpoint. Live delivery uses WSS except on loopback.
+Messages stay queued until acknowledged. The wallet asks for missed messages on reconnect and uses HTTPS
+pickup every 20 s (`OWT_PICKUP_SECONDS`) when live delivery is unavailable. The live integration test expects
+an upgraded mediator and disables polling for the duration of the test.
 `OWT_TEST_MEDIATOR_INVITATION=<invitation> cargo test -p owt-wallet --test mediator` checks the app against it.
 
 `cargo test -p owt-wallet` drives the app's commands (Tauri's mock runtime, the same IPC the UI uses) against a

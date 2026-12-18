@@ -353,8 +353,27 @@ impl Agent {
         Ok(count)
     }
 
+    /// A saved live preference alone does not mean the connection is usable.
+    pub fn live_delivery_connected(&self) -> bool {
+        let Some(m) = self.mediation().filter(|m| m.live_delivery) else { return false };
+        if self.inner.ws.pickup(&m.connection_id).is_some() {
+            return true;
+        }
+        owt_didcomm::did::resolve_local(&m.routing_did).is_ok_and(|doc| {
+            doc.didcomm_v2_services().iter().any(|s| self.inner.ws.is_open(&s.uri))
+        })
+    }
+
+    /// Restore a persisted live session after opening the wallet. Poll over HTTPS
+    /// while waiting for a fresh authenticated socket.
+    pub async fn resume_live_delivery(&self) {
+        if self.mediation().is_some_and(|m| m.live_delivery) && self.start_live_delivery().await.is_err() {
+            self.restart_live_delivery();
+        }
+    }
+
     /// Ask the mediator to push messages over our WebSocket as they arrive (Message Pickup 4.0 live delivery).
-    /// Needs a WebSocket endpoint at the mediator. The agent asks again when the socket reopens.
+    /// An HTTPS mediator can provide an encrypted ticket for a same-endpoint WSS upgrade.
     pub async fn start_live_delivery(&self) -> Result<()> {
         let connection_id = self.mediator_connection_id()?;
         let mut request = protocols::pickup_live_delivery_change(true);

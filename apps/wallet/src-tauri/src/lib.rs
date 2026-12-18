@@ -110,19 +110,11 @@ async fn start<R: Runtime>(app: &AppHandle<R>, agent: &Agent) {
             Err(e) => tracing::warn!("OWT_BIND {bind}: {e}"),
         }
     }
-    if agent.mediation().is_some_and(|m| m.live_delivery) {
-        let agent = agent.clone();
-        tauri::async_runtime::spawn(async move {
-            if let Err(e) = agent.start_live_delivery().await {
-                tracing::warn!("live delivery: {e}");
-            }
-        });
-    }
-    // A mediator without live delivery (HTTP only) is asked for queued messages now and then
     let agent = agent.clone();
     tauri::async_runtime::spawn(async move {
+        agent.resume_live_delivery().await;
         loop {
-            if agent.mediation().is_some_and(|m| !m.live_delivery) {
+            if agent.mediation().is_some() && !agent.live_delivery_connected() {
                 if let Err(e) = agent.pickup().await {
                     tracing::debug!("pickup: {e}");
                 }
