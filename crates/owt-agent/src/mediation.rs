@@ -276,10 +276,30 @@ impl Agent {
     pub(crate) async fn pickup_from(&self, connection_id: &str) -> Result<usize> {
         let connection_id = connection_id.to_string();
         let mut total = 0;
+        let mut checked_routes = false;
         loop {
             let status = self.send_and_wait(&connection_id, protocols::pickup_status_request()).await?;
             if status.type_ != PICKUP_STATUS {
                 return Err(reply_error("status-request", &status));
+            }
+            // The mediator may quarantine pre-upgrade routes. Only re-prove routes
+            // already recorded for this connection. Bound work per poll.
+            if !checked_routes {
+                checked_routes = true;
+                if let Some(routes) = status.body.get("reverify_routes").and_then(Value::as_array) {
+                    let known = self.store().mediation_mut(&connection_id)
+                        .map(|m| m.recipient_dids.clone()).unwrap_or_default();
+                    let mut updated = false;
+                    for did in routes.iter().take(4).filter_map(Value::as_str) {
+                        if known.iter().any(|d| d == did) {
+                            self.keylist_update(&connection_id, did, "add").await?;
+                            updated = true;
+                        }
+                    }
+                    if updated {
+                        continue;
+                    }
+                }
             }
             let count = status.body.get("message_count").and_then(Value::as_u64).unwrap_or(0);
             if count == 0 {
