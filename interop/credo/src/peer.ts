@@ -22,7 +22,7 @@ import { createServer as createNetServer } from 'node:net'
 import { gzipSync } from 'node:zlib'
 
 import { AskarModule } from '@credo-ts/askar'
-import { Agent, ConsoleLogger, DidsModule, KeyDidResolver, Kms, LogLevel, PeerDidResolver, X509Certificate } from '@credo-ts/core'
+import { Agent, ConsoleLogger, DidsModule, KeyDidResolver, Kms, LogLevel, PeerDidResolver, X509Certificate, X509ExtendedKeyUsage, X509KeyUsage } from '@credo-ts/core'
 import * as credoCore from '@credo-ts/core'
 import {
   DidCommAutoAcceptCredential,
@@ -83,13 +83,15 @@ const openidBase = `http://localhost:${openidPort}`
 const openidApp = express()
 
 // Status lists the peer publishes (see /status-list, /bitstring-list)
-const tokenStatusLists = new Map<string, string>()
+type TokenList = { token: string | Uint8Array; format: 'jwt' | 'cwt'; signer: ListSigner }
+type ListSigner = 'did' | 'issuer' | 'delegate' | 'undelegated'
+const tokenStatusLists = new Map<string, TokenList>()
 type BitstringList = { issuer: string; purpose: string; bits: Uint8Array; uri: string; credential?: unknown }
 const bitstringLists = new Map<string, BitstringList>()
 openidApp.get('/status/:id', (req, res) => {
-  const token = tokenStatusLists.get(req.params.id)
-  if (!token) return res.status(404).end()
-  res.setHeader('content-type', 'application/statuslist+jwt').send(token)
+  const list = tokenStatusLists.get(req.params.id)
+  if (!list) return res.status(404).end()
+  res.setHeader('content-type', `application/statuslist+${list.format}`).send(typeof list.token === 'string' ? list.token : Buffer.from(list.token))
 })
 openidApp.get('/bitstring/:id', (req, res) => {
   const list = bitstringLists.get(req.params.id)
@@ -189,6 +191,7 @@ const agent = new Agent({
         credentialRequestToCredentialMapper: async ({ issuanceSession, holderBinding, credentialConfiguration }) => {
           const meta = (issuanceSession.issuanceMetadata ?? {}) as {
             issuerDidUrl: string
+            x509?: boolean
             claims: Record<string, unknown>
             selectivelyDisclosable?: string[]
             status?: Record<string, unknown>
@@ -197,13 +200,16 @@ const agent = new Agent({
           return {
             type: 'credentials',
             format: 'dc+sd-jwt',
-            credentials: holderBinding.keys.map((holder) => ({
+            credentials: await Promise.all(holderBinding.keys.map(async (holder) => ({
               // status stays an always-disclosed claim, as Token Status List requires
               payload: { vct, ...meta.claims, ...(meta.status ? { status: meta.status } : {}) },
               holder,
-              issuer: { method: 'did', didUrl: meta.issuerDidUrl },
+              // An X.509 issuer: its certificate (SAN dNSName localhost) names the issuer URL's host
+              issuer: meta.x509
+                ? { method: 'x5c', x5c: [(await issuerCertificates()).issuer], issuer: `${openidBase}/oid4vci/${issuanceSession.issuerId}` }
+                : { method: 'did', didUrl: meta.issuerDidUrl },
               disclosureFrame: { _sd: meta.selectivelyDisclosable ?? Object.keys(meta.claims) },
-            })),
+            }))),
           } as never
         },
       },
@@ -501,6 +507,7 @@ const routes: Record<string, Handler> = {
           }),
       issuanceMetadata: {
         issuerDidUrl: didUrl,
+        x509: body.issuer === 'x509',
         claims: body.claims ?? {},
         selectivelyDisclosable: body.selectivelyDisclosable,
         status: body.status,
@@ -537,35 +544,36 @@ const routes: Record<string, Handler> = {
     return { request: authorizationRequest, sessionId: verificationSession.id }
   },
   // The verifier's X.509 root (to trust), and its leaf certificate (SAN dNSName localhost), both P-256
-  // Revocation: a Token Status List (for SD-JWT VCs), signed by the OpenID issuer's did:key and served at `uri`.
-  // An entry goes in a credential as `status: { status_list: { idx, uri } }`
+  // Revocation: a Token Status List (for SD-JWT VCs), as a JWT or (format 'cwt') a CWT, served at `uri`. Signed by
+  // the OpenID issuer's did:key, or with an X.509 certificate under the issuer CA (see /x509/issuer-root): the
+  // issuer's own ('issuer'), one delegated to sign status lists ('delegate'), or one that isn't ('undelegated').
+  // Credo signs CWT lists only with X.509. An entry goes in a credential as `status: { status_list: { idx, uri } }`
   'POST /status-list': async (body) => {
     const id = crypto.randomUUID()
     const uri = `${openidBase}/status/${id}`
-    const signer = { method: 'did' as const, didUrl: await issuerDidUrl() }
-    const { statusList } = await agent.tokenStatusList.createTokenStatusList<'jwt'>({
-      format: 'jwt',
+    const format = body.format === 'cwt' ? 'cwt' : 'jwt'
+    const signer = (body.signer as ListSigner | undefined) ?? (format === 'cwt' ? 'issuer' : 'did')
+    const { statusList } = await agent.tokenStatusList.createTokenStatusList({
+      format,
       statusList: { statusListLength: 1024, bitsPerStatus: Number(body.bits ?? 2) as never },
       statusListUri: uri,
-      signer,
-      alg: 'EdDSA',
+      ...(await listSigner(signer)),
       timeToLive: body.ttl === undefined ? undefined : Number(body.ttl),
-    })
-    tokenStatusLists.set(id, statusList)
+    } as never)
+    tokenStatusLists.set(id, { token: statusList as string | Uint8Array, format, signer })
     return { id, uri }
   },
   'POST /status-list/set': async (body) => {
     const id = String(body.id)
-    const token = tokenStatusLists.get(id)
-    if (!token) throw new Error(`no status list ${id}`)
-    const { statusList } = await agent.tokenStatusList.updateTokenStatusList<'jwt'>({
-      format: 'jwt',
-      token,
+    const list = tokenStatusLists.get(id)
+    if (!list) throw new Error(`no status list ${id}`)
+    const { statusList } = await agent.tokenStatusList.updateTokenStatusList({
+      format: list.format,
+      token: list.token,
       status: { index: Number(body.index), status: Number(body.status) },
-      signer: { method: 'did', didUrl: await issuerDidUrl() },
-      alg: 'EdDSA',
-    })
-    tokenStatusLists.set(id, statusList)
+      ...(await listSigner(list.signer)),
+    } as never)
+    list.token = statusList as string | Uint8Array
     return { id }
   },
   // Revocation for JSON-LD credentials: a Bitstring Status List credential signed by `issuer` (a did:key from
@@ -586,6 +594,8 @@ const routes: Record<string, Handler> = {
     list.credential = await signBitstringList(list)
     return { id: body.id }
   },
+  // The X.509 issuer's CA (to trust for issuers)
+  'GET /x509/issuer-root': async () => ({ root: (await issuerCertificates()).root.toString('pem') }),
   'GET /x509/verifier-root': async () => {
     const { root, leaf } = await verifierCertificates()
     return { root: root.toString('pem'), leafSha256: Buffer.from(await crypto.subtle.digest('SHA-256', leaf.rawCertificate)).toString('base64url') }
@@ -659,7 +669,7 @@ async function verifierCertificates() {
   const root = await agent.x509.createCertificate({
     authorityKey: rootKey,
     issuer: { commonName: 'Credo test verifier CA', countryName: 'NL' },
-    extensions: { basicConstraints: { ca: true, markAsCritical: true }, keyUsage: { usages: ['keyCertSign' as never] } },
+    extensions: { basicConstraints: { ca: true, markAsCritical: true }, keyUsage: { usages: [X509KeyUsage.KeyCertSign] } },
   })
   const leaf = await agent.x509.createCertificate({
     authorityKey: rootKey,
@@ -668,13 +678,58 @@ async function verifierCertificates() {
     subject: { commonName: 'Credo test verifier', countryName: 'NL' },
     extensions: {
       subjectAlternativeName: { name: [{ type: 'dns', value: 'localhost' }] },
-      keyUsage: { usages: ['digitalSignature' as never] },
+      keyUsage: { usages: [X509KeyUsage.DigitalSignature] },
     },
   })
   leaf.keyId = leafKey.keyId
   agent.x509.config.addTrustedCertificate(root.toString('base64'))
   certificates = { root, leaf, chain: [leaf] }
   return certificates
+}
+
+// An issuer CA, the issuer's certificate (SAN dNSName localhost), one delegated to sign its status lists
+// (id-kp-oauthStatusSigning) and one that isn't, all P-256
+type IssuerCertificates = { root: X509Certificate; issuer: X509Certificate; delegate: X509Certificate; undelegated: X509Certificate }
+let issuerCerts: IssuerCertificates | undefined
+async function issuerCertificates(): Promise<IssuerCertificates> {
+  if (issuerCerts) return issuerCerts
+  const p256 = async () => Kms.PublicJwk.fromPublicJwk((await agent.kms.createKey({ type: { kty: 'EC', crv: 'P-256' } })).publicJwk)
+  const rootKey = await p256()
+  const ca = { commonName: 'Credo test issuer CA', countryName: 'NL' }
+  const root = await agent.x509.createCertificate({
+    authorityKey: rootKey,
+    issuer: ca,
+    extensions: { basicConstraints: { ca: true, markAsCritical: true }, keyUsage: { usages: [X509KeyUsage.KeyCertSign] } },
+  })
+  const leaf = async (commonName: string, statusSigning: boolean) => {
+    const key = await p256()
+    const certificate = await agent.x509.createCertificate({
+      authorityKey: rootKey,
+      subjectPublicKey: key,
+      issuer: ca,
+      subject: { commonName, countryName: 'NL' },
+      extensions: {
+        subjectAlternativeName: { name: [{ type: 'dns', value: 'localhost' }] },
+        keyUsage: { usages: [X509KeyUsage.DigitalSignature] },
+        ...(statusSigning ? { extendedKeyUsage: { usages: [X509ExtendedKeyUsage.OauthStatusSigning] } } : {}),
+      },
+    })
+    certificate.keyId = key.keyId
+    return certificate
+  }
+  // Credo's own verifier trusts it too
+  agent.x509.config.addTrustedCertificate(root.toString('base64'))
+  issuerCerts = {
+    root,
+    issuer: await leaf('Credo test issuer', false),
+    delegate: await leaf('Credo test status lists', true),
+    undelegated: await leaf('Credo test other service', false),
+  }
+  return issuerCerts
+}
+async function listSigner(signer: ListSigner) {
+  if (signer === 'did') return { signer: { method: 'did', didUrl: await issuerDidUrl() }, alg: 'EdDSA' }
+  return { signer: { method: 'x5c', x5c: [(await issuerCertificates())[signer]] }, alg: 'ES256' }
 }
 
 let openidVerifierId: string | undefined

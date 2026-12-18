@@ -151,12 +151,14 @@
           </form>
         </div>
         <div class="panel">
-          <h3>Trusted verifiers</h3>
-          <p class="muted">Verifiers identified by an X.509 certificate are answered only when their certificate comes from a CA you trust here. Add the CA certificate a verifier (or its trust scheme) publishes.</p>
+          <h3>Trusted verifiers and issuers</h3>
+          <p class="muted">Verifiers identified by an X.509 certificate are answered, and credentials from issuers identified by one are accepted, only when the certificate comes from a CA you trust here for them. Add the CA certificate a verifier, an issuer, or its trust scheme publishes.</p>
           <ul id="trusted-list" class="list compact"></ul>
           <form id="trust-form">
             <label for="trust-input">CA certificate (PEM)</label>
             <textarea id="trust-input" rows="3" class="mono" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
+            <label class="check"><input type="checkbox" id="trust-verifiers" checked /> Trust it for verifiers</label>
+            <label class="check"><input type="checkbox" id="trust-issuers" /> Trust it for issuers</label>
             <div class="actions">
               <button type="button" id="trust-file">Choose file…</button>
               <button type="submit" class="primary">Trust</button>

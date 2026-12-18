@@ -491,8 +491,9 @@ impl Agent {
             if sd_jwt.jwt.header.get("typ").and_then(Value::as_str) != Some(TYP) {
                 return Err(problem(format!("the SD-JWT VC typ must be '{TYP}'")));
             }
+            let issuer_anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
             let store = self.store();
-            let vc = sd_jwt.verify(&*store).map_err(|e| problem(e.to_string()))?;
+            let vc = crate::status::verify_issued(&sd_jwt, &store, &issuer_anchors)?;
             let holder = exchange.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
             check_against_offer(&vc, &exchange.offer, holder)?;
             Ok(vc)
@@ -752,6 +753,7 @@ mod tests {
             vct: "v".into(),
             iss: "did:key:z6Mk".into(),
             issuer_kid: String::new(),
+            issuer_x5c: vec![],
             claims: claims.as_object().unwrap().clone(),
             disclosure_paths: sd,
         }

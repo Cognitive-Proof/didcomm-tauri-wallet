@@ -19,11 +19,26 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{invalid, malformed, Error, Result};
 use crate::path::{is_prefix, ClaimPath, PathElement};
+use crate::x509::{verify_chain, Certificate};
 
 pub const TYP: &str = "dc+sd-jwt";
 pub const KB_TYP: &str = "kb+jwt";
 /// How far issuer and holder clocks may disagree.
 const CLOCK_SKEW: u64 = 60;
+
+/// The certificate chain of a JOSE header's `x5c` (base64 DER, leaf first).
+pub fn x5c_chain(header: &Map<String, Value>) -> Result<Vec<Certificate>> {
+    let entries = header.get("x5c").and_then(Value::as_array).filter(|a| !a.is_empty()).ok_or_else(|| malformed("x5c is not a list of certificates"))?;
+    entries.iter().map(|e| e.as_str().ok_or_else(|| malformed("an x5c entry is not a string")).and_then(Certificate::from_base64)).collect()
+}
+
+/// The host of an http(s) URL.
+fn url_host(url: &str) -> Option<&str> {
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    Some(host.split(':').next().unwrap_or(host)).filter(|h| !h.is_empty())
+}
 
 fn sha256_b64url(data: &[u8]) -> String {
     b64url_encode(Sha256::digest(data))
@@ -88,8 +103,11 @@ pub struct VerifiedSdJwt {
     pub compact: String,
     pub vct: String,
     pub iss: String,
-    /// The issuer's key (DID URL).
+    /// The issuer's key: a DID URL, or `x5c:<certificate SHA-256>` for an issuer named by its X.509 certificate.
     pub issuer_kid: String,
+    /// An X.509 issuer's certificate chain (`x5c`, base64 DER, leaf first); empty for a DID issuer.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub issuer_x5c: Vec<String>,
     /// The claims with every disclosure applied (no `_sd`, `_sd_alg`).
     pub claims: Map<String, Value>,
     /// For each disclosure, in order, the path of the claim it discloses.
@@ -131,32 +149,59 @@ impl SdJwt {
         out
     }
 
-    /// Verify an SD-JWT VC as issued: its `typ`, the issuer's signature with a key of the issuer DID that may sign
-    /// credentials (assertionMethod), validity times, and that every disclosure belongs to it.
+    /// Verify an SD-JWT VC from a DID issuer: see [`Self::verify_with`].
     pub fn verify(&self, resolver: &dyn DidResolver) -> Result<VerifiedSdJwt> {
+        self.verify_with(resolver, &[], now_seconds())
+    }
+
+    /// Verify an SD-JWT VC as issued, at `now`: its `typ`, the issuer's signature, validity times, and that every
+    /// disclosure belongs to it. The issuer signs with a key of its DID that may sign credentials (assertionMethod),
+    /// or with an X.509 certificate (`x5c`) whose chain leads to one of `issuer_anchors`, and which names the `iss`
+    /// URL, if there is one (a URI, or a DNS name of its host, in its Subject Alternative Name).
+    pub fn verify_with(&self, resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64) -> Result<VerifiedSdJwt> {
         let header = &self.jwt.header;
         let typ = header.get("typ").and_then(Value::as_str);
         if typ != Some(TYP) && typ != Some("vc+sd-jwt") {
             return Err(invalid(format!("SD-JWT VC typ {typ:?}, expected '{TYP}'")));
         }
-        if header.contains_key("x5c") {
-            return Err(Error::Unsupported("X.509 issuers (x5c)".into()));
-        }
-        let iss = self.jwt.claim("iss").ok_or_else(|| invalid("no 'iss'"))?.to_string();
-        if !iss.starts_with("did:") {
-            return Err(Error::Unsupported(format!("issuer '{iss}': only DID issuers")));
-        }
-        let kid = self.jwt.kid().ok_or_else(|| invalid("no 'kid' in the header"))?;
-        let kid = if kid.starts_with('#') { format!("{iss}{kid}") } else { kid.to_string() };
-        if !same_did(did_of(&kid), &iss) {
-            return Err(invalid(format!("the key {kid} is not of the issuer {iss}")));
-        }
-        let doc = resolver.resolve(&iss)?;
-        let key = doc.assertion_key(&kid).ok_or_else(|| invalid(format!("{kid} is not a key the issuer signs credentials with")))?;
-        self.jwt.verify(&key.key)?;
+        let (iss, kid, issuer_x5c) = if header.contains_key("x5c") {
+            let chain = x5c_chain(header)?;
+            verify_chain(&chain, issuer_anchors, now)?;
+            let leaf = &chain[0];
+            if !leaf.may_sign() {
+                return Err(invalid(format!("the certificate of {} may not sign", leaf.subject())));
+            }
+            let iss = match self.jwt.claim("iss") {
+                Some(iss) if iss.starts_with("did:") => return Err(invalid("an issuer named by a DID signed with an X.509 certificate")),
+                Some(iss) => {
+                    let named = leaf.uris().iter().any(|u| u == iss) || url_host(iss).is_some_and(|host| leaf.dns_names().iter().any(|d| d.eq_ignore_ascii_case(host)));
+                    if !named {
+                        return Err(invalid(format!("the certificate of {} doesn't name the issuer {iss}", leaf.subject())));
+                    }
+                    iss.to_string()
+                }
+                // No iss: the certificate names the issuer
+                None => leaf.common_name().unwrap_or_else(|| leaf.subject()),
+            };
+            self.jwt.verify(&leaf.public_key()?)?;
+            (iss, format!("x5c:{}", leaf.sha256()), chain.iter().map(Certificate::to_base64).collect())
+        } else {
+            let iss = self.jwt.claim("iss").ok_or_else(|| invalid("no 'iss'"))?.to_string();
+            if !iss.starts_with("did:") {
+                return Err(Error::Unsupported(format!("issuer '{iss}': a DID, or an X.509 certificate (x5c)")));
+            }
+            let kid = self.jwt.kid().ok_or_else(|| invalid("no 'kid' in the header"))?;
+            let kid = if kid.starts_with('#') { format!("{iss}{kid}") } else { kid.to_string() };
+            if !same_did(did_of(&kid), &iss) {
+                return Err(invalid(format!("the key {kid} is not of the issuer {iss}")));
+            }
+            let doc = resolver.resolve(&iss)?;
+            let key = doc.assertion_key(&kid).ok_or_else(|| invalid(format!("{kid} is not a key the issuer signs credentials with")))?;
+            self.jwt.verify(&key.key)?;
+            (iss, kid, Vec::new())
+        };
 
         let vct = self.jwt.claim("vct").ok_or_else(|| invalid("no 'vct'"))?.to_string();
-        let now = now_seconds();
         if let Some(exp) = self.jwt.claims.get("exp").and_then(Value::as_u64) {
             if exp + CLOCK_SKEW < now {
                 return Err(invalid("the credential has expired"));
@@ -168,7 +213,7 @@ impl SdJwt {
             }
         }
         let (claims, disclosure_paths) = self.process()?;
-        Ok(VerifiedSdJwt { compact: self.without_kb(), vct, iss, issuer_kid: kid, claims, disclosure_paths })
+        Ok(VerifiedSdJwt { compact: self.without_kb(), vct, iss, issuer_kid: kid, issuer_x5c, claims, disclosure_paths })
     }
 
     /// Apply the disclosures to the JWT's claims.
@@ -274,6 +319,11 @@ impl Expansion<'_> {
 }
 
 impl VerifiedSdJwt {
+    /// An X.509 issuer's certificate chain, leaf first (empty for a DID issuer).
+    pub fn issuer_chain(&self) -> Result<Vec<Certificate>> {
+        self.issuer_x5c.iter().map(|c| Certificate::from_base64(c)).collect()
+    }
+
     /// The disclosures needed to reveal the claims at `paths` (concrete paths into [`Self::claims`]): those of each
     /// claim, of the claims that hold it, and of the claims within it.
     pub fn disclosures_for(&self, paths: &[ClaimPath]) -> Vec<usize> {

@@ -354,6 +354,17 @@ fn links_sign_in_and_trusted_verifiers() {
     ok(&w, "untrust_certificate", json!({ "sha256": trusted["sha256"] }));
     assert_eq!(ok(&w, "trusted_certificates", json!({})), json!([]));
 
+    // An X.509 issuer, trusted through its CA for issuers
+    assert_eq!(trusted["uses"], json!(["verifiers"]));
+    let ca = credo.call("GET", "/x509/issuer-root", json!({}));
+    let issuers = ok(&w, "trust_certificate", json!({ "certificate": ca["root"], "path": null, "uses": ["issuers"] }));
+    assert_eq!(issuers["uses"], json!(["issuers"]));
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": "https://example.org/Membership", "issuer": "x509", "claims": { "member": "yes" } }));
+    let opened = ok(&w, "open_link", json!({ "link": offer["offer"] }));
+    ok(&w, "accept_openid_offer", json!({ "id": opened["offer"]["id"], "txCode": null }));
+    let credentials = ok(&w, "credentials", json!({}));
+    assert!(credentials.as_array().unwrap().iter().any(|c| c["issuer"].as_str().unwrap().starts_with("http://localhost:")), "{credentials}");
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

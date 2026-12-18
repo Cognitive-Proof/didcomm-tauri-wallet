@@ -113,7 +113,22 @@ pub struct VerifierCertificate {
     pub trusted_via: String,
 }
 
-/// A certificate the wallet trusts to vouch for verifiers (a registrar's CA, or a verifier's own certificate).
+/// What a trusted certificate vouches for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum TrustUse {
+    /// Verifiers (OpenID4VP requests signed with `x5c`).
+    Verifiers,
+    /// Credential issuers named by X.509 certificates, and the status lists they sign.
+    Issuers,
+}
+
+fn verifiers_only() -> Vec<TrustUse> {
+    vec![TrustUse::Verifiers]
+}
+
+/// A certificate the wallet trusts to vouch for verifiers or issuers (a registrar's or trust list's CA, or a
+/// verifier's or issuer's own certificate).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct TrustedCertificate {
     pub subject: String,
@@ -124,6 +139,9 @@ pub struct TrustedCertificate {
     pub added_at: u64,
     /// The certificate, base64 DER.
     pub certificate: String,
+    /// What it vouches for (certificates trusted before issuers could be are trusted for verifiers).
+    #[serde(default = "verifiers_only")]
+    pub uses: Vec<TrustUse>,
 }
 
 /// A DER certificate as the base64 text [`Agent::trust_certificate`] reads.
@@ -316,7 +334,7 @@ impl Agent {
             .iter()
             .map(|e| e.as_str().ok_or_else(|| problem("an x5c entry is not a string")).and_then(|t| Certificate::from_base64(t).map_err(|e| problem(e.to_string()))))
             .collect::<Result<Vec<_>>>()?;
-        let anchors: Vec<Certificate> = self.store().data.trusted_certificates.iter().filter_map(|t| Certificate::from_base64(&t.certificate).ok()).collect();
+        let anchors = self.trust_anchors(TrustUse::Verifiers);
         let anchor = verify_chain(&chain, &anchors, now_seconds()).map_err(|e| {
             problem(format!("{e}. If you trust this verifier, add the certificate of its CA ({}) under Settings → Trusted verifiers", chain.last().unwrap().issuer()))
         })?;
@@ -330,9 +348,23 @@ impl Agent {
         self.store().data.trusted_certificates.clone()
     }
 
+    /// The trusted certificates for `use_`.
+    pub fn trust_anchors(&self, use_: TrustUse) -> Vec<Certificate> {
+        self.store().data.trusted_certificates.iter().filter(|t| t.uses.contains(&use_)).filter_map(|t| Certificate::from_base64(&t.certificate).ok()).collect()
+    }
+
     /// Trust a certificate (PEM or base64 DER) to vouch for verifiers: a CA's (any verifier it issued a certificate
     /// to), or a verifier's own.
     pub fn trust_certificate(&self, text: &str) -> Result<TrustedCertificate> {
+        self.trust_certificate_for(text, &[TrustUse::Verifiers])
+    }
+
+    /// Trust a certificate (PEM or base64 DER) for `uses`: verifiers, or issuers (a CA's, any issuer it issued a
+    /// certificate to, or an issuer's own). A certificate already trusted gains the uses.
+    pub fn trust_certificate_for(&self, text: &str, uses: &[TrustUse]) -> Result<TrustedCertificate> {
+        if uses.is_empty() {
+            return Err(problem("trusted for nothing"));
+        }
         let certificate = Certificate::parse(text).map_err(|e| problem(e.to_string()))?;
         certificate.public_key().map_err(|e| problem(e.to_string()))?;
         let trusted = TrustedCertificate {
@@ -342,10 +374,21 @@ impl Agent {
             is_ca: certificate.is_ca(),
             added_at: now_seconds(),
             certificate: certificate.to_base64(),
+            uses: uses.to_vec(),
         };
         let mut store = self.store();
-        if let Some(known) = store.data.trusted_certificates.iter().find(|t| t.sha256 == trusted.sha256) {
-            return Ok(known.clone());
+        if let Some(known) = store.data.trusted_certificates.iter_mut().find(|t| t.sha256 == trusted.sha256) {
+            let before = known.uses.len();
+            for u in uses {
+                if !known.uses.contains(u) {
+                    known.uses.push(*u);
+                }
+            }
+            let known = known.clone();
+            if known.uses.len() != before {
+                store.save()?;
+            }
+            return Ok(known);
         }
         store.data.trusted_certificates.push(trusted.clone());
         store.save()?;

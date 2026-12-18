@@ -741,7 +741,7 @@ async function refreshTrusted() {
       el(
         'li',
         {},
-        el('div', {}, el('div', { text: t.subject }), el('div', { cls: 'muted small', text: `${t.is_ca ? 'CA' : 'Verifier'} · expires ${when(t.not_after)} · added ${when(t.added_at)}` })),
+        el('div', {}, el('div', { text: t.subject }), el('div', { cls: 'muted small', text: `${t.is_ca ? 'CA' : 'Certificate'} for ${trustUses(t.uses)} · expires ${when(t.not_after)} · added ${when(t.added_at)}` })),
         button('Remove', async () => {
           await invoke('untrust_certificate', { sha256: t.sha256 })
           await refreshTrusted()
@@ -751,9 +751,14 @@ async function refreshTrusted() {
   }
   if (!list.children.length) list.append(el('li', { cls: 'muted', text: 'None yet.' }))
 }
+function trustUses(uses) {
+  return (uses ?? ['verifiers']).join(' and ')
+}
 async function trust(args) {
-  const added = await invoke('trust_certificate', args)
-  notify(`Trusting verifiers certified by ${added.subject}`)
+  const uses = [$('trust-verifiers').checked && 'verifiers', $('trust-issuers').checked && 'issuers'].filter(Boolean)
+  if (!uses.length) throw new Error('Choose verifiers, issuers, or both')
+  const added = await invoke('trust_certificate', { ...args, uses })
+  notify(`Trusting ${trustUses(added.uses)} certified by ${added.subject}`)
   $('trust-input').value = ''
   await refreshTrusted()
 }

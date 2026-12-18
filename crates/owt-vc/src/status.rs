@@ -11,8 +11,11 @@
 //!   `credentialSubject.encodedList` is GZIP-compressed bits, multibase base64url (`u…`) for Bitstring and plain
 //!   base64url for StatusList2021, the first entry in the most significant bit of the first byte.
 //!
+//! Token Status Lists come as a JWT or as a CWT (COSE_Sign1, `application/statuslist+cwt`), signed with a key of the
+//! issuer's DID or, for an issuer named by an X.509 certificate, with a certificate (`x5c`, `x5chain`).
+//!
 //! A list must be signed by the issuer of the credential that points at it: [`verify_token_status_list`] checks
-//! the JWT; for a Bitstring list, verify the list credential with [`crate::w3c::verify_credential`] and pass it to
+//! that; for a Bitstring list, verify the list credential with [`crate::w3c::verify_credential`] and pass it to
 //! [`read_bitstring_status`].
 
 use std::io::Read;
@@ -20,11 +23,14 @@ use std::io::Read;
 use base64::Engine;
 use owt_didcomm::did::{did_of, same_did, DidResolver};
 use owt_didcomm::jws::Jwt;
+use owt_didcomm::PublicKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use crate::error::{invalid, malformed, Error, Result};
+use crate::sdjwt::{x5c_chain, VerifiedSdJwt};
 use crate::w3c::{issuer_id, VerifiedLdCredential};
+use crate::x509::{verify_chain, Certificate};
 
 /// The media type and `typ` of a Token Status List JWT.
 pub const STATUS_LIST_JWT_TYP: &str = "statuslist+jwt";
@@ -134,48 +140,127 @@ pub struct TokenStatusList {
     pub ttl: Option<u64>,
 }
 
-/// Verify a Token Status List JWT fetched from `uri` for a credential issued by `issuer` (a DID): its `typ`, that its
-/// `sub` is `uri`, that a key of the issuer's DID signed it, and that it hasn't expired at `now`.
-pub fn verify_token_status_list(jwt: &str, uri: &str, issuer: &str, resolver: &dyn DidResolver, now: u64) -> Result<TokenStatusList> {
-    let jwt = Jwt::parse(jwt.trim())?;
-    let typ = jwt.header.get("typ").and_then(Value::as_str);
-    if typ != Some(STATUS_LIST_JWT_TYP) {
-        return Err(invalid(format!("status list typ {typ:?}, expected '{STATUS_LIST_JWT_TYP}'")));
-    }
-    if jwt.header.contains_key("x5c") {
-        return Err(Error::Unsupported("status lists signed with X.509 certificates".into()));
-    }
-    if jwt.claim("sub") != Some(uri) {
-        return Err(invalid(format!("the status list at {uri} names itself {:?}", jwt.claim("sub"))));
-    }
-    let kid = jwt.kid().ok_or_else(|| invalid("the status list names no key (kid)"))?;
-    let kid = if kid.starts_with('#') { format!("{}{kid}", jwt.claim("iss").unwrap_or(issuer)) } else { kid.to_string() };
-    if !same_did(did_of(&kid), issuer) {
-        return Err(invalid(format!("the status list is signed by {kid}, not by the credential's issuer {issuer}")));
-    }
-    let doc = resolver.resolve(issuer)?;
-    let key = doc.assertion_key(&kid).ok_or_else(|| invalid(format!("{kid} is not a key the issuer signs with")))?;
-    jwt.verify(&key.key)?;
+/// The media type and `typ` of a Token Status List CWT.
+pub const STATUS_LIST_CWT_TYP: &str = "application/statuslist+cwt";
 
-    let expires_at = jwt.claims.get("exp").and_then(Value::as_u64);
-    if expires_at.is_some_and(|exp| exp + CLOCK_SKEW < now) {
+/// The claims of a Token Status List, in either form.
+struct ListClaims {
+    sub: Option<String>,
+    iat: Option<u64>,
+    exp: Option<u64>,
+    ttl: Option<u64>,
+    bits: u64,
+    lst: Vec<u8>,
+}
+
+/// Who signed a list: a key named by `kid` (a DID URL), or an X.509 chain.
+enum ListSigner {
+    Kid(String),
+    X509(Vec<Certificate>),
+}
+
+/// Verify a Token Status List fetched from `uri`, a JWT (`statuslist+jwt`) or a CWT (`application/statuslist+cwt`,
+/// COSE_Sign1), for `credential`, at `now`: its `typ`, that its `sub` is `uri`, that it hasn't expired, and that the
+/// credential's issuer signed it. A DID issuer signs with a key of its DID. An X.509 issuer's list is signed with a
+/// certificate whose chain leads to the same one of `issuer_anchors` as the issuer's own, and which is the issuer's
+/// certificate (its key) or one delegated to sign status lists (id-kp-oauthStatusSigning).
+pub fn verify_token_status_list(
+    body: &[u8],
+    uri: &str,
+    credential: &VerifiedSdJwt,
+    resolver: &dyn DidResolver,
+    issuer_anchors: &[Certificate],
+    now: u64,
+) -> Result<TokenStatusList> {
+    let text = std::str::from_utf8(body).ok().map(str::trim).filter(|t| t.starts_with("ey"));
+    let claims = match text {
+        Some(jwt) => {
+            let jwt = Jwt::parse(jwt)?;
+            let typ = jwt.header.get("typ").and_then(Value::as_str);
+            if typ != Some(STATUS_LIST_JWT_TYP) && typ != Some("application/statuslist+jwt") {
+                return Err(invalid(format!("status list typ {typ:?}, expected '{STATUS_LIST_JWT_TYP}'")));
+            }
+            let signer = if jwt.header.contains_key("x5c") {
+                ListSigner::X509(x5c_chain(&jwt.header)?)
+            } else {
+                let kid = jwt.kid().ok_or_else(|| invalid("the status list names no key (kid)"))?;
+                ListSigner::Kid(if kid.starts_with('#') { format!("{}{kid}", jwt.claim("iss").unwrap_or(&credential.iss)) } else { kid.to_string() })
+            };
+            jwt.verify(&signer_key(signer, credential, resolver, issuer_anchors, now)?)?;
+            let list = jwt.claims.get("status_list").ok_or_else(|| malformed("no status_list in the status list"))?;
+            let lst = list.get("lst").and_then(Value::as_str).ok_or_else(|| malformed("status_list without lst"))?;
+            ListClaims {
+                sub: jwt.claim("sub").map(str::to_string),
+                iat: jwt.claims.get("iat").and_then(Value::as_u64),
+                exp: jwt.claims.get("exp").and_then(Value::as_u64),
+                ttl: jwt.claims.get("ttl").and_then(Value::as_u64),
+                bits: list.get("bits").and_then(Value::as_u64).ok_or_else(|| malformed("status_list without bits"))?,
+                lst: base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(lst).map_err(|_| malformed("status_list lst is not base64url"))?,
+            }
+        }
+        None => {
+            let cose = cose::Sign1::parse(body)?;
+            if let Some(typ) = &cose.typ {
+                if typ != STATUS_LIST_CWT_TYP && typ != "statuslist+cwt" {
+                    return Err(invalid(format!("status list typ {typ:?}, expected '{STATUS_LIST_CWT_TYP}'")));
+                }
+            }
+            if cose.x5chain.is_empty() {
+                return Err(Error::Unsupported("CWT status lists signed without an X.509 certificate (x5chain)".into()));
+            }
+            let key = signer_key(ListSigner::X509(cose.x5chain.clone()), credential, resolver, issuer_anchors, now)?;
+            cose.verify(&key)?;
+            cose::status_list_claims(&cose.payload)?
+        }
+    };
+
+    if claims.sub.as_deref() != Some(uri) {
+        return Err(invalid(format!("the status list at {uri} names itself {:?}", claims.sub)));
+    }
+    if claims.exp.is_some_and(|exp| exp + CLOCK_SKEW < now) {
         return Err(invalid("the status list has expired"));
     }
-    let list = jwt.claims.get("status_list").ok_or_else(|| malformed("no status_list in the status list"))?;
-    let bits = list.get("bits").and_then(Value::as_u64).ok_or_else(|| malformed("status_list without bits"))?;
-    if !matches!(bits, 1 | 2 | 4 | 8) {
-        return Err(malformed(format!("status_list bits {bits}")));
+    if !matches!(claims.bits, 1 | 2 | 4 | 8) {
+        return Err(malformed(format!("status_list bits {}", claims.bits)));
     }
-    let lst = list.get("lst").and_then(Value::as_str).ok_or_else(|| malformed("status_list without lst"))?;
-    let compressed = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(lst).map_err(|_| malformed("status_list lst is not base64url"))?;
-    let statuses = inflate(flate2::read::ZlibDecoder::new(compressed.as_slice()))?;
-    Ok(TokenStatusList {
-        bits: bits as u8,
-        statuses,
-        issued_at: jwt.claims.get("iat").and_then(Value::as_u64),
-        expires_at,
-        ttl: jwt.claims.get("ttl").and_then(Value::as_u64),
-    })
+    let statuses = inflate(flate2::read::ZlibDecoder::new(claims.lst.as_slice()))?;
+    Ok(TokenStatusList { bits: claims.bits as u8, statuses, issued_at: claims.iat, expires_at: claims.exp, ttl: claims.ttl })
+}
+
+/// The key a list's signer signs with, if it may sign the list of `credential`.
+fn signer_key(signer: ListSigner, credential: &VerifiedSdJwt, resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64) -> Result<PublicKey> {
+    match signer {
+        ListSigner::Kid(kid) => {
+            if !credential.issuer_x5c.is_empty() {
+                return Err(invalid("the credential's issuer signs with an X.509 certificate, its status list with a DID"));
+            }
+            if !same_did(did_of(&kid), &credential.iss) {
+                return Err(invalid(format!("the status list is signed by {kid}, not by the credential's issuer {}", credential.iss)));
+            }
+            let doc = resolver.resolve(&credential.iss)?;
+            Ok(doc.assertion_key(&kid).ok_or_else(|| invalid(format!("{kid} is not a key the issuer signs with")))?.key.clone())
+        }
+        ListSigner::X509(chain) => {
+            let issuer_chain = credential.issuer_chain()?;
+            let Some(issuer_leaf) = issuer_chain.first() else {
+                return Err(invalid("the status list is signed with an X.509 certificate, but the credential's issuer is a DID"));
+            };
+            let list_anchor = verify_chain(&chain, issuer_anchors, now).map_err(|e| invalid(format!("the status list's certificate: {e}")))?;
+            let issuer_anchor = verify_chain(&issuer_chain, issuer_anchors, now).map_err(|e| invalid(format!("the issuer's certificate: {e}")))?;
+            if list_anchor != issuer_anchor {
+                return Err(invalid(format!("the status list is certified by {}, the issuer by {}", list_anchor.subject(), issuer_anchor.subject())));
+            }
+            let signer = &chain[0];
+            let key = signer.public_key()?;
+            if key != issuer_leaf.public_key()? && !signer.signs_status_lists() {
+                return Err(invalid(format!("{} is not the issuer's certificate, nor delegated to sign its status lists", signer.subject())));
+            }
+            if !signer.may_sign() {
+                return Err(invalid(format!("the certificate of {} may not sign", signer.subject())));
+            }
+            Ok(key)
+        }
+    }
 }
 
 impl TokenStatusList {
@@ -279,6 +364,113 @@ fn inflate(reader: impl Read) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The little of COSE (RFC 9052) and CWT (RFC 8392) a status list needs: a COSE_Sign1 with an `x5chain`, and the
+/// status list claims.
+mod cose {
+    use ciborium::Value as Cbor;
+    use owt_didcomm::PublicKey;
+
+    use super::ListClaims;
+    use crate::error::{invalid, malformed, Error, Result};
+    use crate::x509::Certificate;
+
+    const ALG: i128 = 1;
+    const TYP: i128 = 16;
+    const X5CHAIN: i128 = 33;
+    const SUB: i128 = 2;
+    const EXP: i128 = 4;
+    const IAT: i128 = 6;
+    const STATUS_LIST: i128 = 65533;
+    const TTL: i128 = 65534;
+
+    pub(super) struct Sign1 {
+        alg: &'static str,
+        pub typ: Option<String>,
+        pub x5chain: Vec<Certificate>,
+        /// The bytes signed (the Sig_structure).
+        signed: Vec<u8>,
+        signature: Vec<u8>,
+        pub payload: Cbor,
+    }
+
+    fn label(map: &[(Cbor, Cbor)], key: i128) -> Option<&Cbor> {
+        map.iter().find(|(k, _)| k.as_integer().is_some_and(|i| i128::from(i) == key)).map(|(_, v)| v)
+    }
+
+    fn text_key<'a>(map: &'a [(Cbor, Cbor)], key: &str) -> Option<&'a Cbor> {
+        map.iter().find(|(k, _)| k.as_text() == Some(key)).map(|(_, v)| v)
+    }
+
+    fn uint(value: Option<&Cbor>) -> Option<u64> {
+        value.and_then(Cbor::as_integer).and_then(|i| u64::try_from(i).ok())
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Cbor> {
+        ciborium::from_reader(bytes).map_err(|e| malformed(format!("not CBOR: {e}")))
+    }
+
+    impl Sign1 {
+        pub fn parse(bytes: &[u8]) -> Result<Self> {
+            let value = match decode(bytes)? {
+                Cbor::Tag(18, inner) => *inner,
+                other => other,
+            };
+            let Cbor::Array(parts) = value else { return Err(malformed("not a COSE_Sign1")) };
+            let [protected, unprotected, payload, signature] = parts.as_slice() else { return Err(malformed("a COSE_Sign1 has four parts")) };
+            let protected_bytes = protected.as_bytes().ok_or_else(|| malformed("COSE protected header"))?.clone();
+            let protected_map = if protected_bytes.is_empty() { vec![] } else { decode(&protected_bytes)?.into_map().map_err(|_| malformed("COSE protected header"))? };
+            let unprotected_map = unprotected.as_map().cloned().unwrap_or_default();
+            let alg = match label(&protected_map, ALG).and_then(Cbor::as_integer).map(i128::from) {
+                Some(-7) | Some(-9) => "ES256",
+                Some(-8) | Some(-19) => "EdDSA",
+                Some(other) => return Err(Error::Unsupported(format!("COSE algorithm {other}"))),
+                None => return Err(malformed("the COSE_Sign1 names no algorithm")),
+            };
+            let typ = label(&protected_map, TYP).and_then(Cbor::as_text).map(str::to_string);
+            // x5chain: one certificate (bytes) or several (an array), protected or not
+            let x5chain = match label(&protected_map, X5CHAIN).or_else(|| label(&unprotected_map, X5CHAIN)) {
+                None => vec![],
+                Some(Cbor::Bytes(der)) => vec![Certificate::from_der(der)?],
+                Some(Cbor::Array(items)) => items
+                    .iter()
+                    .map(|c| c.as_bytes().ok_or_else(|| malformed("an x5chain entry is not bytes")).and_then(|der| Certificate::from_der(der)))
+                    .collect::<Result<_>>()?,
+                Some(_) => return Err(malformed("x5chain")),
+            };
+            let payload_bytes = payload.as_bytes().ok_or_else(|| malformed("a COSE_Sign1 without its payload"))?.clone();
+            let mut signed = Vec::new();
+            let structure = Cbor::Array(vec![Cbor::Text("Signature1".into()), Cbor::Bytes(protected_bytes), Cbor::Bytes(vec![]), Cbor::Bytes(payload_bytes.clone())]);
+            ciborium::into_writer(&structure, &mut signed).map_err(|e| malformed(format!("COSE: {e}")))?;
+            Ok(Self {
+                alg,
+                typ,
+                x5chain,
+                signed,
+                signature: signature.as_bytes().ok_or_else(|| malformed("COSE signature"))?.clone(),
+                payload: decode(&payload_bytes)?,
+            })
+        }
+
+        pub fn verify(&self, key: &PublicKey) -> Result<()> {
+            key.verify(self.alg, &self.signed, &self.signature).map_err(|_| invalid("the status list's signature doesn't verify"))
+        }
+    }
+
+    /// The claims of a status list CWT.
+    pub(super) fn status_list_claims(payload: &Cbor) -> Result<ListClaims> {
+        let claims = payload.as_map().ok_or_else(|| malformed("the CWT claims are not a map"))?;
+        let list = label(claims, STATUS_LIST).and_then(Cbor::as_map).ok_or_else(|| malformed("no status_list in the status list"))?;
+        Ok(ListClaims {
+            sub: label(claims, SUB).and_then(Cbor::as_text).map(str::to_string),
+            iat: uint(label(claims, IAT)),
+            exp: uint(label(claims, EXP)),
+            ttl: uint(label(claims, TTL)),
+            bits: uint(text_key(list, "bits")).ok_or_else(|| malformed("status_list without bits"))?,
+            lst: text_key(list, "lst").and_then(Cbor::as_bytes).ok_or_else(|| malformed("status_list without lst"))?.clone(),
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::Write;
@@ -307,6 +499,116 @@ mod tests {
     const URI: &str = "https://issuer.example/status/1";
     const NOW: u64 = 1_800_000_000;
 
+    fn did_credential(issuer: &str) -> VerifiedSdJwt {
+        VerifiedSdJwt {
+            compact: String::new(),
+            vct: "x".into(),
+            iss: issuer.into(),
+            issuer_kid: format!("{issuer}#k"),
+            issuer_x5c: vec![],
+            claims: Map::new(),
+            disclosure_paths: vec![],
+        }
+    }
+
+    // A test PKI (tests/x509/status, made with openssl): a CA; under it an issuer (SAN URI https://issuer.example),
+    // a certificate delegated to sign status lists (id-kp-oauthStatusSigning), and one that isn't; another CA
+    fn pem(name: &str) -> Certificate {
+        Certificate::parse(&std::fs::read_to_string(format!("{}/tests/x509/status/{name}.pem", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
+    }
+
+    fn signer(name: &str) -> p256::ecdsa::SigningKey {
+        let keys = std::fs::read_to_string(format!("{}/tests/x509/status/keys.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let hex = keys.lines().find_map(|l| l.strip_prefix(&format!("{name} "))).unwrap();
+        let hex = &hex[hex.len() - 64..];
+        let bytes: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
+        p256::ecdsa::SigningKey::from_bytes(bytes.as_slice().into()).unwrap()
+    }
+
+    fn es256(name: &str, input: &[u8]) -> Vec<u8> {
+        use p256::ecdsa::signature::Signer as _;
+        let signature: p256::ecdsa::Signature = signer(name).sign(input);
+        signature.to_bytes().to_vec()
+    }
+
+    fn x5c_jwt(name: &str, typ: &str, chain: &[&str], claims: &Value) -> String {
+        let x5c: Vec<String> = chain.iter().map(|c| pem(c).to_base64()).collect();
+        let header = json!({ "alg": "ES256", "typ": typ, "x5c": x5c });
+        let input = format!("{}.{}", b64url_encode(header.to_string()), b64url_encode(claims.to_string()));
+        format!("{input}.{}", b64url_encode(es256(name, input.as_bytes())))
+    }
+
+    fn cwt(name: &str, uri: &str, bits: u8, statuses: &[u8]) -> Vec<u8> {
+        use ciborium::Value as C;
+        let cbor = |v: &C| {
+            let mut out = Vec::new();
+            ciborium::into_writer(v, &mut out).unwrap();
+            out
+        };
+        let protected = cbor(&C::Map(vec![
+            (C::Integer(1.into()), C::Integer((-7).into())),
+            (C::Integer(16.into()), C::Text(STATUS_LIST_CWT_TYP.into())),
+            (C::Integer(33.into()), C::Bytes(pem(name).der().to_vec())),
+        ]));
+        let payload = cbor(&C::Map(vec![
+            (C::Integer(2.into()), C::Text(uri.into())),
+            (C::Integer(6.into()), C::Integer(NOW.into())),
+            (C::Integer(65533.into()), C::Map(vec![(C::Text("bits".into()), C::Integer(bits.into())), (C::Text("lst".into()), C::Bytes(zlib(statuses)))])),
+        ]));
+        let to_sign = cbor(&C::Array(vec![C::Text("Signature1".into()), C::Bytes(protected.clone()), C::Bytes(vec![]), C::Bytes(payload.clone())]));
+        let signature = es256(name, &to_sign);
+        cbor(&C::Tag(18, Box::new(C::Array(vec![C::Bytes(protected), C::Map(vec![]), C::Bytes(payload), C::Bytes(signature)]))))
+    }
+
+    #[test]
+    fn x509_issuers_and_their_lists() {
+        let anchors = [pem("ca")];
+        // An SD-JWT VC from the X.509 issuer: trusted through its CA, and naming its iss
+        let issue = |iss: Option<&str>| {
+            let mut claims = json!({ "vct": "https://example.org/Membership", "iat": NOW });
+            if let Some(iss) = iss {
+                claims["iss"] = json!(iss);
+            }
+            crate::SdJwt::parse(&format!("{}~", x5c_jwt("issuer", crate::sdjwt::TYP, &["issuer"], &claims))).unwrap()
+        };
+        let credential = issue(Some("https://issuer.example")).verify_with(&LocalResolver, &anchors, NOW).unwrap();
+        assert_eq!(credential.iss, "https://issuer.example");
+        assert!(credential.issuer_kid.starts_with("x5c:"));
+        assert_eq!(credential.issuer_chain().unwrap()[0], pem("issuer"));
+        assert_eq!(issue(None).verify_with(&LocalResolver, &anchors, NOW).unwrap().iss, "Test issuer");
+        assert!(issue(Some("https://elsewhere.example")).verify_with(&LocalResolver, &anchors, NOW).is_err(), "iss not in the certificate");
+        assert!(issue(Some("https://issuer.example")).verify_with(&LocalResolver, &[pem("other-ca")], NOW).is_err(), "untrusted");
+        assert!(issue(Some("https://issuer.example")).verify(&LocalResolver).is_err(), "no anchors");
+
+        // Its lists: as a JWT or a CWT, signed by the issuer's certificate or a delegated one
+        let statuses = [0b0000_0010];
+        let claims = json!({ "sub": URI, "iat": NOW, "status_list": { "bits": 1, "lst": b64url_encode(zlib(&statuses)) } });
+        let read = |body: &[u8], anchors: &[Certificate]| verify_token_status_list(body, URI, &credential, &LocalResolver, anchors, NOW);
+        let list = read(x5c_jwt("issuer", STATUS_LIST_JWT_TYP, &["issuer"], &claims).as_bytes(), &anchors).unwrap();
+        assert_eq!((list.status(0).unwrap(), list.status(1).unwrap()), (Status::Valid, Status::Revoked));
+        assert!(read(x5c_jwt("delegate", STATUS_LIST_JWT_TYP, &["delegate"], &claims).as_bytes(), &anchors).is_ok());
+        let list = read(&cwt("delegate", URI, 1, &statuses), &anchors).unwrap();
+        assert_eq!(list.status(1).unwrap(), Status::Revoked);
+        assert!(read(&cwt("issuer", URI, 1, &statuses), &anchors).is_ok());
+        // Not delegated; under another CA; another list's URI; a tampered signature: refused
+        let refused = read(&cwt("plain", URI, 1, &statuses), &anchors).unwrap_err();
+        assert!(refused.to_string().contains("delegated"), "{refused}");
+        assert!(read(x5c_jwt("plain", STATUS_LIST_JWT_TYP, &["plain"], &claims).as_bytes(), &anchors).is_err());
+        assert!(read(&cwt("delegate", URI, 1, &statuses), &[pem("other-ca")]).is_err());
+        assert!(read(&cwt("delegate", "https://issuer.example/status/2", 1, &statuses), &anchors).is_err());
+        let mut tampered = cwt("delegate", URI, 1, &statuses);
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert!(read(&tampered, &anchors).is_err());
+
+        // A DID issuer's credential with an X.509 list, and the reverse: refused
+        let key = Ed25519KeyPair::generate();
+        let did = did_key(&key.public());
+        assert!(verify_token_status_list(&cwt("issuer", URI, 1, &statuses), URI, &did_credential(&did), &LocalResolver, &anchors, NOW).is_err());
+        let did_list = token(&key, STATUS_LIST_JWT_TYP, json!({ "iss": did, "sub": URI, "status_list": { "bits": 1, "lst": b64url_encode(zlib(&statuses)) } }));
+        assert!(read(did_list.as_bytes(), &anchors).is_err());
+    }
+
     #[test]
     fn token_status_list() {
         let key = Ed25519KeyPair::generate();
@@ -314,7 +616,7 @@ mod tests {
         // The draft's example: 2-bit statuses [1, 2, 0, 3, 0, 1, 0, 1, 1, 2, 3, 3] = c9 44 f9
         let lst = b64url_encode(zlib(&[0xc9, 0x44, 0xf9]));
         let claims = json!({ "iss": issuer, "sub": URI, "iat": NOW, "ttl": 300, "status_list": { "bits": 2, "lst": lst } });
-        let list = verify_token_status_list(&token(&key, STATUS_LIST_JWT_TYP, claims.clone()), URI, &issuer, &LocalResolver, NOW).unwrap();
+        let list = verify_token_status_list(token(&key, STATUS_LIST_JWT_TYP, claims.clone()).as_bytes(), URI, &did_credential(&issuer), &LocalResolver, &[], NOW).unwrap();
         let values: Vec<u8> = (0..12).map(|i| list.value(i).unwrap()).collect();
         assert_eq!(values, [1, 2, 0, 3, 0, 1, 0, 1, 1, 2, 3, 3]);
         assert_eq!(list.status(0).unwrap(), Status::Revoked);
@@ -325,13 +627,13 @@ mod tests {
         assert_eq!(list.ttl, Some(300));
 
         // Another list's URI, another signer, another typ, expired: refused
-        assert!(verify_token_status_list(&token(&key, STATUS_LIST_JWT_TYP, claims.clone()), "https://issuer.example/status/2", &issuer, &LocalResolver, NOW).is_err());
+        assert!(verify_token_status_list(token(&key, STATUS_LIST_JWT_TYP, claims.clone()).as_bytes(), "https://issuer.example/status/2", &did_credential(&issuer), &LocalResolver, &[], NOW).is_err());
         let other = Ed25519KeyPair::generate();
-        assert!(verify_token_status_list(&token(&other, STATUS_LIST_JWT_TYP, claims.clone()), URI, &issuer, &LocalResolver, NOW).is_err());
-        assert!(verify_token_status_list(&token(&key, "JWT", claims.clone()), URI, &issuer, &LocalResolver, NOW).is_err());
+        assert!(verify_token_status_list(token(&other, STATUS_LIST_JWT_TYP, claims.clone()).as_bytes(), URI, &did_credential(&issuer), &LocalResolver, &[], NOW).is_err());
+        assert!(verify_token_status_list(token(&key, "JWT", claims.clone()).as_bytes(), URI, &did_credential(&issuer), &LocalResolver, &[], NOW).is_err());
         let mut expired = claims;
         expired["exp"] = json!(NOW - 3600);
-        assert!(verify_token_status_list(&token(&key, STATUS_LIST_JWT_TYP, expired), URI, &issuer, &LocalResolver, NOW).is_err());
+        assert!(verify_token_status_list(token(&key, STATUS_LIST_JWT_TYP, expired).as_bytes(), URI, &did_credential(&issuer), &LocalResolver, &[], NOW).is_err());
     }
 
     #[test]

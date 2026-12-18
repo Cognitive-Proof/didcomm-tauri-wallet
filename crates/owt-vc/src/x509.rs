@@ -1,5 +1,6 @@
-//! X.509 certificates, as OpenID4VP verifiers present them (`x5c`): parsing, the names and key they carry, and
-//! validating a chain up to a certificate the wallet trusts.
+//! X.509 certificates, as OpenID4VP verifiers and SD-JWT VC issuers present them (`x5c`), and as status lists are
+//! signed with them: parsing, the names, key and key purposes they carry, and validating a chain up to a
+//! certificate the wallet trusts.
 //!
 //! Signatures: ECDSA P-256 with SHA-256 and Ed25519, the algorithms of HAIP and the EUDI registrars. No revocation
 //! (CRL, OCSP) checks yet.
@@ -12,7 +13,7 @@ use sha2::{Digest, Sha256};
 use x509_cert::der::asn1::ObjectIdentifier;
 use x509_cert::der::{Decode, DecodePem, Encode};
 use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::{BasicConstraints, SubjectAltName};
+use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName};
 
 use crate::error::{malformed, Error, Result};
 
@@ -22,6 +23,10 @@ const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 const SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
 const BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
+const KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+const EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
+/// id-kp-oauthStatusSigning: a certificate delegated to sign status lists (draft-ietf-oauth-status-list).
+pub const OAUTH_STATUS_SIGNING: &str = "1.3.6.1.5.5.7.3.45";
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
@@ -141,6 +146,28 @@ impl Certificate {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Its extended key usages (OIDs, dotted).
+    pub fn extended_key_usages(&self) -> Vec<String> {
+        self.extension(EXTENDED_KEY_USAGE)
+            .and_then(|der| ExtendedKeyUsage::from_der(der).ok())
+            .map(|eku| eku.0.iter().map(ToString::to_string).collect())
+            .unwrap_or_default()
+    }
+
+    /// Whether its key may make signatures (keyUsage digitalSignature, or no keyUsage at all).
+    pub fn may_sign(&self) -> bool {
+        match self.extension(KEY_USAGE) {
+            None => true,
+            Some(der) => KeyUsage::from_der(der).is_ok_and(|ku| ku.0.contains(KeyUsages::DigitalSignature)),
+        }
+    }
+
+    /// Whether it is delegated to sign status lists for its CA's issuers: id-kp-oauthStatusSigning, and a key that
+    /// may sign.
+    pub fn signs_status_lists(&self) -> bool {
+        self.may_sign() && self.extended_key_usages().iter().any(|u| u == OAUTH_STATUS_SIGNING)
     }
 
     /// Whether it may sign certificates (basicConstraints cA).

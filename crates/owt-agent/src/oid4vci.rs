@@ -700,13 +700,14 @@ impl Agent {
             .to_string();
 
         let holder = HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key, created_at: now_seconds() };
+        let issuer_anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
         let vc = {
             let store = self.store();
             let sd_jwt = SdJwt::parse(&compact).map_err(|e| problem(e.to_string()))?;
             if sd_jwt.kb_jwt.is_some() {
                 return Err(problem("an issued credential must not have a Key Binding JWT"));
             }
-            sd_jwt.verify(&*store).map_err(|e| problem(e.to_string()))?
+            crate::status::verify_issued(&sd_jwt, &store, &issuer_anchors)?
         };
         if let Some(vct) = &offered.vct {
             if &vc.vct != vct {

@@ -49,7 +49,18 @@ impl CredentialStatus {
 
 /// Fetched lists, by URL: the body, and until when it may be used.
 #[derive(Default)]
-pub(crate) struct StatusListCache(Mutex<HashMap<String, (String, u64)>>);
+pub(crate) struct StatusListCache(Mutex<HashMap<String, (Vec<u8>, u64)>>);
+
+/// Verify an SD-JWT VC as issued, trusting X.509 issuers through `issuer_anchors`.
+pub(crate) fn verify_issued(sd_jwt: &owt_vc::SdJwt, store: &crate::store::Store, issuer_anchors: &[owt_vc::x509::Certificate]) -> Result<owt_vc::sdjwt::VerifiedSdJwt> {
+    sd_jwt.verify_with(store, issuer_anchors, now_seconds()).map_err(|e| {
+        let advice = match owt_vc::sdjwt::x5c_chain(&sd_jwt.jwt.header) {
+            Ok(chain) => format!(". If you trust this issuer, add the certificate of its CA ({}) under Settings → Trusted issuers", chain.last().unwrap().issuer()),
+            Err(_) => String::new(),
+        };
+        problem(format!("{e}{advice}"))
+    })
+}
 
 /// Where a credential's status is kept, if it says.
 pub(crate) fn references(credential: &StoredCredential) -> Result<Vec<StatusReference>> {
@@ -138,10 +149,11 @@ impl Agent {
         let now = now_seconds();
         match (credential, reference) {
             (StoredCredential::SdJwt(vc), StatusReference::Token { uri, index }) => {
-                let body = self.status_list_body(uri, "application/statuslist+jwt").await?;
+                let body = self.status_list_body(uri, "application/statuslist+jwt, application/statuslist+cwt;q=0.9").await?;
+                let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
                 let list = {
                     let store = self.store();
-                    status::verify_token_status_list(&body, uri, &vc.iss, &*store, now).map_err(|e| problem(format!("the status list at {uri}: {e}")))?
+                    status::verify_token_status_list(&body, uri, vc, &*store, &anchors, now).map_err(|e| problem(format!("the status list at {uri}: {e}")))?
                 };
                 let fresh_until = list.ttl.map(|ttl| now + ttl).or(list.expires_at).unwrap_or(now + DEFAULT_TTL);
                 self.keep_status_list(uri, body, fresh_until);
@@ -149,7 +161,7 @@ impl Agent {
             }
             (StoredCredential::JsonLd(vc), StatusReference::Bitstring { list: uri, .. }) => {
                 let body = self.status_list_body(uri, "application/vc+ld+json, application/vc+json, application/ld+json, application/json").await?;
-                let document: Value = serde_json::from_str(&body).map_err(|_| problem(format!("the status list at {uri} is not JSON")))?;
+                let document: Value = serde_json::from_slice(&body).map_err(|_| problem(format!("the status list at {uri} is not JSON")))?;
                 self.ensure_contexts(&document).await?;
                 let list = {
                     let store = self.store();
@@ -164,7 +176,7 @@ impl Agent {
     }
 
     /// A list's body: from the cache while it is fresh, else fetched.
-    async fn status_list_body(&self, url: &str, accept: &str) -> Result<String> {
+    async fn status_list_body(&self, url: &str, accept: &str) -> Result<Vec<u8>> {
         if let Some((body, fresh_until)) = self.inner.status_lists.0.lock().unwrap().get(url) {
             if *fresh_until > now_seconds() {
                 return Ok(body.clone());
@@ -179,10 +191,10 @@ impl Agent {
         if bytes.len() > MAX_FETCH_BYTES {
             return Err(problem(format!("the status list at {url} is too big")));
         }
-        String::from_utf8(bytes.to_vec()).map_err(|_| problem(format!("the status list at {url} is not text")))
+        Ok(bytes.to_vec())
     }
 
-    fn keep_status_list(&self, url: &str, body: String, fresh_until: u64) {
+    fn keep_status_list(&self, url: &str, body: Vec<u8>, fresh_until: u64) {
         self.inner.status_lists.0.lock().unwrap().insert(url.to_string(), (body, fresh_until));
     }
 

@@ -393,15 +393,21 @@ async fn decline_openid_request(wallet: State<'_, Wallet>, id: String) -> CmdRes
     agent(&wallet).await?.decline_openid_request(&id).await.map(|_| ()).map_err(err)
 }
 
-/// The certificates verifiers are trusted through (their CAs, or verifiers' own).
+/// The certificates verifiers and issuers are trusted through (their CAs, or their own).
 #[tauri::command]
 async fn trusted_certificates(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_agent::oid4vp::TrustedCertificate>> {
     Ok(agent(&wallet).await?.trusted_certificates())
 }
 
-/// Trust a certificate for verifiers that chain to it: given as text (PEM, or base64 DER) or as a file (PEM or DER).
+/// Trust a certificate for the verifiers, or the issuers (`uses`; verifiers if not given), that chain to it: given as
+/// text (PEM, or base64 DER) or as a file (PEM or DER).
 #[tauri::command]
-async fn trust_certificate(wallet: State<'_, Wallet>, certificate: Option<String>, path: Option<PathBuf>) -> CmdResult<owt_agent::oid4vp::TrustedCertificate> {
+async fn trust_certificate(
+    wallet: State<'_, Wallet>,
+    certificate: Option<String>,
+    path: Option<PathBuf>,
+    uses: Option<Vec<owt_agent::oid4vp::TrustUse>>,
+) -> CmdResult<owt_agent::oid4vp::TrustedCertificate> {
     let text = match (certificate, path) {
         (Some(text), _) => text,
         (None, Some(path)) => {
@@ -415,7 +421,8 @@ async fn trust_certificate(wallet: State<'_, Wallet>, certificate: Option<String
         }
         (None, None) => return Err("give a certificate".into()),
     };
-    agent(&wallet).await?.trust_certificate(&text).map_err(err)
+    let uses = uses.unwrap_or_else(|| vec![owt_agent::oid4vp::TrustUse::Verifiers]);
+    agent(&wallet).await?.trust_certificate_for(&text, &uses).map_err(err)
 }
 
 #[tauri::command]

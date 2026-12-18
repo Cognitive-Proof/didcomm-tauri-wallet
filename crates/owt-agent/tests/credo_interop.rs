@@ -1546,6 +1546,89 @@ async fn token_status_list_revocation() {
     assert!(status.is_usable(), "unknown is not revoked");
 }
 
+/// An SD-JWT VC from an X.509 issuer (Credo, its certificate under a CA the wallet trusts for issuers), with Token
+/// Status Lists as CWTs (the form mdoc uses too) and JWTs signed with X.509 certificates: the issuer's own, or one
+/// its CA delegated to sign status lists. A certificate without that delegation, or a list signed with a DID, is
+/// refused.
+#[tokio::test]
+async fn x509_issuer_status_lists() {
+    use owt_agent::oid4vp::TrustUse;
+    use owt_vc::status::Status;
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+    let root = credo.call("GET", "/x509/issuer-root", json!({})).await;
+    let root = root["root"].as_str().unwrap();
+    let list = |format: &'static str, signer: &'static str| {
+        let credo = &credo;
+        async move { credo.call("POST", "/status-list", json!({ "bits": 2, "format": format, "signer": signer })).await }
+    };
+    let offer = |list: &Value, idx: u64| {
+        let (credo, uri) = (&credo, list["uri"].clone());
+        async move {
+            let status = json!({ "status_list": { "idx": idx, "uri": uri } });
+            credo.call("POST", "/oid4vci/offer", json!({ "vct": VCT, "issuer": "x509", "claims": { "given_name": "Ann", "age_over_18": true }, "status": status })).await
+        }
+    };
+
+    // Trusted for verifiers only: the issuer isn't trusted
+    agent.trust_certificate(root).unwrap();
+    let cwt = list("cwt", "issuer").await;
+    let created = offer(&cwt, 5).await;
+    let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+    let refused = agent.accept_openid_offer(&received.id, None).await.unwrap_err().to_string();
+    assert!(refused.contains("Trusted issuers"), "{refused}");
+    let trusted = agent.trust_certificate_for(root, &[TrustUse::Issuers]).unwrap();
+    assert_eq!(trusted.uses, vec![TrustUse::Verifiers, TrustUse::Issuers]);
+
+    // A CWT list signed with the issuer's certificate
+    let created = offer(&cwt, 5).await;
+    let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_offer(&received.id, None).await.unwrap();
+    let credential = credential_received(&mut events).await;
+    assert!(credential.issuer.starts_with("http://localhost:"), "{}", credential.issuer);
+    assert_eq!(credential.status.clone().unwrap().status, Some(Status::Valid), "{:?}", credential.status);
+    credo.call("POST", "/status-list/set", json!({ "id": cwt["id"], "index": 5, "status": 1 })).await;
+    agent.forget_status_lists();
+    assert_eq!(agent.check_credential_status(&credential.id).await.unwrap().unwrap().status, Some(Status::Revoked));
+
+    // Signed by a certificate delegated to sign status lists: as a CWT, and as a JWT
+    for format in ["cwt", "jwt"] {
+        let delegated = list(format, "delegate").await;
+        let created = offer(&delegated, 2).await;
+        let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+        agent.accept_openid_offer(&received.id, None).await.unwrap();
+        let credential = credential_received(&mut events).await;
+        assert_eq!(credential.status.clone().unwrap().status, Some(Status::Valid), "{format}: {:?}", credential.status);
+        credo.call("POST", "/status-list/set", json!({ "id": delegated["id"], "index": 2, "status": 2 })).await;
+        agent.forget_status_lists();
+        assert_eq!(agent.check_credential_status(&credential.id).await.unwrap().unwrap().status, Some(Status::Suspended), "{format}");
+    }
+
+    // A JWT list signed with the issuer's certificate: Credo's verifier checks it too
+    let jwt = list("jwt", "issuer").await;
+    let created = offer(&jwt, 7).await;
+    let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_offer(&received.id, None).await.unwrap();
+    let credential = credential_received(&mut events).await;
+    assert_eq!(credential.status.clone().unwrap().status, Some(Status::Valid), "{:?}", credential.status);
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query() })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+
+    // Refused: a certificate not delegated to sign status lists, and a list signed with a DID
+    for (format, signer, expected) in [("cwt", "undelegated", "delegated"), ("jwt", "did", "DID")] {
+        let other = list(format, signer).await;
+        let created = offer(&other, 1).await;
+        let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+        agent.accept_openid_offer(&received.id, None).await.unwrap();
+        let status = credential_received(&mut events).await.status.unwrap();
+        assert_eq!(status.status, None, "{signer}");
+        assert!(status.error.as_deref().unwrap().contains(expected), "{signer}: {status:?}");
+    }
+}
+
 /// A JSON-LD credential with a Bitstring Status List entry: the list is a credential the issuer signs (Credo
 /// signs it). Revoked, it isn't offered for a Presentation Exchange request. (Credo 0.8 alpha refuses to verify any
 /// JSON-LD credential with a credentialStatus, so the wallet declines rather than answers here.)

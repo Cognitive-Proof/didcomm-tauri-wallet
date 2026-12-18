@@ -329,18 +329,25 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         }
         "trusted" => {
             for t in agent.trusted_certificates() {
-                println!("{}  {}  {}  until {}", &t.sha256[..12], if t.is_ca { "CA      " } else { "verifier" }, t.subject, t.not_after);
+                let uses: Vec<&str> = t.uses.iter().map(|u| if *u == owt_agent::oid4vp::TrustUse::Issuers { "issuers" } else { "verifiers" }).collect();
+                println!("{}  {}  {}  for {}  until {}", &t.sha256[..12], if t.is_ca { "CA  " } else { "cert" }, t.subject, uses.join(", "), t.not_after);
             }
         }
         "trust" => {
-            let [file] = rest.as_slice() else { bail!("trust <file>") };
+            let (file, uses) = match rest.as_slice() {
+                [file] => (file, vec![owt_agent::oid4vp::TrustUse::Verifiers]),
+                [file, "verifiers"] => (file, vec![owt_agent::oid4vp::TrustUse::Verifiers]),
+                [file, "issuers"] => (file, vec![owt_agent::oid4vp::TrustUse::Issuers]),
+                [file, "both"] => (file, vec![owt_agent::oid4vp::TrustUse::Verifiers, owt_agent::oid4vp::TrustUse::Issuers]),
+                _ => bail!("trust <file> [verifiers|issuers|both]"),
+            };
             let bytes = std::fs::read(file)?;
             let text = match String::from_utf8(bytes) {
                 Ok(text) => text,
                 Err(e) => owt_agent::oid4vp::der_to_base64(e.as_bytes()),
             };
-            let t = agent.trust_certificate(&text)?;
-            println!("trusting verifiers certified by {} ({})", t.subject, &t.sha256[..12]);
+            let t = agent.trust_certificate_for(&text, &uses)?;
+            println!("trusting {:?} certified by {} ({})", t.uses, t.subject, &t.sha256[..12]);
         }
         "untrust" => {
             let [prefix] = rest.as_slice() else { bail!("untrust <sha256>") };

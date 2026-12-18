@@ -83,9 +83,15 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
   - Every URL must be https, except on the loopback interface, where the tests' issuer and verifier run
 
 - Revocation (credential status), checked when a credential arrives, when the app opens, and on request:
-  - SD-JWT VC: a Token Status List (`status.status_list`), a `statuslist+jwt` that Credo creates and updates, signed
-    by the credential's issuer DID; checked for its `sub`, signature and expiry, 1, 2, 4 or 8-bit statuses (valid,
-    revoked, suspended, the issuer's own). Credo's verifier also checks the status of what the wallet presents
+  - SD-JWT VC: a Token Status List (`status.status_list`), that Credo creates and updates as a `statuslist+jwt` or
+    as a CWT (COSE_Sign1, `application/statuslist+cwt`, the form mdoc uses too); checked for its `sub`, signature
+    and expiry, 1, 2, 4 or 8-bit statuses (valid, revoked, suspended, the issuer's own). A DID issuer's list is
+    signed by a key of its DID. An X.509 issuer's list (`x5c`, `x5chain`) is signed by a certificate under the same
+    trusted CA as the issuer's: the issuer's own, or one delegated to sign status lists (id-kp-oauthStatusSigning).
+    Credo's verifier also checks the status of what the wallet presents
+- SD-JWT VC issuers named by an X.509 certificate (`x5c`): the chain must lead to a CA the user trusts for issuers,
+  and the certificate must name the `iss` URL (its URI, or its host as a DNS name). Trusted certificates say what
+  they vouch for: verifiers, issuers, or both
   - JSON-LD: a Bitstring Status List (or StatusList2021) entry in `credentialStatus`; the list is a credential that
     Credo signs, verified like any other (Linked Data Proof, issuer, validity), for the entry's purpose
     (revocation, suspension, message). Credo 0.8 alpha won't verify a JSON-LD credential with a `credentialStatus`
@@ -146,6 +152,7 @@ OpenID4VC links go through `accept` too, and then wait in the same lists:
 > accept-offer 1f3a 493536   # with the transaction code, if the issuer sent one
 > accept-offer 2b07          # an offer that needs a sign-in: opens the issuer's page in the browser
 > trust verifier-ca.pem      # trust verifiers certified by this CA (trusted, untrust <sha256> to list and undo)
+> trust issuer-ca.pem issuers  # trust issuers certified by this CA (or: verifiers, both)
 > status                     # check whether credentials were revoked or suspended (or: status <cred>)
 > accept 'openid4vp://?client_id=…&request_uri=…'
 > preview 77c0
@@ -241,8 +248,9 @@ the Credo peer isn't installed.
 - **Reusable invitations** don't move to a new mediator: their DID is in the invitation, so it stays registered at
   the mediator it names (kept as a retired mediator, still picked up from).
 - **More credential formats**: Data Integrity (`DataIntegrityProof` cryptosuites such as `eddsa-rdfc-2022`), BBS+
-  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc. Issuers naming themselves by X.509 (`x5c`) or did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists
-  (revocation): Token Status Lists in CWT form (for mdoc) and lists signed with X.509 certificates are not read.
+  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc. Issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
+  CWT list signed with a DID (Credo signs CWT lists only with X.509), separate trusted certificates for status
+  lists, and status lists for X.509 issuers of JSON-LD credentials.
 - **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
   don't use them). Contexts outside Credo's bundled set are fetched once over https and kept in the wallet; a
   credential naming one we can't fetch is refused. Credo 0.8 alpha signs Ed25519Signature2020 only with DIDs
@@ -256,7 +264,7 @@ the Credo peer isn't installed.
 - **Credential roles**: we are a holder only, not an issuer or a verifier. Proposals for SD-JWT VC.
 - **OpenID4VC**: deferred issuance, encrypted credential responses, wallet and key attestations (and so wallet
   authentication at PAR), and batch issuance. Verifiers identified by verifier attestations or OpenID Federation;
-  certificate revocation (CRLs, OCSP) for X.509 verifiers, and trust lists (the wallet trusts only the CAs the user
+  certificate revocation (CRLs, OCSP) for X.509 verifiers and issuers, and trust lists (the wallet trusts only the CAs the user
   adds); Presentation Exchange over OpenID4VP; the Digital Credentials API; mdoc. The sign-in redirect uses a
   loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted
   domain. The camera scanner needs a camera the system webview lets the app use.
