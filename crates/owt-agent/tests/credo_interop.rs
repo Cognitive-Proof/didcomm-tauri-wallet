@@ -882,3 +882,159 @@ async fn presentation_definition_without_matching_credential() {
     .await;
     assert!(abandoned.is_some(), "Credo did not take the decline");
 }
+
+// --- Through the Cloudflare mediator (github.com/Cognitive-Proof/didcomm-mediator-durable-object) -----------------
+//
+// The wallet has no endpoint of its own: everything Credo sends reaches it through that mediator. Skipped unless
+// OWT_TEST_CLOUDFLARE_MEDIATOR names the mediator's admin file, `.mediator/admin.json` (deployed) or
+// `.mediator/dev.json` (`node scripts/mediator.mjs dev`), from which each test mints its own invitation.
+
+async fn cloudflare_invitation() -> Option<String> {
+    let Ok(path) = std::env::var("OWT_TEST_CLOUDFLARE_MEDIATOR") else {
+        eprintln!("SKIPPED: set OWT_TEST_CLOUDFLARE_MEDIATOR to the Cloudflare mediator's admin file");
+        return None;
+    };
+    let admin: Value = serde_json::from_slice(&std::fs::read(&path).expect("read the mediator's admin file")).unwrap();
+    let url = reqwest::Url::parse(admin["url"].as_str().unwrap()).unwrap().join("/admin/invitations").unwrap();
+    let response = reqwest::Client::new()
+        .post(url)
+        .bearer_auth(admin["token"].as_str().unwrap())
+        .json(&json!({ "hours": 1, "label": "Credo interop" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 201, "minting an invitation");
+    Some(response.json::<Value>().await.unwrap()["url"].as_str().unwrap().to_string())
+}
+
+/// A wallet with no endpoint, mediated by the Cloudflare mediator: live over its WebSocket, or picking up every
+/// 200 ms as the app does without live delivery.
+async fn cloudflare_wallet(invitation: &str, live: bool) -> (Agent, broadcast::Receiver<AgentEvent>) {
+    let agent = Agent::open(AgentConfig::default()).unwrap();
+    let events = agent.subscribe();
+    let (mediation, _) = agent.connect_mediator(invitation).await.unwrap();
+    assert!(mediation.routing_did.starts_with("did:peer:2"));
+    if live {
+        agent.start_live_delivery().await.unwrap();
+        assert!(agent.mediation().unwrap().live_delivery);
+    } else {
+        let polling = agent.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = polling.pickup().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+    (agent, events)
+}
+
+/// Picking up: Credo connects, issues a JSON-LD credential and an SD-JWT VC, and verifies a Presentation
+/// Exchange and a DCQL presentation, every message to the wallet queued at the Cloudflare mediator.
+#[tokio::test]
+async fn cloudflare_mediator_credentials_with_credo() {
+    let Some(invitation) = cloudflare_invitation().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = cloudflare_wallet(&invitation, false).await;
+
+    let credo_invitation = credo.call("POST", "/invitation", json!({ "goal": "Credo issuer" })).await;
+    let connection = agent.accept_invitation(credo_invitation["url"].as_str().unwrap()).await.unwrap();
+    assert!(agent.mediation().unwrap().recipient_dids.iter().any(|d| same(d, &connection.our_did)));
+    next_event(&mut events, |e| match e {
+        AgentEvent::TrustPingResponseReceived { connection_id, .. } if *connection_id == connection.id => Some(()),
+        _ => None,
+    })
+    .await;
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+
+    // JSON-LD credential, then a Presentation Exchange request
+    let issuer = issuer_did(&credo).await;
+    credo
+        .call("POST", "/offer-ld-credential", json!({
+            "connectionId": credo_connection["id"], "credential": ld_credential(&issuer), "proofType": "Ed25519Signature2018"
+        }))
+        .await;
+    let offer = next_event(&mut events, |e| match e {
+        AgentEvent::CredentialOffered { exchange } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    agent.accept_credential_offer(&offer.id).await.unwrap();
+    let credential = credential_received(&mut events).await;
+    assert_eq!(credential.credential_type, "IdentityCredential");
+    let presentation = present_identity(&agent, &mut events, &credo, &credo_connection, false).await;
+    assert_eq!(presentation["proof"]["domain"], "credo.example");
+
+
+    // SD-JWT VC, then a DCQL request for two of its claims
+    issue_identity(&agent, &mut events, &credo, &credo_connection).await;
+    credo
+        .call("POST", "/request-proof", json!({
+            "connectionId": credo_connection["id"],
+            "dcqlQuery": { "credentials": [{
+                "id": "identity", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] },
+                "claims": [{ "path": ["given_name"] }, { "path": ["age_over_18"], "values": [true] }]
+            }] }
+        }))
+        .await;
+    let request = next_event(&mut events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer: true } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    agent.accept_proof_request(&request.id, &Default::default()).await.unwrap();
+    let verified = poll(|| async {
+        let exchanges = credo.call("GET", "/proof-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().find(|e| (e["state"] == "done" && e["presentation"]["dcql"].is_object()) || e["state"] == "abandoned").cloned()
+    })
+    .await
+    .expect("Credo did not finish the DCQL proof exchange");
+    assert_eq!(verified["isVerified"], true, "{verified}");
+    next_event(&mut events, |e| match e {
+        AgentEvent::ProofExchangeUpdated { exchange } if exchange.state == owt_agent::ProofExchangeState::Done => Some(()),
+        _ => None,
+    })
+    .await;
+
+    assert_eq!(agent.credentials().len(), 2);
+    credo.assert_no_failures().await;
+}
+
+/// Live: Credo accepts the wallet's invitation and talks to it over the Cloudflare mediator's WebSocket, including a
+/// message of 64 KB.
+#[tokio::test]
+async fn cloudflare_mediator_live_with_credo() {
+    let Some(invitation) = cloudflare_invitation().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = cloudflare_wallet(&invitation, true).await;
+
+    let ours = agent.create_invitation(Some("Wallet behind Cloudflare"), None, false).await.unwrap();
+    assert_eq!(agent.mediator_keylist().await.unwrap(), vec![ours.did.clone()]);
+    let accepted = credo.call("POST", "/receive-invitation", json!({ "url": ours.url })).await;
+    let credo_connection = match accepted["connection"].as_object() {
+        Some(_) => accepted["connection"].clone(),
+        None => credo.wait_for_connection(|d| same(d, &ours.did)).await,
+    };
+    credo.call("POST", "/ping", json!({ "connectionId": credo_connection["id"] })).await;
+    let connection = next_event(&mut events, |e| match e {
+        AgentEvent::ConnectionCreated { connection } if same(&connection.our_did, &ours.did) => Some(connection.clone()),
+        _ => None,
+    })
+    .await;
+    credo.wait_for_received(|r| r["kind"] == "trust-ping-response").await;
+
+    let large = "x".repeat(64 * 1024);
+    for content in ["pushed by the mediator", large.as_str()] {
+        credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": content })).await;
+        let message = next_event(&mut events, |e| match e {
+            AgentEvent::BasicMessageReceived { message } if message.content == content => Some(message.clone()),
+            _ => None,
+        })
+        .await;
+        assert_eq!(message.connection_id, connection.id);
+    }
+    agent.send_basic_message(&connection.id, "and back to Credo").await.unwrap();
+    credo.wait_for_received(|r| r["kind"] == "basic-message" && r["content"] == "and back to Credo").await;
+    assert_eq!(agent.pickup().await.unwrap(), 0, "nothing left queued");
+    credo.assert_no_failures().await;
+}

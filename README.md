@@ -35,6 +35,12 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
   - Moving existing connections onto a mediator, first or replacement: we rotate our DID (`from_prior`), Credo
     follows, and the DIDs left behind come off the old mediator's keylist once it is drained
   - Keylist query, and keylist removal when a connection is deleted
+- The Cloudflare mediator ([didcomm-mediator-durable-object](https://github.com/Cognitive-Proof/didcomm-mediator-durable-object))
+  between us and Credo, with the wallet not listening at all: Credo forwards to it over HTTPS, and we pick up
+  (polling) or take live delivery over its WebSocket. Credo issues a JSON-LD credential and an SD-JWT VC and
+  verifies Presentation Exchange and DCQL presentations this way; as inviter, with a 64 KB message. Skipped unless
+  `OWT_TEST_CLOUDFLARE_MEDIATOR` names the mediator's `.mediator/admin.json` (or `dev.json`), from which each test
+  mints its own invitation
 - Credentials, as holder (Credo issues and verifies):
   - Issue Credential 2.0 with SD-JWT VC (`dc+sd-jwt`, Aries RFC 0884): the credential is checked against the offer
     (claims, promised selective disclosability, issuer signature by an `assertionMethod` key) and bound to a fresh
