@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use owt_agent::{
-    Agent, AgentConfig, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Invitation, Mediation,
+    backup, Agent, AgentConfig, BackupStatus, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Invitation, Mediation,
     Migration, ProofExchange, SharedCredential, SlotKind, Unlock,
 };
 use serde::Serialize;
@@ -45,6 +45,8 @@ struct Status {
     endpoint: Option<String>,
     /// Opening found a plaintext wallet from an earlier version and encrypted it.
     migrated: bool,
+    /// Backups, if set up.
+    backup: Option<BackupStatus>,
 }
 
 async fn status_of(wallet: &Wallet) -> Status {
@@ -57,6 +59,7 @@ async fn status_of(wallet: &Wallet) -> Status {
         mediation: agent.as_ref().and_then(Agent::mediation),
         endpoint: agent.as_ref().and_then(Agent::endpoint),
         migrated: agent.as_ref().is_some_and(Agent::migrated_from_plaintext),
+        backup: agent.as_ref().and_then(Agent::backup_status),
     }
 }
 
@@ -81,6 +84,39 @@ async fn open_wallet<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, p
         start(&app, &agent).await;
         *slot = Some(agent);
     }
+    drop(slot);
+    Ok(status_of(&wallet).await)
+}
+
+/// Makes the wallet from a backup file, with its recovery key, and opens it. The restored wallet gets a new key: in
+/// the keychain, or behind `passphrase` if given.
+#[tauri::command]
+async fn restore_backup<R: Runtime>(
+    app: AppHandle<R>,
+    wallet: State<'_, Wallet>,
+    file: String,
+    recovery_key: String,
+    passphrase: Option<String>,
+) -> CmdResult<Status> {
+    let mut slot = wallet.agent.write().await;
+    if slot.is_some() {
+        return Err("a wallet is open; restoring makes a new one".into());
+    }
+    let unlock = match passphrase {
+        Some(p) if p.chars().count() >= 8 => Unlock::passphrase(p),
+        Some(p) if !p.is_empty() => return Err("use at least 8 characters".into()),
+        _ => Unlock::os_keychain(),
+    };
+    let path = wallet.path.clone();
+    let agent = tokio::task::spawn_blocking(move || {
+        let bytes = std::fs::read(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
+        backup::restore(&bytes, &recovery_key, &path, &unlock).map_err(err)?;
+        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), ..Default::default() }).map_err(err)
+    })
+    .await
+    .map_err(err)??;
+    start(&app, &agent).await;
+    *slot = Some(agent);
     drop(slot);
     Ok(status_of(&wallet).await)
 }
@@ -230,6 +266,31 @@ async fn set_live_delivery(wallet: State<'_, Wallet>, on: bool) -> CmdResult<()>
     if on { agent.start_live_delivery().await } else { agent.stop_live_delivery().await }.map_err(err)
 }
 
+// Backups
+
+/// Sets up backups (into `folder`, if given) and returns the new recovery key, to show once.
+#[tauri::command]
+async fn set_up_backup(wallet: State<'_, Wallet>, folder: Option<String>) -> CmdResult<String> {
+    let agent = agent(&wallet).await?;
+    let key = tokio::task::spawn_blocking(move || agent.set_up_backup(folder.map(PathBuf::from))).await.map_err(err)?;
+    key.map(|k| k.display()).map_err(err)
+}
+
+#[tauri::command]
+async fn set_backup_folder(wallet: State<'_, Wallet>, folder: Option<String>) -> CmdResult<()> {
+    agent(&wallet).await?.set_backup_folder(folder.map(PathBuf::from)).map_err(err)
+}
+
+#[tauri::command]
+async fn export_backup(wallet: State<'_, Wallet>, path: String) -> CmdResult<()> {
+    agent(&wallet).await?.export_backup(std::path::Path::new(&path)).map_err(err)
+}
+
+#[tauri::command]
+async fn turn_off_backup(wallet: State<'_, Wallet>) -> CmdResult<()> {
+    agent(&wallet).await?.turn_off_backup().map_err(err)
+}
+
 // Credentials
 
 #[tauri::command]
@@ -309,12 +370,18 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
         }),
     };
     builder
+        .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
             status,
             open_wallet,
             set_passphrase,
             use_keychain,
             remove_passphrase,
+            restore_backup,
+            set_up_backup,
+            set_backup_folder,
+            export_backup,
+            turn_off_backup,
             connections,
             create_invitation,
             accept_invitation,

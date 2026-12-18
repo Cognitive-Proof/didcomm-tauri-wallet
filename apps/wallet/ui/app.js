@@ -3,6 +3,7 @@
 
 const { invoke } = window.__TAURI__.core
 const { listen } = window.__TAURI__.event
+const dialog = window.__TAURI__.dialog
 
 const $ = (id) => document.getElementById(id)
 
@@ -88,6 +89,7 @@ async function showLock() {
     ? 'Your wallet is locked. It opens from the keychain, or with its passphrase.'
     : 'No wallet yet. Open makes one, with its key in the keychain. Give a passphrase instead to keep the key behind it only.'
   $('lock-submit').textContent = status.exists ? 'Open' : 'Create wallet'
+  $('restore').hidden = status.exists
   return status
 }
 
@@ -109,6 +111,30 @@ async function openWallet(passphrase) {
 $('lock-form').addEventListener('submit', (e) => {
   e.preventDefault()
   openWallet($('lock-passphrase').value)
+})
+
+$('restore-choose').addEventListener('click', async () => {
+  const file = await dialog.open({ title: 'Choose a backup', filters: [{ name: 'Open Wallet backup', extensions: ['owtbackup'] }] })
+  if (file) $('restore-file').value = file
+})
+
+$('restore-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  $('lock-error').textContent = ''
+  const file = $('restore-file').value
+  const recoveryKey = $('restore-key').value.trim()
+  if (!file || !recoveryKey) return ($('lock-error').textContent = 'Choose the backup file and type its recovery key.')
+  $('restore-submit').disabled = true
+  try {
+    const status = await invoke('restore_backup', { file, recoveryKey, passphrase: $('restore-passphrase').value || null })
+    $('restore-key').value = $('restore-passphrase').value = ''
+    await enter(status)
+    notify('Wallet restored. Its connections and credentials are back; messages waiting at the mediator arrive shortly.')
+  } catch (err) {
+    $('lock-error').textContent = String(err)
+  } finally {
+    $('restore-submit').disabled = false
+  }
 })
 
 async function enter(status) {
@@ -415,7 +441,82 @@ async function refreshSettings() {
   $('keychain-toggle').disabled = inKeychain && methods.length === 1
   $('passphrase-remove').disabled = !methods.includes('passphrase') || methods.length === 1
   $('wallet-path').textContent = status.path
+  renderBackup(status.backup)
 }
+
+// ---- Backups
+
+function renderBackup(backup) {
+  const on = Boolean(backup)
+  let text = 'Not backed up. If this computer is lost, so is the wallet.'
+  if (backup?.error) text = `The last backup failed: ${backup.error}`
+  else if (backup?.file) text = `Backed up to ${backup.file}${backup.last_backup_at ? `, last at ${when(backup.last_backup_at)}` : ''}.`
+  else if (on) text = 'Backups are set up, with no folder: export a backup file, or choose a folder to keep one up to date.'
+  $('backup-status').textContent = text
+  $('backup-status').classList.toggle('error', Boolean(backup?.error))
+  $('backup-off').hidden = $('backup-folder').hidden = $('backup-export').hidden = !on
+  $('backup-folder').textContent = backup?.folder ? 'Change folder…' : 'Choose folder…'
+  $('backup-setup').textContent = on ? 'New recovery key…' : 'Set up backups…'
+  $('backup-setup').classList.toggle('primary', !on)
+}
+
+function showRecoveryKey(key) {
+  $('recovery-key').textContent = key
+  $('recovery-box').hidden = false
+}
+
+$('recovery-done').addEventListener('click', () => {
+  $('recovery-key').textContent = ''
+  $('recovery-box').hidden = true
+})
+
+$('backup-setup').addEventListener('click', async () => {
+  const replacing = Boolean(state.status?.backup)
+  if (replacing && !confirm('Make a new recovery key? New backups need it; backups made before still open with the old one.')) return
+  let folder = state.status?.backup?.folder ?? null
+  if (!replacing) {
+    folder = await dialog.open({ directory: true, title: 'Keep an up-to-date backup in this folder (cancel to skip)' })
+  }
+  try {
+    showRecoveryKey(await invoke('set_up_backup', { folder }))
+    await refreshSettings()
+  } catch (e) {
+    notify(String(e), true)
+  }
+})
+
+$('backup-folder').addEventListener('click', async () => {
+  const folder = await dialog.open({ directory: true, title: 'Keep an up-to-date backup in this folder' })
+  if (!folder) return
+  try {
+    await invoke('set_backup_folder', { folder })
+    notify('Backed up')
+  } catch (e) {
+    notify(String(e), true)
+  }
+  await refreshSettings()
+})
+
+$('backup-export').addEventListener('click', async () => {
+  const path = await dialog.save({ defaultPath: 'Open Wallet.owtbackup', filters: [{ name: 'Open Wallet backup', extensions: ['owtbackup'] }] })
+  if (!path) return
+  try {
+    await invoke('export_backup', { path })
+    notify(`Backup written to ${path}. It opens with your recovery key.`)
+  } catch (e) {
+    notify(String(e), true)
+  }
+})
+
+$('backup-off').addEventListener('click', async () => {
+  if (!confirm('Turn off backups? Backup files already written still open with their recovery key.')) return
+  try {
+    await invoke('turn_off_backup')
+    await refreshSettings()
+  } catch (e) {
+    notify(String(e), true)
+  }
+})
 
 $('mediator-form').addEventListener('submit', async (e) => {
   e.preventDefault()

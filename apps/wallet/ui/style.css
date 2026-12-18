@@ -109,3 +109,11 @@ label.check input { width: auto; }
 dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); width: min(720px, 90vw); }
 dialog::backdrop { background: rgb(0 0 0 / .35); }
 dialog pre { max-height: 60vh; overflow: auto; background: var(--bg); padding: 10px; border-radius: 6px; font-size: 12px; white-space: pre-wrap; word-break: break-all; }
+
+.row { display: flex; gap: 8px; }
+.row input { flex: 1; min-width: 0; }
+.row button { flex: none; width: auto; }
+#restore { margin-top: 16px; text-align: left; }
+#restore summary { cursor: pointer; }
+.recovery { border: 1px solid var(--accent, #3b6); border-radius: 8px; padding: 12px; margin: 8px 0; }
+.recovery-key { font-size: 1.25em; letter-spacing: 0.05em; user-select: all; word-break: break-all; }

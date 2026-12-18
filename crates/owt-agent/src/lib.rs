@@ -12,6 +12,7 @@
 //! channel, errors serialize as strings.
 
 pub mod agent;
+pub mod backup;
 pub mod credentials;
 pub mod error;
 pub mod ld;
@@ -21,6 +22,7 @@ pub mod store;
 pub mod transport;
 pub mod vault;
 
+pub use backup::{BackupStatus, RecoveryKey};
 pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};
 pub use error::{AgentError, Result};
 pub use mediation::Migration;

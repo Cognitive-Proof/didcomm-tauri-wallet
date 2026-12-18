@@ -1038,3 +1038,87 @@ async fn cloudflare_mediator_live_with_credo() {
     assert_eq!(agent.pickup().await.unwrap(), 0, "nothing left queued");
     credo.assert_no_failures().await;
 }
+
+/// The lost laptop: a wallet behind the Cloudflare mediator, backed up to a folder, holding a credential from Credo,
+/// disappears; Credo writes to it meanwhile. Restored from the backup on another machine, it gets the message that
+/// waited at the mediator and proves the credential with its restored holder key (a Key Binding JWT Credo verifies).
+#[tokio::test]
+async fn cloudflare_mediator_restore_from_backup() {
+    let Some(invitation) = cloudflare_invitation().await else { return };
+    let Some(credo) = Credo::start().await else { return };
+    let dir = std::env::temp_dir().join(format!("owt-restore-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let folder = dir.join("backups");
+    std::fs::create_dir_all(&folder).unwrap();
+    let open = |name: &str, unlock: &owt_agent::Unlock| {
+        Agent::open(AgentConfig { data_file: Some(dir.join(name)), unlock: Some(unlock.clone()), ..Default::default() }).unwrap()
+    };
+    let pick_up_in_background = |agent: &Agent| {
+        let agent = agent.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = agent.pickup().await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        })
+    };
+
+    let laptop_unlock = owt_agent::Unlock::KeyStore(std::sync::Arc::new(owt_agent::MemoryKeyStore::default()));
+    let laptop = open("laptop.owt", &laptop_unlock);
+    let mut events = laptop.subscribe();
+    laptop.connect_mediator(&invitation).await.unwrap();
+    let recovery_key = laptop.set_up_backup(Some(folder.clone())).unwrap().display();
+    let polling = pick_up_in_background(&laptop);
+    let credo_invitation = credo.call("POST", "/invitation", json!({ "goal": "Credo issuer" })).await;
+    let connection = laptop.accept_invitation(credo_invitation["url"].as_str().unwrap()).await.unwrap();
+    next_event(&mut events, |e| matches!(e, AgentEvent::TrustPingResponseReceived { .. }).then_some(())).await;
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+    issue_identity(&laptop, &mut events, &credo, &credo_connection).await;
+    let backup_file = laptop.backup_status().unwrap().file.unwrap();
+
+    // The laptop is gone; Credo writes anyway, and the message waits at the mediator
+    polling.abort();
+    let _ = polling.await;
+    drop(events);
+    drop(laptop);
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": "while you were away" })).await;
+
+    // Restored on another machine
+    let unlock = owt_agent::Unlock::passphrase("restored machine passphrase");
+    owt_agent::backup::restore(&std::fs::read(&backup_file).unwrap(), &recovery_key, &dir.join("restored.owt"), &unlock).unwrap();
+    let restored = open("restored.owt", &unlock);
+    let mut events = restored.subscribe();
+    assert_eq!(restored.credentials().len(), 1);
+    let message = pickup_until(&restored, &mut events, |e| match e {
+        AgentEvent::BasicMessageReceived { message } => Some(message.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!((message.content.as_str(), message.connection_id.as_str()), ("while you were away", connection.id.as_str()));
+    let _polling = pick_up_in_background(&restored);
+
+    credo
+        .call("POST", "/request-proof", json!({
+            "connectionId": credo_connection["id"],
+            "dcqlQuery": { "credentials": [{
+                "id": "identity", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] },
+                "claims": [{ "path": ["given_name"] }]
+            }] }
+        }))
+        .await;
+    let request = next_event(&mut events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer: true } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    restored.accept_proof_request(&request.id, &Default::default()).await.unwrap();
+    let verified = poll(|| async {
+        let exchanges = credo.call("GET", "/proof-exchanges", json!({})).await;
+        exchanges.as_array().unwrap().iter().find(|e| e["state"] == "done" || e["state"] == "abandoned").cloned()
+    })
+    .await
+    .expect("Credo did not finish the proof exchange");
+    assert_eq!(verified["isVerified"], true, "{verified}");
+    credo.assert_no_failures().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

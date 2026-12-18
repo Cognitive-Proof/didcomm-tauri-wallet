@@ -347,6 +347,41 @@ impl Vault {
     }
 }
 
+/// A vault's key and slots, to keep inside another encrypted file (the wallet keeps its backup vault this way, so it
+/// can seal backups without the recovery key).
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SavedVault {
+    id: String,
+    key: String,
+    slots: Vec<Slot>,
+    kdf: KdfParams,
+}
+
+impl std::fmt::Debug for SavedVault {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "SavedVault({})", self.id)
+    }
+}
+
+impl Vault {
+    pub fn save_key(&self) -> SavedVault {
+        SavedVault { id: self.id.clone(), key: B64.encode(self.key.as_ref()), slots: self.slots.clone(), kdf: self.kdf }
+    }
+
+    pub fn from_saved(saved: &SavedVault) -> Result<Self> {
+        let bytes = Zeroizing::new(decode(&saved.key, 32)?);
+        let mut key = Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&bytes);
+        Ok(Self { id: saved.id.clone(), key, slots: saved.slots.clone(), kdf: saved.kdf })
+    }
+}
+
+impl SavedVault {
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+}
+
 fn aad(id: &str) -> String {
     format!("owt-wallet/{FORMAT_VERSION}/{id}")
 }

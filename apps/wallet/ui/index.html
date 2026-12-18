@@ -20,6 +20,22 @@
       </form>
       <p id="lock-error" class="error" role="alert"></p>
       <p id="lock-path" class="muted small"></p>
+      <details id="restore" hidden>
+        <summary>Restore from a backup</summary>
+        <form id="restore-form">
+          <label for="restore-file">Backup file</label>
+          <div class="row">
+            <input id="restore-file" readonly placeholder="A .owtbackup file">
+            <button type="button" id="restore-choose">Choose…</button>
+          </div>
+          <label for="restore-key">Recovery key</label>
+          <input id="restore-key" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX">
+          <label for="restore-passphrase">New passphrase (optional)</label>
+          <input id="restore-passphrase" type="password" autocomplete="new-password" placeholder="Leave empty to keep the key in the keychain">
+          <button type="submit" class="primary" id="restore-submit">Restore</button>
+        </form>
+        <p class="muted small">Run the restored wallet in one place only: two copies share the mediator, and each would miss messages.</p>
+      </details>
     </div>
   </main>
 
@@ -118,8 +134,24 @@
           </form>
         </div>
         <div class="panel">
+          <h3>Backup</h3>
+          <p class="muted">A backup holds the whole wallet: its keys, connections and credentials. It opens with a recovery key you write down and keep apart from the backup.</p>
+          <p id="backup-status"></p>
+          <div id="recovery-box" class="recovery" hidden>
+            <p><strong>Your recovery key.</strong> Write it down now. It is not shown again, and without it the backup can't be opened.</p>
+            <p id="recovery-key" class="mono recovery-key"></p>
+            <div class="actions"><button type="button" id="recovery-done" class="primary">I wrote it down</button></div>
+          </div>
+          <div class="actions">
+            <button type="button" id="backup-off" class="danger" hidden>Turn off backups</button>
+            <button type="button" id="backup-folder" hidden>Choose folder…</button>
+            <button type="button" id="backup-export" hidden>Export a backup file…</button>
+            <button type="button" id="backup-setup" class="primary">Set up backups…</button>
+          </div>
+        </div>
+        <div class="panel">
           <h3>Wallet file</h3>
-          <p class="muted">The wallet is encrypted. Its key is in this computer's keychain, behind a passphrase, or both. A passphrase is the way in on another computer or from a backup.</p>
+          <p class="muted">The wallet is encrypted. Its key is in this computer's keychain, behind a passphrase, or both. To move the wallet to another computer, or to recover it, use a backup.</p>
           <p id="unlock-status"></p>
           <form id="passphrase-form">
             <label for="passphrase-new">New passphrase</label>

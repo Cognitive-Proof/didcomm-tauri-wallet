@@ -115,7 +115,7 @@ cargo run --bin owt -- --data wallet.owt.json              # keychain (a new wal
 cargo run --bin owt -- --data wallet.owt.json --passphrase # asks; a new wallet made this way has no keychain entry
 OWT_PASSPHRASE=… cargo run --bin owt -- --data wallet.owt.json --passphrase-env OWT_PASSPHRASE
 > security                   # how the file opens
-> passphrase                 # add or change a passphrase: the way in on another machine, or from a backup
+> passphrase                 # add or change a passphrase: a way in without the keychain
 > keychain remove            # passphrase only from now on (`keychain` puts it back)
 ```
 
@@ -123,6 +123,32 @@ A keychain-only wallet opens on this machine (and this user account) only: copy 
 passphrase. A plaintext wallet from an earlier version is encrypted the first time it opens; backups of the old file
 still hold its keys. Apps can keep the wallet key elsewhere (a mobile keystore, Stronghold) with their own
 `vault::KeyStore`.
+
+### Backups
+
+A backup is the whole wallet (keys, connections, credentials, mediator) in the same encrypted format, opened by a
+**recovery key**: 160 random bits shown once as `XXXX-XXXX-…` (eight groups of four, Crockford base32) to write down.
+It is generated rather than chosen because a backup file can be attacked offline. The backup key itself is kept
+inside the encrypted wallet. So with a backup folder (a synced drive, say) the wallet writes an up-to-date backup
+there on every change, without asking for the recovery key. If the folder is unavailable, the save still succeeds,
+and the backup status reports the error.
+
+```bash
+> backup setup ~/Backups     # shows the recovery key once; keeps ~/Backups/open-wallet-….owtbackup up to date
+> backup export copy.owtbackup
+> backup                     # where, and whether the last write worked
+cargo run --bin owt -- --data new.owt --passphrase --restore copy.owtbackup   # asks for the recovery key
+```
+
+Restoring writes a new wallet file with a new wallet key, opened by the keychain or a passphrase. The recovery key
+opens backups, never the restored wallet. In the app: Settings → Backup, and "Restore from a backup" on the first
+screen.
+
+The restored wallet has the same DIDs, so peers and the mediator reach it as before. Messages that waited at the
+mediator while it was gone are delivered (`cloudflare_mediator_restore_from_backup` checks this with Credo,
+including a credential presented with the restored holder key). Run one copy at a time: two copies share the
+mediator, and each gets only some of the messages. A new recovery key (`backup setup` again) applies to new backups;
+older backup files still open with the old one.
 
 ### The desktop app
 

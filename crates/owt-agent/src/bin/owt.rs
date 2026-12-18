@@ -1,10 +1,13 @@
 //! `owt`: a command line DIDComm v2 wallet, until the Tauri UI exists.
 //!
 //!   owt [--data wallet.owt.json] [--passphrase | --passphrase-env VAR] [--bind 127.0.0.1:7070 | --no-listen]
-//!       [--endpoint https://public.example/didcomm] [--mediator <invitation-url>]
+//!       [--endpoint https://public.example/didcomm] [--mediator <invitation-url>] [--restore <file.owtbackup>]
 //!
 //! The wallet file is encrypted. Its key is in the OS keychain, unless `--passphrase` (asked for at startup) or
 //! `--passphrase-env` opens it instead; a new wallet made that way has only the passphrase.
+//!
+//! `--restore` makes the `--data` wallet (which must not exist yet) from a backup, asking for its recovery key
+//! (or reading it from OWT_RECOVERY_KEY). The `backup` commands set backups up.
 //!
 //! With a mediator, `--no-listen` is the usual choice: messages wait at the mediator, and `live` has it push them.
 //!
@@ -15,7 +18,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context};
-use owt_agent::{Agent, AgentConfig, SlotKind, Unlock};
+use owt_agent::{backup, Agent, AgentConfig, SlotKind, Unlock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const HELP: &str = "\
@@ -48,6 +51,12 @@ commands:
   security                      how the wallet file opens (keychain, passphrase)
   passphrase [remove]           set or change the wallet's passphrase (a way in without the keychain), or remove it
   keychain [remove]             keep the wallet key in the OS keychain, or take it out (the passphrase stays)
+  backup                        whether and where the wallet is backed up
+  backup setup [folder]         set up backups: shows a new recovery key once (write it down); with a folder (a
+                                synced drive, say) an up-to-date backup is kept there
+  backup folder <dir> | off     keep the up-to-date backup in another folder, or stop
+  backup export <file>          write a backup file now
+  backup off                    stop backing up (existing backup files still open with their recovery key)
   pickup                        fetch the messages the mediator holds (Message Pickup 4.0)
   live [off]                    have the mediator push messages as they arrive (needs its WebSocket)
   help | quit
@@ -57,12 +66,14 @@ struct Args {
     config: AgentConfig,
     bind: Option<SocketAddr>,
     mediator: Option<String>,
+    restore: Option<PathBuf>,
 }
 
 fn parse_args() -> anyhow::Result<Args> {
     let mut config = AgentConfig { data_file: Some(PathBuf::from("wallet.owt.json")), ..Default::default() };
     let mut bind = Some(SocketAddr::from(([127, 0, 0, 1], 7070)));
     let mut mediator = None;
+    let mut restore = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -82,15 +93,16 @@ fn parse_args() -> anyhow::Result<Args> {
             }
             "--no-listen" => bind = None,
             "--mediator" => mediator = Some(args.next().context("--mediator needs an invitation URL")?),
+            "--restore" => restore = Some(args.next().context("--restore needs a backup file")?.into()),
             "--endpoint" => config.endpoint = Some(args.next().context("--endpoint needs a URL")?),
             "-h" | "--help" => {
-                println!("owt [--data FILE | --memory] [--passphrase | --passphrase-env VAR] [--bind ADDR:PORT | --port N | --no-listen] [--endpoint URL] [--mediator URL]\n\n{HELP}");
+                println!("owt [--data FILE | --memory] [--passphrase | --passphrase-env VAR] [--bind ADDR:PORT | --port N | --no-listen] [--endpoint URL] [--mediator URL] [--restore FILE]\n\n{HELP}");
                 std::process::exit(0);
             }
             other => bail!("unknown argument {other}"),
         }
     }
-    Ok(Args { config, bind, mediator })
+    Ok(Args { config, bind, mediator, restore })
 }
 
 /// The one id in `ids` that starts with `prefix`.
@@ -157,6 +169,46 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             agent.add_unlock(&Unlock::os_keychain())?;
             println!("wallet key stored in the keychain");
         }
+        "backup" => match rest.as_slice() {
+            [] => match agent.backup_status() {
+                None => println!("not backed up: `backup setup [folder]`"),
+                Some(status) => {
+                    match (&status.file, status.last_backup_at) {
+                        (Some(file), Some(_)) => println!("backed up to {}", file.display()),
+                        (Some(file), None) => println!("backing up to {} (not written yet this run)", file.display()),
+                        (None, _) => println!("backups set up, no folder: `backup export <file>` or `backup folder <dir>`"),
+                    }
+                    if let Some(error) = status.error {
+                        println!("the last backup failed: {error}");
+                    }
+                }
+            },
+            ["setup", folder @ ..] => {
+                let folder = folder.first().map(PathBuf::from);
+                let key = agent.set_up_backup(folder)?;
+                println!("recovery key (write it down; it is not shown again, and the backup can't be opened without it):\n\n    {}\n", key.display());
+                if let Some(file) = agent.backup_status().and_then(|s| s.file) {
+                    println!("backed up to {}", file.display());
+                }
+            }
+            ["folder", "off"] => {
+                agent.set_backup_folder(None)?;
+                println!("no longer keeping a backup in a folder");
+            }
+            ["folder", folder] => {
+                agent.set_backup_folder(Some(PathBuf::from(folder)))?;
+                println!("backed up to {}", agent.backup_status().and_then(|s| s.file).unwrap_or_default().display());
+            }
+            ["export", file] => {
+                agent.export_backup(std::path::Path::new(file))?;
+                println!("wrote {file}; it opens with the recovery key");
+            }
+            ["off"] => {
+                agent.turn_off_backup()?;
+                println!("backups off; backup files already written still open with their recovery key");
+            }
+            _ => bail!("backup [setup [folder] | folder <dir>|off | export <file> | off]"),
+        },
         "quit" | "exit" => return Ok(false),
         "invite" => {
             let reusable = rest.first() == Some(&"--reusable");
@@ -314,8 +366,19 @@ async fn main() -> anyhow::Result<()> {
         .with_env_filter(tracing_subscriber::EnvFilter::try_from_env("OWT_LOG").unwrap_or_else(|_| "warn".into()))
         .with_writer(std::io::stderr)
         .init();
-    let Args { config, bind, mediator } = parse_args()?;
+    let Args { config, bind, mediator, restore } = parse_args()?;
     let file = config.data_file.clone();
+    if let Some(backup_file) = restore {
+        let target = file.as_ref().context("--restore needs a wallet file (--data), not --memory")?;
+        let bytes = std::fs::read(&backup_file).with_context(|| format!("read {}", backup_file.display()))?;
+        let recovery_key = match std::env::var("OWT_RECOVERY_KEY") {
+            Ok(key) => key,
+            Err(_) => rpassword::prompt_password("recovery key: ")?,
+        };
+        let unlock = config.unlock.clone().unwrap_or_else(Unlock::os_keychain);
+        backup::restore(&bytes, &recovery_key, target, &unlock)?;
+        println!("owt: restored {} into {}", backup_file.display(), target.display());
+    }
     let agent = Agent::open(config)?;
     if let Some(file) = file {
         if agent.migrated_from_plaintext() {

@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::error::{AgentError, Result};
+use crate::backup::BackupSettings;
 use crate::vault::{is_encrypted, KeyStore, OsKeychain, SlotKind, Unlock, Vault};
 
 /// A DID we control.
@@ -265,6 +266,9 @@ pub struct WalletData {
     /// Long forms of peers' did:peer:4, by short form: a peer may name its DID in the short form once it sent the long.
     #[serde(default)]
     pub long_forms: BTreeMap<String, String>,
+    /// Backups, if set up (see [`crate::backup`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backup: Option<BackupSettings>,
 }
 
 /// The wallet file and the key that encrypts it.
@@ -279,12 +283,14 @@ pub struct Store {
     file: Option<WalletFile>,
     /// Whether opening found a plaintext wallet (from before encryption) and encrypted it.
     migrated: bool,
+    /// The folder backup: when this run last wrote it, and why the last write failed.
+    backup_state: std::sync::Mutex<(Option<u64>, Option<String>)>,
     pub data: WalletData,
 }
 
 impl Store {
     pub fn in_memory() -> Self {
-        Self { file: None, migrated: false, data: WalletData::default() }
+        Self { file: None, migrated: false, backup_state: Default::default(), data: WalletData::default() }
     }
 
     /// Opens the wallet at `path` with `unlock`, or creates it there (reachable through `unlock`). A plaintext wallet
@@ -310,7 +316,12 @@ impl Store {
             }
             None => (Vault::create(unlock)?, WalletData::default(), false),
         };
-        let store = Self { file: Some(WalletFile { path: path.to_path_buf(), vault, key_store }), migrated, data };
+        let store = Self {
+            file: Some(WalletFile { path: path.to_path_buf(), vault, key_store }),
+            migrated,
+            backup_state: Default::default(),
+            data,
+        };
         if migrated {
             store.save()?;
             tracing::warn!(path = %path.display(), "encrypted a plaintext wallet; copies of the old file (backups) still hold its keys");
@@ -318,25 +329,53 @@ impl Store {
         Ok(store)
     }
 
+    /// A new wallet file at `path` holding `data`, with a new key reachable through `unlock` (a restored backup).
+    pub fn create(path: &Path, unlock: &Unlock, data: WalletData) -> Result<Self> {
+        let key_store = match unlock {
+            Unlock::KeyStore(store) => Some(store.clone()),
+            Unlock::Passphrase(_) => None,
+        };
+        let store = Self {
+            file: Some(WalletFile { path: path.to_path_buf(), vault: Vault::create(unlock)?, key_store }),
+            migrated: false,
+            backup_state: Default::default(),
+            data,
+        };
+        store.save()?;
+        Ok(store)
+    }
+
+    /// Writes the wallet file, then the backup in the backup folder, if there is one. A backup that can't be written
+    /// (a missing drive, say) doesn't fail the save: [`Store::backup_error`] says why.
     pub fn save(&self) -> Result<()> {
-        let Some(file) = &self.file else { return Ok(()) };
-        let json = zeroize::Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| AgentError::Storage(e.to_string()))?);
-        let sealed = file.vault.seal(&json)?;
-        let tmp = file.path.with_extension("tmp");
-        {
-            let mut options = std::fs::OpenOptions::new();
-            options.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            let mut out = options.open(&tmp)?;
-            out.write_all(&sealed)?;
-            out.sync_all()?;
+        if let Some(file) = &self.file {
+            let json = zeroize::Zeroizing::new(serde_json::to_vec(&self.data).map_err(|e| AgentError::Storage(e.to_string()))?);
+            write_private(&file.path, &file.vault.seal(&json)?)?;
         }
-        std::fs::rename(tmp, &file.path)?;
+        if let Some(settings) = &self.data.backup {
+            if let Some(folder) = &settings.folder {
+                let written = settings.seal(&self.data).and_then(|sealed| write_private(&folder.join(settings.file_name()), &sealed));
+                let mut state = self.backup_state.lock().unwrap();
+                match written {
+                    Ok(()) => *state = (Some(owt_didcomm::message::now_seconds()), None),
+                    Err(error) => {
+                        tracing::warn!(%error, folder = %folder.display(), "could not write the backup");
+                        state.1 = Some(error.to_string());
+                    }
+                }
+            }
+        }
         Ok(())
+    }
+
+    /// When this run of the wallet last wrote the backup folder.
+    pub fn last_backup_at(&self) -> Option<u64> {
+        self.backup_state.lock().unwrap().0
+    }
+
+    /// Why the last write to the backup folder failed, if it did.
+    pub fn backup_error(&self) -> Option<String> {
+        self.backup_state.lock().unwrap().1.clone()
     }
 
     /// Whether opening encrypted a plaintext wallet from an earlier version.
@@ -428,6 +467,27 @@ impl Store {
             })
             .unwrap_or_else(|| did.to_string())
     }
+}
+
+/// Writes `bytes` to `path` readable by its owner only, through a temporary file, so a crash leaves the old file.
+pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut out = options.open(&tmp)?;
+        out.write_all(bytes)?;
+        out.sync_all()?;
+    }
+    std::fs::rename(tmp, path)?;
+    Ok(())
 }
 
 impl DidResolver for Store {
