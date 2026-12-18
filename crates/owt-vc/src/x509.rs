@@ -19,6 +19,8 @@ use crate::error::{malformed, Error, Result};
 
 const EC_PUBLIC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
 const PRIME256V1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+const SECP384R1: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.132.0.34");
+const ECDSA_WITH_SHA384: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.3");
 const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
 const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.4.3.2");
 const SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
@@ -104,18 +106,25 @@ impl Certificate {
         self.validity().1
     }
 
+    /// Its key, if it is one a DID can hold too (P-256 or Ed25519).
     pub fn public_key(&self) -> Result<PublicKey> {
+        match self.key()? {
+            CertificateKey::Key(key) => Ok(key),
+            CertificateKey::P384(_) => Err(Error::Unsupported("a P-384 certificate key here".into())),
+        }
+    }
+
+    /// Its key, for checking signatures: P-256, P-384 or Ed25519.
+    pub fn key(&self) -> Result<CertificateKey> {
         let spki = &self.cert.tbs_certificate.subject_public_key_info;
         let bits = spki.subject_public_key.as_bytes().ok_or_else(|| malformed("certificate key"))?;
         match spki.algorithm.oid {
-            EC_PUBLIC_KEY => {
-                let curve = spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<ObjectIdentifier>().ok());
-                if curve != Some(PRIME256V1) {
-                    return Err(Error::Unsupported("a certificate EC key on a curve other than P-256".into()));
-                }
-                Ok(PublicKey::p256_from_sec1(bits)?)
-            }
-            ED25519 => Ok(PublicKey::Ed25519(bits.try_into().map_err(|_| malformed("Ed25519 certificate key"))?)),
+            EC_PUBLIC_KEY => match spki.algorithm.parameters.as_ref().and_then(|p| p.decode_as::<ObjectIdentifier>().ok()) {
+                Some(PRIME256V1) => Ok(CertificateKey::Key(PublicKey::p256_from_sec1(bits)?)),
+                Some(SECP384R1) => Ok(CertificateKey::P384(p384::ecdsa::VerifyingKey::from_sec1_bytes(bits).map_err(|_| malformed("P-384 certificate key"))?)),
+                _ => Err(Error::Unsupported("a certificate EC key on a curve other than P-256 or P-384".into())),
+            },
+            ED25519 => Ok(CertificateKey::Key(PublicKey::Ed25519(bits.try_into().map_err(|_| malformed("Ed25519 certificate key"))?))),
             other => Err(Error::Unsupported(format!("certificate key algorithm {other}"))),
         }
     }
@@ -193,16 +202,48 @@ impl Certificate {
         }
         let tbs = self.cert.tbs_certificate.to_der().map_err(|e| malformed(format!("certificate: {e}")))?;
         let signature = self.cert.signature.as_bytes().ok_or_else(|| malformed("certificate signature"))?;
-        let key = issuer.public_key()?;
+        let key = issuer.key()?;
         match (self.cert.signature_algorithm.oid, &key) {
-            (ECDSA_WITH_SHA256, PublicKey::P256(_)) => {
+            (ECDSA_WITH_SHA256, CertificateKey::Key(PublicKey::P256(_))) => {
                 let raw = p256::ecdsa::Signature::from_der(signature).map_err(|_| malformed("ECDSA certificate signature"))?;
-                key.verify("ES256", &tbs, &raw.to_bytes())?;
+                key.verify("ES256", &tbs, &raw.to_bytes())
             }
-            (ED25519, PublicKey::Ed25519(_)) => key.verify("EdDSA", &tbs, signature)?,
-            (alg, key) => return Err(Error::Unsupported(format!("certificate signature {alg} with a {} key", key.crv()))),
+            (ECDSA_WITH_SHA384, CertificateKey::P384(_)) => {
+                let raw = p384::ecdsa::Signature::from_der(signature).map_err(|_| malformed("ECDSA certificate signature"))?;
+                key.verify("ES384", &tbs, &raw.to_bytes())
+            }
+            (ED25519, CertificateKey::Key(PublicKey::Ed25519(_))) => key.verify("EdDSA", &tbs, signature),
+            (alg, _) => Err(Error::Unsupported(format!("certificate signature {alg} with a {} key", key.crv()))),
         }
-        Ok(())
+    }
+}
+
+/// A certificate's key: one a DID can hold, or P-384 (which only X.509 certificates bring here).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CertificateKey {
+    Key(PublicKey),
+    P384(p384::ecdsa::VerifyingKey),
+}
+
+impl CertificateKey {
+    pub fn crv(&self) -> &'static str {
+        match self {
+            CertificateKey::Key(key) => key.crv(),
+            CertificateKey::P384(_) => "P-384",
+        }
+    }
+
+    /// Check a JOSE-style signature (`alg` ES256, ES384 or EdDSA; ECDSA as r‖s).
+    pub fn verify(&self, alg: &str, message: &[u8], signature: &[u8]) -> Result<()> {
+        match (alg, self) {
+            ("ES384", CertificateKey::P384(key)) => {
+                use p384::ecdsa::signature::Verifier as _;
+                let signature = p384::ecdsa::Signature::from_slice(signature).map_err(|_| invalid("not an ES384 signature"))?;
+                key.verify(message, &signature).map_err(|_| invalid("invalid ES384 signature"))
+            }
+            (alg, CertificateKey::Key(key)) => Ok(key.verify(alg, message, signature)?),
+            (alg, key) => Err(Error::Unsupported(format!("alg {alg} with a {} key", key.crv()))),
+        }
     }
 }
 

@@ -14,6 +14,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 
+/// The mobile driving licence document type.
+pub const MDL_DOCTYPE: &str = "org.iso.18013.5.1.mDL";
+/// id-mdl-kp-mdlDS: the key purpose of an mDL document signer certificate (ISO 18013-5 B.1.4).
+pub const MDL_DOCUMENT_SIGNER: &str = "1.0.18013.5.1.2";
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifiedMdoc {
     pub compact: String,
@@ -101,6 +106,28 @@ fn claim(c: &C) -> Result<Value> {
         _ => return Err(bad()),
     })
 }
+/// The device key of an MSO (a COSE_Key, no private part): EC2 P-256 or OKP Ed25519.
+fn device_key(cose: &C) -> Result<PublicKey> {
+    if get(cose, -4).is_ok() {
+        return Err(invalid("the mdoc's device key has a private part"));
+    }
+    let bytes = |label: i64| get(cose, label).and_then(|v| v.as_bytes().ok_or_else(bad));
+    match (uint(get(cose, 1)?)?, uint(get(cose, -1)?)?) {
+        // EC2, P-256: x and y, 32 bytes each
+        (2, 1) => {
+            let (x, y) = (bytes(-2)?, bytes(-3)?);
+            if x.len() != 32 || y.len() != 32 {
+                return Err(bad());
+            }
+            let point = [&[4u8][..], x, y].concat();
+            Ok(PublicKey::p256_from_sec1(&point).map_err(|_| invalid("the mdoc's device key is not a P-256 point"))?)
+        }
+        // OKP, Ed25519
+        (1, 6) => Ok(PublicKey::Ed25519(bytes(-2)?.as_slice().try_into().map_err(|_| bad())?)),
+        (kty, crv) => Err(crate::error::Error::Unsupported(format!("an mdoc device key of COSE key type {kty}, curve {crv}"))),
+    }
+}
+
 fn obj<const N: usize>(items: [(&str, C); N]) -> C {
     C::Map(items.into_iter().map(|(k, v)| (k.into(), v)).collect())
 }
@@ -161,7 +188,8 @@ impl VerifiedMdoc {
             return Err(bad());
         };
         let protected = decode(headers)?;
-        if get(&protected, 1)? != &C::from(-7)
+        // The algorithm (ES256, ES384 or EdDSA: Sign1 refuses others) is protected; no critical headers
+        if get(&protected, 1).is_err()
             || get(&protected, 2).is_ok()
             || map(unprotected)?
                 .iter()
@@ -172,11 +200,15 @@ impl VerifiedMdoc {
         let sign = Sign1::parse(&encode(auth))?;
         let leaf = sign.x5chain.first().ok_or_else(bad)?;
         verify_chain(&sign.x5chain, anchors, now)?;
-        let eku = leaf.extended_key_usages();
-        if leaf.is_ca() || !leaf.may_sign() || !eku.iter().any(|s| s == "1.0.18013.5.1.2") {
-            return Err(invalid("invalid mdoc signing certificate"));
+        // ISO 18013-5 asks for the mDL document signer key purpose on mDL certificates; other document types (PID,
+        // for one) are signed under their own schemes' certificate profiles
+        if leaf.is_ca() || !leaf.may_sign() {
+            return Err(invalid(format!("the certificate of {} may not sign documents", leaf.subject())));
         }
-        sign.verify(&leaf.public_key()?)
+        if expected == MDL_DOCTYPE && !leaf.extended_key_usages().iter().any(|s| s == MDL_DOCUMENT_SIGNER) {
+            return Err(invalid(format!("the certificate of {} is not an mDL document signer certificate", leaf.subject())));
+        }
+        sign.verify_certificate(leaf)
             .map_err(|_| invalid("invalid mdoc signature"))?;
         let mso = inner(&decode(payload)?)?;
         if text(get(&mso, "version")?)? != "1.0"
@@ -192,18 +224,8 @@ impl VerifiedMdoc {
             return Err(invalid("mdoc outside validity period"));
         }
         let device = get(get(&mso, "deviceKeyInfo")?, "deviceKey")?;
-        let jwk = key.to_jwk();
-        if uint(get(device, 1)?)? != 2
-            || uint(get(device, -1)?)? != 1
-            || jwk["crv"] != "P-256"
-            || get(device, -4).is_ok()
-        {
-            return Err(bad());
-        }
-        for (label, name) in [(-2, "x"), (-3, "y")] {
-            if jwk[name] != b64url_encode(get(device, label)?.as_bytes().ok_or_else(bad)?) {
-                return Err(invalid("mdoc bound to another device"));
-            }
+        if device_key(device)? != *key {
+            return Err(invalid("mdoc bound to another device"));
         }
         let claims = verified_claims(&issued, &mso)?;
         let status = if let Ok(s) = get(&mso, "status") {
@@ -281,7 +303,12 @@ impl VerifiedMdoc {
             self.doc_type.clone().into(),
             empty.clone(),
         ]));
-        let protected = C::Bytes(encode(&C::Map(vec![(1.into(), (-7).into())])));
+        let alg = match key.alg() {
+            "ES256" => -7,
+            "EdDSA" => -8,
+            other => return Err(crate::error::Error::Unsupported(format!("an mdoc device key for {other}"))),
+        };
+        let protected = C::Bytes(encode(&C::Map(vec![(1.into(), alg.into())])));
         let structure = C::Array(vec![
             "Signature1".into(),
             protected.clone(),
@@ -314,6 +341,199 @@ impl VerifiedMdoc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    // Test signers (tests/x509/mdoc, made with OpenSSL 3): under a P-256 CA an mDL document signer (id-mdl-kp-mdlDS),
+    // a signer without that purpose (as other document types' signers are) and an Ed25519 signer; under a P-384 CA
+    // a P-384 signer
+    const NOW: u64 = 1_800_000_000;
+    const NS: &str = "org.iso.18013.5.1";
+
+    fn fixture(name: &str) -> String {
+        std::fs::read_to_string(format!("{}/tests/x509/mdoc/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+    fn cert(name: &str) -> Certificate {
+        Certificate::parse(&fixture(&format!("{name}.pem"))).unwrap()
+    }
+    fn secret(name: &str, len: usize) -> Vec<u8> {
+        let keys = fixture("keys.txt");
+        let hex = keys.lines().find_map(|l| l.strip_prefix(&format!("{name} "))).unwrap();
+        let hex = &hex[hex.len() - 2 * len..];
+        (0..len).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect()
+    }
+    /// (COSE alg, signature) by a test signer
+    fn issuer_sign(name: &str, message: &[u8]) -> (i64, Vec<u8>) {
+        match name {
+            "p384" => {
+                use p384::ecdsa::signature::Signer as _;
+                let key = p384::ecdsa::SigningKey::from_slice(&secret(name, 48)).unwrap();
+                let signature: p384::ecdsa::Signature = key.sign(message);
+                (-35, signature.to_bytes().to_vec())
+            }
+            "ed25519" => {
+                use ed25519_dalek::Signer as _;
+                let key = ed25519_dalek::SigningKey::from_bytes(&secret(name, 32).try_into().unwrap());
+                (-8, key.sign(message).to_bytes().to_vec())
+            }
+            _ => {
+                use p256::ecdsa::signature::Signer as _;
+                let key = p256::ecdsa::SigningKey::from_slice(&secret(name, 32)).unwrap();
+                let signature: p256::ecdsa::Signature = key.sign(message);
+                (-7, signature.to_bytes().to_vec())
+            }
+        }
+    }
+    fn cose_key(key: &PublicKey) -> C {
+        let int = |i: i64| C::from(i);
+        match key {
+            PublicKey::P256(compressed) => {
+                use p256::elliptic_curve::sec1::ToEncodedPoint;
+                let point = p256::PublicKey::from_sec1_bytes(compressed).unwrap().to_encoded_point(false);
+                C::Map(vec![(int(1), int(2)), (int(-1), int(1)), (int(-2), C::Bytes(point.x().unwrap().to_vec())), (int(-3), C::Bytes(point.y().unwrap().to_vec()))])
+            }
+            PublicKey::Ed25519(x) => C::Map(vec![(int(1), int(1)), (int(-1), int(6)), (int(-2), C::Bytes(x.to_vec()))]),
+            _ => unreachable!(),
+        }
+    }
+    fn tdate(s: &str) -> C {
+        C::Tag(0, Box::new(s.into()))
+    }
+
+    struct Issue<'a> {
+        signer: &'a str,
+        chain: &'a [&'a str],
+        doc_type: &'a str,
+        until: &'a str,
+        tamper: bool,
+    }
+    impl Default for Issue<'_> {
+        fn default() -> Self {
+            Issue { signer: "pid", chain: &["pid"], doc_type: "eu.europa.ec.eudi.pid.1", until: "2027-12-31T00:00:00Z", tamper: false }
+        }
+    }
+    impl Issue<'_> {
+        fn to(&self, device: &PublicKey) -> String {
+            let elements = [("given_name", C::from("Ann")), ("family_name", C::from("Hidden")), ("age_over_18", C::Bool(true))];
+            let items: Vec<C> = elements
+                .iter()
+                .enumerate()
+                .map(|(id, (name, value))| {
+                    tagged(obj([("digestID", (id as u64).into()), ("random", C::Bytes(vec![id as u8; 16])), ("elementIdentifier", (*name).into()), ("elementValue", value.clone())]))
+                })
+                .collect();
+            let digests = items.iter().enumerate().map(|(id, item)| ((id as u64).into(), C::Bytes(Sha256::digest(encode(item)).to_vec()))).collect();
+            let mso = obj([
+                ("version", "1.0".into()),
+                ("digestAlgorithm", "SHA-256".into()),
+                ("valueDigests", obj([(NS, C::Map(digests))])),
+                ("deviceKeyInfo", obj([("deviceKey", cose_key(device))])),
+                ("docType", self.doc_type.into()),
+                ("validityInfo", obj([("signed", tdate("2026-12-31T00:00:00Z")), ("validFrom", tdate("2026-12-31T00:00:00Z")), ("validUntil", tdate(self.until))])),
+            ]);
+            let payload = encode(&tagged(mso));
+            let (alg, _) = issuer_sign(self.signer, b"");
+            let protected = encode(&C::Map(vec![(1.into(), alg.into())]));
+            let to_sign = encode(&C::Array(vec!["Signature1".into(), C::Bytes(protected.clone()), C::Bytes(vec![]), C::Bytes(payload.clone())]));
+            let (_, signature) = issuer_sign(self.signer, &to_sign);
+            let x5chain = match self.chain {
+                [one] => C::Bytes(cert(one).der().to_vec()),
+                many => C::Array(many.iter().map(|c| C::Bytes(cert(c).der().to_vec())).collect()),
+            };
+            let auth = C::Array(vec![C::Bytes(protected), C::Map(vec![(33.into(), x5chain)]), C::Bytes(payload), C::Bytes(signature)]);
+            let mut items = items;
+            if self.tamper {
+                items[0] = tagged(obj([("digestID", 0.into()), ("random", C::Bytes(vec![0; 16])), ("elementIdentifier", "given_name".into()), ("elementValue", "Eve".into())]));
+            }
+            b64url_encode(encode(&obj([("nameSpaces", obj([(NS, C::Array(items))])), ("issuerAuth", auth)])))
+        }
+    }
+
+    fn holder_p256() -> SigningKey {
+        owt_didcomm::P256KeyPair::generate().into()
+    }
+
+    #[test]
+    fn document_signer_key_purpose_is_asked_of_mdls_only() {
+        let holder = holder_p256();
+        let anchors = [cert("ca")];
+        let pid = Issue::default();
+        let doc = VerifiedMdoc::verify(&pid.to(&holder.public()), pid.doc_type, &holder.public(), &anchors, NOW).unwrap();
+        assert_eq!(doc.claims[NS]["given_name"], "Ann");
+        assert_eq!(doc.issuer_x5c, vec![cert("pid").to_base64()]);
+        // An mDL needs a document signer certificate
+        let mdl = Issue { doc_type: MDL_DOCTYPE, ..Issue::default() };
+        let refused = VerifiedMdoc::verify(&mdl.to(&holder.public()), MDL_DOCTYPE, &holder.public(), &anchors, NOW).unwrap_err();
+        assert!(refused.to_string().contains("mDL document signer"), "{refused}");
+        let mdl = Issue { signer: "mdl", chain: &["mdl"], doc_type: MDL_DOCTYPE, ..Issue::default() };
+        assert!(VerifiedMdoc::verify(&mdl.to(&holder.public()), MDL_DOCTYPE, &holder.public(), &anchors, NOW).is_ok());
+    }
+
+    #[test]
+    fn issuer_algorithms_and_device_keys() {
+        for holder in [holder_p256(), SigningKey::from(owt_didcomm::Ed25519KeyPair::generate())] {
+            let device = holder.public();
+            // ES256, EdDSA (an Ed25519 signer under the P-256 CA) and ES384 (a P-384 chain)
+            for (issue, anchor) in [
+                (Issue::default(), "ca"),
+                (Issue { signer: "ed25519", chain: &["ed25519"], ..Issue::default() }, "ca"),
+                (Issue { signer: "p384", chain: &["p384", "p384-ca"], ..Issue::default() }, "p384-ca"),
+            ] {
+                let compact = issue.to(&device);
+                let doc = VerifiedMdoc::verify(&compact, issue.doc_type, &device, &[cert(anchor)], NOW);
+                assert!(doc.is_ok(), "{} for a {} device: {:?}", issue.signer, device.crv(), doc.err());
+            }
+        }
+        // Bound to another device
+        let (holder, other) = (holder_p256(), holder_p256());
+        let compact = Issue::default().to(&other.public());
+        assert!(VerifiedMdoc::verify(&compact, "eu.europa.ec.eudi.pid.1", &holder.public(), &[cert("ca")], NOW).is_err());
+    }
+
+    #[test]
+    fn refusals() {
+        let holder = holder_p256();
+        let device = holder.public();
+        let check = |issue: Issue, anchors: &[Certificate]| VerifiedMdoc::verify(&issue.to(&device), "eu.europa.ec.eudi.pid.1", &device, anchors, NOW);
+        let ca = [cert("ca")];
+        assert!(check(Issue { tamper: true, ..Issue::default() }, &ca).unwrap_err().to_string().contains("digest"));
+        assert!(check(Issue { until: "2027-01-01T00:00:00Z", ..Issue::default() }, &ca).is_err(), "expired");
+        assert!(check(Issue::default(), &[cert("p384-ca")]).is_err(), "untrusted");
+        assert!(check(Issue { doc_type: "org.example.other", ..Issue::default() }, &ca).is_err(), "another doctype");
+        // A P-384 signer's certificate presented with the P-256 signer's signature
+        assert!(check(Issue { signer: "pid", chain: &["p384", "p384-ca"], ..Issue::default() }, &[cert("p384-ca")]).is_err());
+    }
+
+    #[test]
+    fn presentations_disclose_the_chosen_elements_and_sign_the_transcript() {
+        for holder in [holder_p256(), SigningKey::from(owt_didcomm::Ed25519KeyPair::generate())] {
+            let issue = Issue::default();
+            let doc = VerifiedMdoc::verify(&issue.to(&holder.public()), issue.doc_type, &holder.public(), &[cert("ca")], NOW).unwrap();
+            let chosen = vec![vec![Key(NS.into()), Key("age_over_18".into())]];
+            let response = doc.present(&holder, &chosen, "x509_san_dns:verifier.example", "n-0S6", "https://verifier.example/post", None).unwrap();
+            let response = decode(&b64url_decode(&response).unwrap()).unwrap();
+            let document = &get(&response, "documents").unwrap().as_array().unwrap()[0];
+
+            // The issuer's part: only the chosen element, still matching the issuer's digests
+            let issuer_signed = get(document, "issuerSigned").unwrap();
+            let shown = VerifiedMdoc::verify(&b64url_encode(encode(issuer_signed)), issue.doc_type, &holder.public(), &[cert("ca")], NOW).unwrap();
+            assert_eq!(shown.claims, json!({ NS: { "age_over_18": true } }).as_object().unwrap().clone());
+
+            // The device's signature: over DeviceAuthentication with the OpenID4VP handover
+            let info = C::Array(vec!["x509_san_dns:verifier.example".into(), "n-0S6".into(), C::Null, "https://verifier.example/post".into()]);
+            let transcript = C::Array(vec![C::Null, C::Null, C::Array(vec!["OpenID4VPHandover".into(), C::Bytes(Sha256::digest(encode(&info)).to_vec())])]);
+            let authentication = tagged(C::Array(vec!["DeviceAuthentication".into(), transcript, issue.doc_type.into(), tagged(C::Map(vec![]))]));
+            let signature = get(get(get(document, "deviceSigned").unwrap(), "deviceAuth").unwrap(), "deviceSignature").unwrap();
+            let [C::Bytes(protected), _, C::Null, C::Bytes(signature)] = signature.as_array().unwrap().as_slice() else { panic!("a detached COSE_Sign1") };
+            let alg = match get(&decode(protected).unwrap(), 1).unwrap().as_integer().map(i128::from) {
+                Some(-7) => "ES256",
+                Some(-8) => "EdDSA",
+                other => panic!("device alg {other:?}"),
+            };
+            assert_eq!(alg, holder.alg());
+            let signed = encode(&C::Array(vec!["Signature1".into(), C::Bytes(protected.clone()), C::Bytes(vec![]), C::Bytes(encode(&authentication))]));
+            holder.public().verify(alg, &signed, signature).unwrap();
+        }
+    }
 
     #[test]
     fn signed_item_digest_covers_value_and_encoding() {

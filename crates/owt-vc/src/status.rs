@@ -429,6 +429,7 @@ pub(crate) mod cose {
             let unprotected_map = unprotected.as_map().cloned().unwrap_or_default();
             let alg = match label(&protected_map, ALG).and_then(Cbor::as_integer).map(i128::from) {
                 Some(-7) | Some(-9) => "ES256",
+                Some(-35) | Some(-51) => "ES384",
                 Some(-8) | Some(-19) => "EdDSA",
                 Some(other) => return Err(Error::Unsupported(format!("COSE algorithm {other}"))),
                 None => return Err(malformed("the COSE_Sign1 names no algorithm")),
@@ -456,6 +457,11 @@ pub(crate) mod cose {
                 signature: signature.as_bytes().ok_or_else(|| malformed("COSE signature"))?.clone(),
                 payload: decode(&payload_bytes)?,
             })
+        }
+
+        /// Check the signature with a certificate's key.
+        pub fn verify_certificate(&self, certificate: &Certificate) -> Result<()> {
+            certificate.key()?.verify(self.alg, &self.signed, &self.signature).map_err(|_| invalid("the signature doesn't verify"))
         }
 
         pub fn verify(&self, key: &PublicKey) -> Result<()> {

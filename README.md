@@ -58,9 +58,10 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
 
 - OpenID4VC, as wallet, against Credo's OpenID4VC issuer and verifier (`@credo-ts/openid4vc`, OpenID4VCI 1.0 and
   OpenID4VP 1.0):
-  - ISO mdoc (`mso_mdoc`) holder support for ES256, P-256 device keys and SHA-256 item digests. Add the issuer CA
-    under Trusted issuers. The wallet checks the document signer certificate and its mDL signing EKU, the signed
-    validity interval, device key and item digests. DCQL requests need a matching `doctype_value` and explicit
+  - ISO mdoc (`mso_mdoc`) as holder: documents signed with ES256, ES384 or EdDSA, P-256 (preferred) or Ed25519
+    device keys, SHA-256 item digests. Add the issuer CA under Trusted issuers. The wallet checks the document
+    signer certificate (and, for an mDL, its mDL document signer key purpose), the signed validity interval, device
+    key and item digests. DCQL requests need a matching `doctype_value` and explicit
     namespace and element paths. The device signs the OpenID4VP transcript for direct_post or direct_post.jwt.
     A referenced token status list must confirm valid status before sharing, subject to the list cache.
     Run `OWT_REQUIRE_INTEROP=1 cargo test -p owt-agent --test credo_interop mdoc_openid` with the Credo peer installed.

@@ -1629,6 +1629,40 @@ async fn x509_issuer_status_lists() {
     }
 }
 
+/// mdocs signed with P-384 (ES384) and Ed25519 (EdDSA) document signer certificates, and an mdoc bound to an
+/// Ed25519 device key (an issuer that takes only EdDSA proofs): received, and presented to Credo.
+#[tokio::test]
+async fn mdoc_algorithms() {
+    use owt_agent::oid4vp::TrustUse;
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+    let root = credo.call("GET", "/x509/issuer-root", json!({})).await;
+    agent.trust_certificate_for(root["root"].as_str().unwrap(), &[TrustUse::Issuers]).unwrap();
+    let pid = "eu.europa.ec.eudi.pid.1";
+    let cases = [
+        ("P-384", json!(["ES256"])),
+        ("Ed25519", json!(["ES256"])),
+        ("Ed25519", json!(["EdDSA"])),
+    ];
+    for (signer, proof_algs) in cases {
+        let doctype = format!("{pid}.{}.{}", signer.to_lowercase(), proof_algs[0].as_str().unwrap().to_lowercase());
+        let created = credo
+            .call("POST", "/oid4vci/offer", json!({ "doctype": doctype, "mdocSigner": signer, "proofAlgs": proof_algs, "claims": { (pid): { "age_over_18": true, "family_name": "Hidden" } } }))
+            .await;
+        let received = agent.receive_openid_offer(created["offer"].as_str().unwrap()).await.unwrap();
+        agent.accept_openid_offer(&received.id, None).await.unwrap_or_else(|e| panic!("{signer} signer, {proof_algs} device: {e}"));
+        let credential = credential_received(&mut events).await;
+        assert_eq!(credential.claims[pid]["age_over_18"], true);
+        let query = json!({ "credentials": [{ "id": "pid", "format": "mso_mdoc", "meta": { "doctype_value": doctype }, "claims": [{ "path": [pid, "age_over_18"], "intent_to_retain": false }] }] });
+        let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": query })).await;
+        let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+        agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+        let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+        assert_eq!(session["state"], "ResponseVerified", "{signer} signer, {proof_algs} device: {session}");
+        assert_eq!(session["dcql"]["presentations"]["pid"][0]["claims"], json!({ (&doctype): { (pid): { "age_over_18": true } } }));
+    }
+}
+
 /// A JSON-LD credential with a Bitstring Status List entry: the list is a credential the issuer signs (Credo
 /// signs it). Revoked, it isn't offered for a Presentation Exchange request. (Credo 0.8 alpha refuses to verify any
 /// JSON-LD credential with a credentialStatus, so the wallet declines rather than answers here.)

@@ -524,7 +524,7 @@ enum Signer {
 /// What this wallet supports, for a verifier that asks (`request_uri_method=post`).
 fn wallet_metadata() -> Value {
     json!({
-        "vp_formats_supported": { "mso_mdoc": { "issuerauth_alg_values": [-7], "deviceauth_alg_values": [-7] }, "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "ES256"], "kb-jwt_alg_values": ["EdDSA", "ES256"] } },
+        "vp_formats_supported": { "mso_mdoc": { "issuerauth_alg_values": [-7, -35, -8], "deviceauth_alg_values": [-7, -8] }, "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "ES256"], "kb-jwt_alg_values": ["EdDSA", "ES256"] } },
         "client_id_prefixes_supported": ["decentralized_identifier", "x509_san_dns", "x509_hash", "redirect_uri"],
         "request_object_signing_alg_values_supported": ["EdDSA", "ES256"],
         "authorization_encryption_alg_values_supported": ["ECDH-ES"],

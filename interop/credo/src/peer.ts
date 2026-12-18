@@ -192,13 +192,15 @@ const agent = new Agent({
           const meta = (issuanceSession.issuanceMetadata ?? {}) as {
             issuerDidUrl: string
             x509?: boolean
+            mdocSigner?: 'P-384' | 'Ed25519'
             claims: Record<string, unknown>
             selectivelyDisclosable?: string[]
             status?: Record<string, unknown>
           }
           if (credentialConfiguration.format === 'mso_mdoc') {
             const status = meta.status?.status_list as { idx: number; uri: string } | undefined
-            const issuerCertificate = (await issuerCertificates()).mdoc
+            // The document signer: P-256 (an mDL signer), or a P-384 or Ed25519 one (without the mDL purpose)
+            const issuerCertificate = meta.mdocSigner ? await mdocSigner(meta.mdocSigner) : (await issuerCertificates()).mdoc
             return {
               type: 'credentials',
               format: 'mso_mdoc',
@@ -507,7 +509,7 @@ const routes: Record<string, Handler> = {
   // OpenID4VCI issuer: one SD-JWT VC configuration per vct, made on first use
   'POST /oid4vci/offer': async (body) => {
     const vct = String(body.doctype ?? body.vct ?? 'https://example.org/Membership')
-    const proofAlgs = (body.proofAlgs as string[] | undefined) ?? ['EdDSA', 'ES256']
+    const proofAlgs = (body.proofAlgs as string[] | undefined) ?? (body.doctype ? ['ES256'] : ['EdDSA', 'ES256'])
     const signIn = body.signIn === true
     const issuer = await openidIssuer(vct, proofAlgs, signIn, !!body.doctype)
     const didUrl = await issuerDidUrl(body.issuerKey === 'P-256' ? 'P-256' : 'Ed25519')
@@ -524,6 +526,7 @@ const routes: Record<string, Handler> = {
       issuanceMetadata: {
         issuerDidUrl: didUrl,
         x509: body.issuer === 'x509',
+        mdocSigner: body.mdocSigner,
         claims: body.claims ?? {},
         selectivelyDisclosable: body.selectivelyDisclosable,
         status: body.status,
@@ -654,7 +657,7 @@ async function openidIssuer(vct: string, proofAlgs: string[], signIn = false, md
       [configurationId(vct)]: mdoc ? {
         format: 'mso_mdoc',
         doctype: vct,
-        proof_types_supported: { jwt: { proof_signing_alg_values_supported: ['ES256'] } },
+        proof_types_supported: { jwt: { proof_signing_alg_values_supported: proofAlgs as never } },
         cryptographic_binding_methods_supported: ['cose_key'],
         scope: configurationId(vct),
       } as never : {
@@ -714,10 +717,12 @@ async function verifierCertificates() {
 // (id-kp-oauthStatusSigning) and one that isn't, all P-256
 type IssuerCertificates = { mdoc: X509Certificate; root: X509Certificate; issuer: X509Certificate; delegate: X509Certificate; undelegated: X509Certificate }
 let issuerCerts: IssuerCertificates | undefined
+let issuerRootKey: Kms.PublicJwk | undefined
 async function issuerCertificates(): Promise<IssuerCertificates> {
   if (issuerCerts) return issuerCerts
   const p256 = async () => Kms.PublicJwk.fromPublicJwk((await agent.kms.createKey({ type: { kty: 'EC', crv: 'P-256' } })).publicJwk)
   const rootKey = await p256()
+  issuerRootKey = rootKey
   const ca = { commonName: 'Credo test issuer CA', countryName: 'NL' }
   const root = await agent.x509.createCertificate({
     authorityKey: rootKey,
@@ -751,6 +756,26 @@ async function issuerCertificates(): Promise<IssuerCertificates> {
     undelegated: await leaf('Credo test other service', false),
   }
   return issuerCerts
+}
+// mdoc document signers with other key types, under the same CA
+const mdocSigners = new Map<string, X509Certificate>()
+async function mdocSigner(type: 'P-384' | 'Ed25519'): Promise<X509Certificate> {
+  const known = mdocSigners.get(type)
+  if (known) return known
+  await issuerCertificates()
+  const key = Kms.PublicJwk.fromPublicJwk(
+    (await agent.kms.createKey({ type: (type === 'Ed25519' ? { kty: 'OKP', crv: 'Ed25519' } : { kty: 'EC', crv: 'P-384' }) as never })).publicJwk,
+  )
+  const certificate = await agent.x509.createCertificate({
+    authorityKey: issuerRootKey!,
+    subjectPublicKey: key,
+    issuer: { commonName: 'Credo test issuer CA', countryName: 'NL' },
+    subject: { commonName: `Credo ${type} document signer`, countryName: 'NL' },
+    extensions: { keyUsage: { usages: [X509KeyUsage.DigitalSignature] } },
+  })
+  certificate.keyId = key.keyId
+  mdocSigners.set(type, certificate)
+  return certificate
 }
 async function listSigner(signer: ListSigner) {
   if (signer === 'did') return { signer: { method: 'did', didUrl: await issuerDidUrl() }, alg: 'EdDSA' }

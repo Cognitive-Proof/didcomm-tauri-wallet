@@ -384,8 +384,8 @@ async fn openid_request_preview(wallet: State<'_, Wallet>, id: String) -> CmdRes
 }
 
 #[tauri::command]
-async fn present_openid_request(wallet: State<'_, Wallet>, id: String, chosen: std::collections::BTreeMap<String, String>) -> CmdResult<Value> {
-    agent(&wallet).await?.accept_openid_request(&id, &chosen).await.map(|r| r.public()).map_err(err)
+async fn present_openid_request(wallet: State<'_, Wallet>, id: String, chosen: Option<std::collections::BTreeMap<String, String>>) -> CmdResult<Value> {
+    agent(&wallet).await?.accept_openid_request(&id, &chosen.unwrap_or_default()).await.map(|r| r.public()).map_err(err)
 }
 
 #[tauri::command]

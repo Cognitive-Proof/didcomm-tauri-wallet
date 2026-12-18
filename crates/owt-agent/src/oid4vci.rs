@@ -336,8 +336,8 @@ impl Agent {
             let mdoc = format == "mso_mdoc";
             let unsupported = if mdoc {
                 if config["doctype"].as_str().is_none_or(str::is_empty) || (!methods.is_empty() && !methods.iter().any(|m| m == "cose_key" || m == "jwk"))
-                    || (!algs.is_empty() && !algs.iter().any(|a| a == "ES256")) {
-                    Some("mdoc requires a doctype and P-256 device binding".to_string())
+                    || (!algs.is_empty() && pick_alg(&algs).is_none()) {
+                    Some("mdoc requires a doctype and a P-256 or Ed25519 device key".to_string())
                 } else { None }
             } else if !SD_JWT_FORMATS.contains(&format.as_str()) {
                 Some(format!("the {format} format is not supported yet"))
@@ -671,7 +671,12 @@ impl Agent {
         // The proof of possession: a fresh key (Ed25519 if the issuer takes it, else P-256), named by did:key when
         // the issuer takes it, else as a JWK
         let mdoc = offered.format == "mso_mdoc";
-        let key = new_key(if mdoc { "ES256" } else { pick_alg(algs).unwrap_or("EdDSA") });
+        // An mdoc's device key: P-256 (HAIP) if the issuer takes it, else Ed25519
+        let key = new_key(if mdoc {
+            if algs.is_empty() || algs.iter().any(|a| a == "ES256") { "ES256" } else { "EdDSA" }
+        } else {
+            pick_alg(algs).unwrap_or("EdDSA")
+        });
         let by_did = !mdoc && (methods.is_empty() || methods.iter().any(|m| m == "did:key"));
         let (kid, jwk) = if by_did { (Some(did_key_url(&key.public())), None) } else { (None, Some(key.public().to_jwk())) };
         let mut header = json!({ "typ": PROOF_TYP, "alg": key.alg() });

@@ -1,0 +1,8 @@
+[ca]
+basicConstraints=critical,CA:TRUE
+keyUsage=critical,keyCertSign,cRLSign
+[mdl]
+keyUsage=critical,digitalSignature
+extendedKeyUsage=1.0.18013.5.1.2
+[signer]
+keyUsage=critical,digitalSignature
