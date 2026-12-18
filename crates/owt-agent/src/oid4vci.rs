@@ -715,14 +715,16 @@ impl Agent {
         }
         check_bound(vc.cnf(), &holder)?;
 
-        let record = CredentialRecord {
+        let mut record = CredentialRecord {
             id: uuid::Uuid::new_v4().to_string(),
             connection_id: None,
             exchange_id: Some(offer.id.clone()),
             holder_key_id: Some(holder.id.clone()),
             credential: StoredCredential::SdJwt(vc),
             received_at: now_seconds(),
+            status: None,
         };
+        record.status = self.status_of(&record).await;
         {
             let mut store = self.store();
             store.data.holder_keys.push(holder);

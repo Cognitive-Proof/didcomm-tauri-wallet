@@ -148,6 +148,16 @@ pub struct CredentialRecord {
     pub holder_key_id: Option<String>,
     pub credential: StoredCredential,
     pub received_at: u64,
+    /// Its last status check, if it has a status (revocation, suspension).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<crate::status::CredentialStatus>,
+}
+
+impl CredentialRecord {
+    /// Whether it may be presented: not known to be revoked or suspended.
+    pub fn is_usable(&self) -> bool {
+        self.status.as_ref().is_none_or(crate::status::CredentialStatus::is_usable)
+    }
 }
 
 /// A held credential in either format. Untagged, so records saved before JSON-LD support still read.

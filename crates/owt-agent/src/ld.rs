@@ -100,7 +100,7 @@ pub(crate) fn ld_loader(store: &Store) -> StaticLoader {
 }
 
 fn ld_records(store: &Store) -> impl Iterator<Item = (&CredentialRecord, &VerifiedLdCredential)> {
-    store.data.credentials.iter().filter_map(|c| match &c.credential {
+    store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| match &c.credential {
         StoredCredential::JsonLd(vc) => Some((c, vc)),
         StoredCredential::SdJwt(_) => None,
     })
@@ -331,6 +331,7 @@ impl Agent {
             holder_key_id: exchange.holder_key_id.clone(),
             credential: StoredCredential::JsonLd(vc),
             received_at: now_seconds(),
+            status: None,
         };
         self.store_credential(connection_id, &exchange, record).await
     }

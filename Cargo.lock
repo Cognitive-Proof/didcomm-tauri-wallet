@@ -3068,6 +3068,7 @@ name = "owt-vc"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "owt-didcomm",
  "p256",
  "rand_core 0.6.4",

@@ -144,6 +144,8 @@ async function enter(status) {
   if (status.migrated) notify('This wallet was stored unencrypted by an earlier version. It is encrypted now; old backups still hold its keys.')
   await refreshAll()
   await takeLinks()
+  // Revocation: check the credentials that have a status, in the background
+  invoke('check_credential_statuses').then(refreshCredentials, () => {})
 }
 
 // ---- Tabs
@@ -666,6 +668,32 @@ async function refreshInbox() {
 
 // ---- Credentials
 
+// What the issuer's status list said at the last check
+function statusLine(c) {
+  if (!c.has_status) return null
+  const s = c.status
+  const checked = s ? ` · checked ${when(s.checked_at)}` : ''
+  const known = s?.status
+  const text = !s
+    ? 'Status not checked yet'
+    : known === 'revoked'
+      ? 'Revoked by its issuer: it is not offered to verifiers'
+      : known === 'suspended'
+        ? 'Suspended by its issuer: it is not offered to verifiers'
+        : known === 'valid'
+          ? 'Valid (not revoked)'
+          : known?.other
+            ? `Status ${known.other.value}${known.other.message ? `: ${known.other.message}` : ''}`
+            : 'Status unknown'
+  const bad = known === 'revoked' || known === 'suspended'
+  return el(
+    'div',
+    {},
+    el('div', { cls: bad ? 'warn' : 'small', text: `${text}${checked}` }),
+    s?.error ? el('div', { cls: 'muted small', text: `The last check failed: ${s.error}` }) : null,
+  )
+}
+
 async function refreshCredentials() {
   state.credentials = await invoke('credentials')
   $('credential-list').replaceChildren(
@@ -680,10 +708,17 @@ async function refreshCredentials() {
           el('div', { cls: 'muted small mono', text: `Issuer ${shortDid(c.issuer)}` }),
           scalarClaims(c.claims),
           el('div', { cls: 'muted small', text: `Received ${when(c.received_at)}` }),
+          statusLine(c),
           el(
             'div',
             { cls: 'actions' },
             button('As issued', async () => showDetail(c.credential_type, await invoke('credential_detail', { id: c.id }))),
+            c.has_status
+              ? button('Check status', async () => {
+                  await invoke('check_credential_status', { id: c.id })
+                  await refreshCredentials()
+                })
+              : null,
             button('Delete', async () => {
               if (!confirm(`Delete this ${c.credential_type}? It can't be presented again.`)) return
               await invoke('delete_credential', { id: c.id })
@@ -935,6 +970,12 @@ listen('agent-event', ({ payload: event }) => {
     case 'credential-received':
       notify(`New credential: ${event.credential.credential_type}`)
       break
+    case 'credential-status-changed': {
+      const s = event.credential.status?.status
+      if (s === 'revoked' || s === 'suspended') notify(`Your ${event.credential.credential_type} was ${s} by its issuer`, true)
+      else notify(`Your ${event.credential.credential_type} is valid again`)
+      break
+    }
     case 'proof-requested':
       notify(`Proof request from ${connectionName(event.exchange.connection_id)}`)
       break

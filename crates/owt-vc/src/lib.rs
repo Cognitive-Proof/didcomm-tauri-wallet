@@ -8,6 +8,7 @@
 //!   RDFC-1.0 canonical N-Quads from [`jsonld`]), and signed presentations of them.
 //! - [`pex`]: DIF Presentation Exchange: which stored credentials answer a presentation definition, and the
 //!   submission that says so.
+//! - [`status`]: revocation and suspension: Token Status List (SD-JWT VC) and Bitstring Status List (JSON-LD).
 //!
 //! No I/O: DIDs resolve through [`owt_didcomm::DidResolver`].
 
@@ -18,6 +19,7 @@ pub mod ldp;
 pub mod path;
 pub mod pex;
 pub mod sdjwt;
+pub mod status;
 pub mod time;
 pub mod w3c;
 pub mod x509;

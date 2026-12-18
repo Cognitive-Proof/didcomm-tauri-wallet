@@ -82,6 +82,18 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
     verifies it. Declining tells the verifier (`access_denied`) and shares nothing
   - Every URL must be https, except on the loopback interface, where the tests' issuer and verifier run
 
+- Revocation (credential status), checked when a credential arrives, when the app opens, and on request:
+  - SD-JWT VC: a Token Status List (`status.status_list`), a `statuslist+jwt` that Credo creates and updates, signed
+    by the credential's issuer DID; checked for its `sub`, signature and expiry, 1, 2, 4 or 8-bit statuses (valid,
+    revoked, suspended, the issuer's own). Credo's verifier also checks the status of what the wallet presents
+  - JSON-LD: a Bitstring Status List (or StatusList2021) entry in `credentialStatus`; the list is a credential that
+    Credo signs, verified like any other (Linked Data Proof, issuer, validity), for the entry's purpose
+    (revocation, suspension, message). Credo 0.8 alpha won't verify a JSON-LD credential with a `credentialStatus`
+    at all, so that part is tested on the wallet side only
+  - A credential known to be revoked or suspended isn't offered to verifiers (DCQL, Presentation Exchange,
+    OpenID4VP). A list that can't be fetched keeps the last known status and records why. Lists are cached as long as
+    the issuer says (`ttl`, `exp`), else five minutes
+
 Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over
 `crates/owt-vc/tests/jsonld_fixtures.json`, including the documents both must refuse.
 
@@ -134,6 +146,7 @@ OpenID4VC links go through `accept` too, and then wait in the same lists:
 > accept-offer 1f3a 493536   # with the transaction code, if the issuer sent one
 > accept-offer 2b07          # an offer that needs a sign-in: opens the issuer's page in the browser
 > trust verifier-ca.pem      # trust verifiers certified by this CA (trusted, untrust <sha256> to list and undo)
+> status                     # check whether credentials were revoked or suspended (or: status <cred>)
 > accept 'openid4vp://?client_id=…&request_uri=…'
 > preview 77c0
 > present 77c0               # or decline-proof 77c0
@@ -229,7 +242,7 @@ the Credo peer isn't installed.
   the mediator it names (kept as a retired mediator, still picked up from).
 - **More credential formats**: Data Integrity (`DataIntegrityProof` cryptosuites such as `eddsa-rdfc-2022`), BBS+
   selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc. Issuers naming themselves by X.509 (`x5c`) or did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists
-  (revocation) are not checked.
+  (revocation): Token Status Lists in CWT form (for mdoc) and lists signed with X.509 certificates are not read.
 - **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
   don't use them). Contexts outside Credo's bundled set are fetched once over https and kept in the wallet; a
   credential naming one we can't fetch is refused. Credo 0.8 alpha signs Ed25519Signature2020 only with DIDs

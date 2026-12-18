@@ -1476,3 +1476,136 @@ async fn openid4vci_sign_in() {
     assert_eq!(after.state, owt_agent::OpenIdOfferState::OfferReceived);
     assert!(after.error.is_some());
 }
+
+// --- Credential status (revocation) --------------------------------------------------------------------------------
+
+async fn status_changed(events: &mut broadcast::Receiver<AgentEvent>) -> owt_agent::CredentialSummary {
+    next_event(events, |e| match e {
+        AgentEvent::CredentialStatusChanged { credential } => Some(credential.clone()),
+        _ => None,
+    })
+    .await
+}
+
+/// An SD-JWT VC with a Token Status List entry (Credo's list, signed by the issuer): valid when issued, and Credo's
+/// verifier accepts it; revoked, it isn't offered to verifiers any more; suspended, then valid again.
+#[tokio::test]
+async fn token_status_list_revocation() {
+    use owt_vc::status::Status;
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events) = wallet().await;
+    let list = credo.call("POST", "/status-list", json!({ "bits": 2 })).await;
+    let status = json!({ "status_list": { "idx": 3, "uri": list["uri"] } });
+    let offer = credo
+        .call("POST", "/oid4vci/offer", json!({ "vct": VCT, "claims": { "given_name": "Ann", "age_over_18": true }, "status": status }))
+        .await;
+    let received = agent.receive_openid_offer(offer["offer"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_offer(&received.id, None).await.unwrap();
+    let credential = credential_received(&mut events).await;
+    assert!(credential.has_status);
+    let checked = credential.status.clone().expect("checked on arrival");
+    assert_eq!(checked.status, Some(Status::Valid), "{checked:?}");
+
+    // Valid: Credo's verifier checks the list too
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query() })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+    let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+    assert_eq!(session["state"], "ResponseVerified", "{session}");
+
+    // Revoked: seen on the next check (the cached list is forgotten here; it would expire on its own)
+    credo.call("POST", "/status-list/set", json!({ "id": list["id"], "index": 3, "status": 1 })).await;
+    assert_eq!(agent.check_credential_status(&credential.id).await.unwrap().unwrap().status, Some(Status::Valid), "cached");
+    agent.forget_status_lists();
+    let revoked = agent.check_credential_status(&credential.id).await.unwrap().unwrap();
+    assert_eq!(revoked.status, Some(Status::Revoked));
+    assert!(!revoked.is_usable());
+    assert_eq!(status_changed(&mut events).await.status.unwrap().status, Some(Status::Revoked));
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query() })).await;
+    let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    assert!(agent.openid_request_preview(&request.id, &Default::default()).is_err(), "a revoked credential isn't offered");
+
+    // Suspended, then valid again
+    credo.call("POST", "/status-list/set", json!({ "id": list["id"], "index": 3, "status": 2 })).await;
+    agent.forget_status_lists();
+    assert_eq!(agent.check_credential_statuses().await.unwrap(), 1);
+    assert_eq!(agent.credentials()[0].status.as_ref().unwrap().status, Some(Status::Suspended));
+    credo.call("POST", "/status-list/set", json!({ "id": list["id"], "index": 3, "status": 0 })).await;
+    agent.forget_status_lists();
+    assert_eq!(agent.check_credential_statuses().await.unwrap(), 0);
+    assert!(agent.openid_request_preview(&request.id, &Default::default()).is_ok());
+
+    // A list that can't be fetched: the last known status stays, and the error is kept
+    let other = credo.call("POST", "/oid4vci/offer", json!({ "vct": VCT, "claims": { "given_name": "Bo" }, "status": { "status_list": { "idx": 0, "uri": format!("{}-missing", list["uri"].as_str().unwrap()) } } })).await;
+    let received = agent.receive_openid_offer(other["offer"].as_str().unwrap()).await.unwrap();
+    agent.accept_openid_offer(&received.id, None).await.unwrap();
+    let unchecked = credential_received(&mut events).await;
+    let status = unchecked.status.unwrap();
+    assert_eq!(status.status, None);
+    assert!(status.error.as_deref().unwrap().contains("404"), "{status:?}");
+    assert!(status.is_usable(), "unknown is not revoked");
+}
+
+/// A JSON-LD credential with a Bitstring Status List entry: the list is a credential the issuer signs (Credo
+/// signs it). Revoked, it isn't offered for a Presentation Exchange request. (Credo 0.8 alpha refuses to verify any
+/// JSON-LD credential with a credentialStatus, so the wallet declines rather than answers here.)
+#[tokio::test]
+async fn bitstring_status_list_revocation() {
+    use owt_vc::status::Status;
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, mut events, _, credo_connection) = connected(&credo).await;
+    let issuer = issuer_did(&credo).await;
+    let list = credo.call("POST", "/bitstring-list", json!({ "issuer": issuer })).await;
+    let mut credential = ld_credential(&issuer);
+    credential["@context"].as_array_mut().unwrap().push(list["context"].clone());
+    credential["credentialStatus"] = json!({
+        "id": format!("{}#94", list["uri"].as_str().unwrap()),
+        "type": "BitstringStatusListEntry",
+        "statusPurpose": "revocation",
+        "statusListIndex": "94",
+        "statusListCredential": list["uri"],
+    });
+    credo
+        .call("POST", "/offer-ld-credential", json!({ "connectionId": credo_connection["id"], "credential": credential, "proofType": "Ed25519Signature2018" }))
+        .await;
+    let offer = next_event(&mut events, |e| match e {
+        AgentEvent::CredentialOffered { exchange } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    agent.accept_credential_offer(&offer.id).await.unwrap();
+    let received = credential_received(&mut events).await;
+    assert!(received.has_status);
+    let status = received.status.clone().unwrap();
+    assert_eq!(status.status, Some(Status::Valid), "{status:?}");
+    assert!(pex_request(&credo, &credo_connection, &mut events, &agent).await, "a valid credential answers");
+
+    // Another entry revoked: still valid; this one revoked: refused for presentations
+    credo.call("POST", "/bitstring-list/set", json!({ "id": list["id"], "index": 95 })).await;
+    agent.forget_status_lists();
+    assert_eq!(agent.check_credential_status(&received.id).await.unwrap().unwrap().status, Some(Status::Valid));
+    credo.call("POST", "/bitstring-list/set", json!({ "id": list["id"], "index": 94 })).await;
+    agent.forget_status_lists();
+    assert_eq!(agent.check_credential_status(&received.id).await.unwrap().unwrap().status, Some(Status::Revoked));
+    assert!(!pex_request(&credo, &credo_connection, &mut events, &agent).await, "a revoked credential isn't offered");
+}
+
+/// Ask for an IdentityCredential by Presentation Exchange: whether the wallet can answer (then decline).
+async fn pex_request(credo: &Credo, credo_connection: &Value, events: &mut broadcast::Receiver<AgentEvent>, agent: &Agent) -> bool {
+    credo
+        .call("POST", "/request-pex-proof", json!({
+            "connectionId": credo_connection["id"],
+            "presentationDefinition": { "id": "identity-check", "input_descriptors": [{
+                "id": "identity", "constraints": { "fields": [{ "path": ["$.type"], "filter": { "type": "array", "contains": { "const": "IdentityCredential" } } }] }
+            }] },
+            "domain": "credo.example"
+        }))
+        .await;
+    let (request, can_answer) = next_event(events, |e| match e {
+        AgentEvent::ProofRequested { exchange, can_answer } => Some((exchange.clone(), *can_answer)),
+        _ => None,
+    })
+    .await;
+    agent.decline_proof_request(&request.id, None).await.unwrap();
+    can_answer
+}

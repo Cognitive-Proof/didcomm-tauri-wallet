@@ -38,6 +38,7 @@ commands:
   delete <conn>                 forget a connection (its DID comes off the mediator's keylist)
   credentials                   list credentials held (SD-JWT VC and W3C JSON-LD)
   show <cred>                   a credential as issued (SD-JWT, or JSON-LD with its proof)
+  status [cred]                 check whether credentials were revoked or suspended (all that have a status)
   offers                        list credential offers and exchanges
   propose <conn> <file.json> [Ed25519Signature2020]
                                 ask for a JSON-LD credential (the file is the credential: issuer DID, @context,
@@ -273,8 +274,28 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         }
         "credentials" => {
             for c in agent.credentials() {
-                println!("{}  {:?}  {}  from {}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer));
+                println!("{}  {:?}  {}  from {}{}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c));
                 println!("          {}", serde_json::Value::Object(c.claims));
+            }
+        }
+        "status" => {
+            match rest.as_slice() {
+                [] => {
+                    let unusable = agent.check_credential_statuses().await?;
+                    for c in agent.credentials().into_iter().filter(|c| c.has_status) {
+                        println!("{}  {}{}", &c.id[..8], c.credential_type, status_text(&c));
+                    }
+                    println!("{unusable} revoked or suspended");
+                }
+                [id] => {
+                    let id = find_id("credential", agent.credentials().into_iter().map(|c| c.id), id)?;
+                    if agent.check_credential_status(&id).await?.is_none() {
+                        println!("this credential has no status: its issuer can't revoke it");
+                    }
+                    let c = agent.credentials().into_iter().find(|c| c.id == id).unwrap();
+                    println!("{}  {}{}", &c.id[..8], c.credential_type, status_text(&c));
+                }
+                _ => bail!("status [cred]"),
             }
         }
         "show" => {
@@ -527,6 +548,21 @@ async fn connect_mediator(agent: &Agent, url: &str) -> anyhow::Result<()> {
         println!("connection {connection} did not move: {error}");
     }
     Ok(())
+}
+
+/// A credential's last status check, for listings.
+fn status_text(c: &owt_agent::CredentialSummary) -> String {
+    use owt_vc::status::Status;
+    let Some(checked) = &c.status else { return String::new() };
+    let status = match &checked.status {
+        Some(Status::Valid) => "valid".to_string(),
+        Some(Status::Revoked) => "REVOKED".to_string(),
+        Some(Status::Suspended) => "SUSPENDED".to_string(),
+        Some(Status::Other { value, message }) => format!("status {value}{}", message.as_deref().map(|m| format!(" ({m})")).unwrap_or_default()),
+        None => "status unknown".to_string(),
+    };
+    let error = checked.error.as_deref().map(|e| format!(", last check failed: {e}")).unwrap_or_default();
+    format!("  [{status}{error}]")
 }
 
 fn print_openid_offer(offer: &owt_agent::OpenIdOffer) {

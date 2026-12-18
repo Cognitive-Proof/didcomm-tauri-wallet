@@ -63,6 +63,8 @@ pub enum AgentEvent {
     CredentialOffered { exchange: crate::store::CredentialExchange },
     CredentialExchangeUpdated { exchange: crate::store::CredentialExchange },
     CredentialReceived { credential: crate::credentials::CredentialSummary },
+    /// A held credential's status changed (it was revoked, suspended, or valid again).
+    CredentialStatusChanged { credential: crate::credentials::CredentialSummary },
     /// An OpenID4VCI offer came in or changed (as [`crate::oid4vci::OpenIdOffer::public`] shows it).
     OpenIdOfferUpdated { offer: Value },
     /// An OpenID4VP request came in or changed (as [`crate::oid4vp::OpenIdRequest::public`] shows it).
@@ -89,6 +91,8 @@ pub(crate) struct Inner {
     pending: Mutex<HashMap<String, oneshot::Sender<Message>>>,
     /// Whether a task is reopening live delivery.
     pub(crate) reconnecting: std::sync::atomic::AtomicBool,
+    /// Credential status lists fetched lately.
+    pub(crate) status_lists: crate::status::StatusListCache,
 }
 
 #[derive(Clone)]
@@ -191,6 +195,7 @@ impl Agent {
                 events,
                 pending: Mutex::new(HashMap::new()),
                 reconnecting: Default::default(),
+                status_lists: Default::default(),
             }),
         })
     }

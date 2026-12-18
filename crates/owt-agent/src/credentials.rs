@@ -46,6 +46,10 @@ pub struct CredentialSummary {
     /// SD-JWT VC: every claim. JSON-LD: the `credentialSubject`.
     pub claims: Map<String, Value>,
     pub received_at: u64,
+    /// Whether it names a status list (it can be revoked or suspended).
+    pub has_status: bool,
+    /// Its last status check.
+    pub status: Option<crate::status::CredentialStatus>,
 }
 
 impl StoredCredential {
@@ -94,6 +98,8 @@ impl From<&CredentialRecord> for CredentialSummary {
             issuer: r.credential.issuer().to_string(),
             claims: r.credential.claims(),
             received_at: r.received_at,
+            has_status: crate::status::references(&r.credential).is_ok_and(|refs| !refs.is_empty()),
+            status: r.status.clone(),
         }
     }
 }
@@ -111,7 +117,7 @@ pub struct SharedCredential {
 
 /// The SD-JWT VC credentials of a store.
 pub(crate) fn sd_jwt_records(store: &Store) -> impl Iterator<Item = (&CredentialRecord, &VerifiedSdJwt)> {
-    store.data.credentials.iter().filter_map(|c| match &c.credential {
+    store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| match &c.credential {
         StoredCredential::SdJwt(vc) => Some((c, vc)),
         StoredCredential::JsonLd(_) => None,
     })
@@ -511,12 +517,14 @@ impl Agent {
             holder_key_id: exchange.holder_key_id.clone(),
             credential: StoredCredential::SdJwt(vc),
             received_at: now_seconds(),
+            status: None,
         };
         self.store_credential(connection_id, &exchange, record).await
     }
 
     /// Keep a credential an exchange brought, finish the exchange, and acknowledge it.
-    pub(crate) async fn store_credential(&self, connection_id: &str, exchange: &CredentialExchange, record: CredentialRecord) -> Result<()> {
+    pub(crate) async fn store_credential(&self, connection_id: &str, exchange: &CredentialExchange, mut record: CredentialRecord) -> Result<()> {
+        record.status = self.status_of(&record).await;
         {
             let mut store = self.store();
             store.data.credentials.push(record.clone());

@@ -20,6 +20,7 @@ pub mod error;
 pub mod ld;
 pub mod mediation;
 pub mod protocols;
+pub mod status;
 pub mod store;
 pub mod transport;
 pub mod vault;

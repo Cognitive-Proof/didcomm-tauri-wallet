@@ -363,3 +363,30 @@ fn membership_query() -> Value {
         "claims": [{ "path": ["level"] }]
     }] })
 }
+
+/// Revocation through the app: a credential's status shows in the list, and is checked again on request.
+#[test]
+fn credential_status() {
+    let Some(credo) = Credo::start() else { return };
+    let dir = std::env::temp_dir().join(format!("owt-app-status-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, w) = app(&dir.join("wallet.owt"));
+    ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
+    let list = credo.call("POST", "/status-list", json!({}));
+    let offer = credo.call("POST", "/oid4vci/offer", json!({
+        "vct": "https://example.org/Membership", "claims": { "level": "gold" },
+        "status": { "status_list": { "idx": 7, "uri": list["uri"] } }
+    }));
+    let opened = ok(&w, "open_link", json!({ "link": offer["offer"] }));
+    ok(&w, "accept_openid_offer", json!({ "id": opened["offer"]["id"], "txCode": null }));
+    let credential = ok(&w, "credentials", json!({}))[0].clone();
+    assert_eq!(credential["has_status"], true);
+    assert_eq!(credential["status"]["status"], "valid");
+
+    credo.call("POST", "/status-list/set", json!({ "id": list["id"], "index": 7, "status": 1 }));
+    assert_eq!(ok(&w, "check_credential_status", json!({ "id": credential["id"] }))["status"], "revoked");
+    assert_eq!(ok(&w, "credentials", json!({}))[0]["status"]["status"], "revoked");
+    assert_eq!(ok(&w, "check_credential_statuses", json!({})), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -315,6 +315,21 @@ async fn delete_credential(wallet: State<'_, Wallet>, id: String) -> CmdResult<(
     agent(&wallet).await?.delete_credential(&id).map_err(err)
 }
 
+/// Check a credential's status with its issuer now (`null` if it has none).
+#[tauri::command]
+async fn check_credential_status(wallet: State<'_, Wallet>, id: String) -> CmdResult<Option<owt_agent::status::CredentialStatus>> {
+    let agent = agent(&wallet).await?;
+    // Asked for by the user: fetch the list again rather than trust the cached one
+    agent.forget_status_lists();
+    agent.check_credential_status(&id).await.map_err(err)
+}
+
+/// Check every credential that has a status; returns how many are revoked or suspended.
+#[tauri::command]
+async fn check_credential_statuses(wallet: State<'_, Wallet>) -> CmdResult<usize> {
+    agent(&wallet).await?.check_credential_statuses().await.map_err(err)
+}
+
 #[tauri::command]
 async fn credential_exchanges(wallet: State<'_, Wallet>) -> CmdResult<Vec<CredentialExchange>> {
     Ok(agent(&wallet).await?.credential_exchanges())
@@ -493,6 +508,8 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             credentials,
             credential_detail,
             delete_credential,
+            check_credential_status,
+            check_credential_statuses,
             credential_exchanges,
             accept_offer,
             decline_offer,

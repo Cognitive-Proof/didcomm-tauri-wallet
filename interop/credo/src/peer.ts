@@ -19,6 +19,7 @@ import 'reflect-metadata'
 
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { createServer as createNetServer } from 'node:net'
+import { gzipSync } from 'node:zlib'
 
 import { AskarModule } from '@credo-ts/askar'
 import { Agent, ConsoleLogger, DidsModule, KeyDidResolver, Kms, LogLevel, PeerDidResolver, X509Certificate } from '@credo-ts/core'
@@ -81,6 +82,69 @@ const openidPort = await freePort()
 const openidBase = `http://localhost:${openidPort}`
 const openidApp = express()
 
+// Status lists the peer publishes (see /status-list, /bitstring-list)
+const tokenStatusLists = new Map<string, string>()
+type BitstringList = { issuer: string; purpose: string; bits: Uint8Array; uri: string; credential?: unknown }
+const bitstringLists = new Map<string, BitstringList>()
+openidApp.get('/status/:id', (req, res) => {
+  const token = tokenStatusLists.get(req.params.id)
+  if (!token) return res.status(404).end()
+  res.setHeader('content-type', 'application/statuslist+jwt').send(token)
+})
+openidApp.get('/bitstring/:id', (req, res) => {
+  const list = bitstringLists.get(req.params.id)
+  if (!list) return res.status(404).end()
+  res.setHeader('content-type', 'application/vc+ld+json').send(JSON.stringify(list.credential))
+})
+
+// Bitstring Status List terms for a VC 1.1 credential (the W3C context for them is VC 2.0's), inline so nothing is
+// fetched
+const STATUS = 'https://www.w3.org/ns/credentials/status#'
+const STATUS_CONTEXT = {
+  '@version': 1.1,
+  BitstringStatusListCredential: `${STATUS}BitstringStatusListCredential`,
+  BitstringStatusList: {
+    '@id': `${STATUS}BitstringStatusList`,
+    '@context': { statusPurpose: `${STATUS}statusPurpose`, encodedList: { '@id': `${STATUS}encodedList`, '@type': 'https://w3id.org/security#multibase' } },
+  },
+  BitstringStatusListEntry: {
+    '@id': `${STATUS}BitstringStatusListEntry`,
+    '@context': {
+      statusPurpose: `${STATUS}statusPurpose`,
+      statusListIndex: `${STATUS}statusListIndex`,
+      statusListCredential: { '@id': `${STATUS}statusListCredential`, '@type': '@id' },
+    },
+  },
+}
+
+async function signBitstringList(list: BitstringList): Promise<unknown> {
+  const did = list.issuer
+  const credential = credoCore.JsonTransformer.fromJSON(
+    {
+      '@context': ['https://www.w3.org/2018/credentials/v1', STATUS_CONTEXT],
+      id: list.uri,
+      type: ['VerifiableCredential', 'BitstringStatusListCredential'],
+      issuer: did,
+      issuanceDate: new Date().toISOString(),
+      credentialSubject: {
+        id: `${list.uri}#list`,
+        type: 'BitstringStatusList',
+        statusPurpose: list.purpose,
+        encodedList: `u${gzipSync(list.bits).toString('base64url')}`,
+      },
+    },
+    credoCore.W3cCredential,
+  )
+  const signed = await agent.w3cCredentials.signCredential({
+    format: credoCore.ClaimFormat.LdpVc,
+    credential,
+    proofType: 'Ed25519Signature2018',
+    proofPurpose: new credoCore.CredentialIssuancePurpose({ controller: { id: did }, date: new Date().toISOString() }) as never,
+    verificationMethod: `${did}#${did.slice('did:key:'.length)}`,
+  })
+  return (signed as credoCore.W3cJsonLdVerifiableCredential).toJson()
+}
+
 // An identity provider for the sign-in flow, standing in for the issuer's real login: it signs everyone in at once
 // as Ann (no page), and answers the code with a token
 const idpIssuer = `${openidBase}/idp`
@@ -127,13 +191,15 @@ const agent = new Agent({
             issuerDidUrl: string
             claims: Record<string, unknown>
             selectivelyDisclosable?: string[]
+            status?: Record<string, unknown>
           }
           const vct = (credentialConfiguration as { vct?: string }).vct
           return {
             type: 'credentials',
             format: 'dc+sd-jwt',
             credentials: holderBinding.keys.map((holder) => ({
-              payload: { vct, ...meta.claims },
+              // status stays an always-disclosed claim, as Token Status List requires
+              payload: { vct, ...meta.claims, ...(meta.status ? { status: meta.status } : {}) },
               holder,
               issuer: { method: 'did', didUrl: meta.issuerDidUrl },
               disclosureFrame: { _sd: meta.selectivelyDisclosable ?? Object.keys(meta.claims) },
@@ -433,7 +499,12 @@ const routes: Record<string, Handler> = {
               ? { txCode: { input_mode: 'numeric', length: String(body.txCode).length, description: 'The code from the issuer' } }
               : {},
           }),
-      issuanceMetadata: { issuerDidUrl: didUrl, claims: body.claims ?? {}, selectivelyDisclosable: body.selectivelyDisclosable },
+      issuanceMetadata: {
+        issuerDidUrl: didUrl,
+        claims: body.claims ?? {},
+        selectivelyDisclosable: body.selectivelyDisclosable,
+        status: body.status,
+      },
       version: 'v1',
     })
     return { offer: credentialOffer, sessionId: issuanceSession.id, txCode: issuanceSession.userPin ?? null }
@@ -466,6 +537,55 @@ const routes: Record<string, Handler> = {
     return { request: authorizationRequest, sessionId: verificationSession.id }
   },
   // The verifier's X.509 root (to trust), and its leaf certificate (SAN dNSName localhost), both P-256
+  // Revocation: a Token Status List (for SD-JWT VCs), signed by the OpenID issuer's did:key and served at `uri`.
+  // An entry goes in a credential as `status: { status_list: { idx, uri } }`
+  'POST /status-list': async (body) => {
+    const id = crypto.randomUUID()
+    const uri = `${openidBase}/status/${id}`
+    const signer = { method: 'did' as const, didUrl: await issuerDidUrl() }
+    const { statusList } = await agent.tokenStatusList.createTokenStatusList<'jwt'>({
+      format: 'jwt',
+      statusList: { statusListLength: 1024, bitsPerStatus: Number(body.bits ?? 2) as never },
+      statusListUri: uri,
+      signer,
+      alg: 'EdDSA',
+      timeToLive: body.ttl === undefined ? undefined : Number(body.ttl),
+    })
+    tokenStatusLists.set(id, statusList)
+    return { id, uri }
+  },
+  'POST /status-list/set': async (body) => {
+    const id = String(body.id)
+    const token = tokenStatusLists.get(id)
+    if (!token) throw new Error(`no status list ${id}`)
+    const { statusList } = await agent.tokenStatusList.updateTokenStatusList<'jwt'>({
+      format: 'jwt',
+      token,
+      status: { index: Number(body.index), status: Number(body.status) },
+      signer: { method: 'did', didUrl: await issuerDidUrl() },
+      alg: 'EdDSA',
+    })
+    tokenStatusLists.set(id, statusList)
+    return { id }
+  },
+  // Revocation for JSON-LD credentials: a Bitstring Status List credential signed by `issuer` (a did:key from
+  // /issuer-did), served at `uri`. Credo doesn't check these itself, but signs them like any credential
+  'POST /bitstring-list': async (body) => {
+    const id = crypto.randomUUID()
+    const uri = `${openidBase}/bitstring/${id}`
+    const list = { issuer: String(body.issuer), purpose: String(body.purpose ?? 'revocation'), bits: new Uint8Array(16 * 1024), uri }
+    bitstringLists.set(id, { ...list, credential: await signBitstringList(list) })
+    return { id, uri, context: STATUS_CONTEXT }
+  },
+  'POST /bitstring-list/set': async (body) => {
+    const list = bitstringLists.get(String(body.id))
+    if (!list) throw new Error(`no bitstring list ${body.id}`)
+    const index = Number(body.index)
+    const mask = 0x80 >> index % 8
+    list.bits[Math.floor(index / 8)] = body.set === false ? list.bits[Math.floor(index / 8)] & ~mask : list.bits[Math.floor(index / 8)] | mask
+    list.credential = await signBitstringList(list)
+    return { id: body.id }
+  },
   'GET /x509/verifier-root': async () => {
     const { root, leaf } = await verifierCertificates()
     return { root: root.toString('pem'), leafSha256: Buffer.from(await crypto.subtle.digest('SHA-256', leaf.rawCertificate)).toString('base64url') }
