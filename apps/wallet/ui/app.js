@@ -402,7 +402,7 @@ async function refreshSettings() {
   state.status = status
   const m = status.mediation
   $('mediator-status').textContent = m
-    ? `Using a mediator since ${when(m.granted_at)} (${m.live_delivery ? 'messages arrive as they come' : 'fetch to get messages'}).`
+    ? `Using a mediator since ${when(m.granted_at)} (${m.live_delivery ? 'messages arrive as they come' : 'checked for new messages every 20 seconds'}).`
     : 'No mediator: peers can only reply on connections this wallet opened.'
   $('reach').textContent = status.endpoint ? `Listening on ${status.endpoint}` : m ? 'Reachable through the mediator' : 'Not reachable: set a mediator'
   const methods = status.unlock_methods

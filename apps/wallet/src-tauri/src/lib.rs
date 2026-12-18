@@ -118,6 +118,24 @@ async fn start<R: Runtime>(app: &AppHandle<R>, agent: &Agent) {
             }
         });
     }
+    // A mediator without live delivery (HTTP only) is asked for queued messages now and then
+    let agent = agent.clone();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            if agent.mediation().is_some_and(|m| !m.live_delivery) {
+                if let Err(e) = agent.pickup().await {
+                    tracing::debug!("pickup: {e}");
+                }
+            }
+            tokio::time::sleep(pickup_interval()).await;
+        }
+    });
+}
+
+/// How often to pick up from a mediator without live delivery: `OWT_PICKUP_SECONDS`, else 20 s.
+pub fn pickup_interval() -> std::time::Duration {
+    let seconds = std::env::var("OWT_PICKUP_SECONDS").ok().and_then(|s| s.parse().ok()).filter(|s| *s >= 1);
+    std::time::Duration::from_secs(seconds.unwrap_or(20))
 }
 
 // Security of the wallet file

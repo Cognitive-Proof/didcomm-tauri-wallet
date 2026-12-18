@@ -130,6 +130,12 @@ macOS); `OWT_WALLET=path` uses another one. It opens from the keychain on its ow
 Without a mediator (Settings) the app is reachable only if it listens itself, for local testing:
 `OWT_BIND=127.0.0.1:7070`. `OWT_LOG=debug` for logs. `cargo tauri build` makes the installer.
 
+For a mediator, the app works with
+[didcomm-mediator-durable-object](https://github.com/Cognitive-Proof/didcomm-mediator-durable-object), a Cloudflare
+Worker: paste an invitation from `npm run invite` there into Settings → Mediator. It has no live delivery yet, so the
+app picks up every 20 s (`OWT_PICKUP_SECONDS`) while a mediator without live delivery is set.
+`OWT_TEST_MEDIATOR_INVITATION=<invitation> cargo test -p owt-wallet --test mediator` checks the app against it.
+
 `cargo test -p owt-wallet` drives the app's commands (Tauri's mock runtime, the same IPC the UI uses) against a
 Credo peer: unlock, connect, chat, accept a JSON-LD credential, answer a Presentation Exchange request, and checks
 the file on disk is encrypted. It skips when the Credo peer isn't installed.
