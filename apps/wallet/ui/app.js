@@ -47,14 +47,81 @@ const short = (id) => (id ? id.slice(0, 8) : '')
 const shortDid = (did) => (did && did.length > 40 ? `${did.slice(0, 24)}…${did.slice(-8)}` : did ?? '')
 const formatName = { mso_mdoc: 'ISO mdoc', 'sd-jwt-vc': 'SD-JWT VC', 'json-ld': 'W3C JSON-LD', dcql: 'DCQL', 'presentation-exchange': 'Presentation Exchange' }
 
-function scalarClaims(object) {
+function scalarClaims(object, format) {
   const dl = el('dl', { cls: 'claims' })
+  const add = (key, value) => dl.append(el('dt', { text: key }), el('dd', {}, claimValue(value)))
   for (const [key, value] of Object.entries(object ?? {})) {
     if (key.startsWith('_') || key === 'cnf' || key === 'status') continue
-    const shown = value !== null && typeof value === 'object' ? JSON.stringify(value) : value
-    dl.append(el('dt', { text: key }), el('dd', { text: shown }))
+    // An mdoc's claims are grouped by namespace: list each namespace's data elements
+    if (format === 'mso_mdoc' && value !== null && typeof value === 'object' && !Array.isArray(value)) {
+      dl.append(el('dt', { cls: 'namespace', text: key }))
+      for (const [element, v] of Object.entries(value)) add(element, v)
+      continue
+    }
+    add(key, value)
   }
   return dl
+}
+
+// ---- Images in claims: a portrait as a data: URI (JSON-LD, SD-JWT) or as bytes (an mdoc's, base64url here)
+
+const IMAGE_TYPES = ['image/jpeg', 'image/png', 'image/webp', 'image/gif']
+const MAX_IMAGE_CHARS = 4_000_000
+
+/** A raster image in a claim value, as a data: URI, or null. SVG is never shown: it can carry script. */
+function imageUri(value) {
+  if (typeof value !== 'string' || value.length < 64 || value.length > MAX_IMAGE_CHARS) return null
+  const uri = /^data:(image\/[a-z]+);base64,([A-Za-z0-9+/]+={0,2})$/.exec(value)
+  if (uri) return IMAGE_TYPES.includes(uri[1]) && sniffImage(uri[2]) === uri[1] ? value : null
+  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(value)) return null
+  const base64 = value.replaceAll('-', '+').replaceAll('_', '/').replace(/=+$/, '')
+  const type = sniffImage(base64)
+  return type ? `data:${type};base64,${base64}${'='.repeat((4 - (base64.length % 4)) % 4)}` : null
+}
+
+/** The image type the first bytes of base64 data say, or null. */
+function sniffImage(base64) {
+  let head
+  try {
+    head = atob(base64.slice(0, 16))
+  } catch {
+    return null
+  }
+  const bytes = Array.from(head, (c) => c.charCodeAt(0))
+  const starts = (...b) => b.every((x, i) => bytes[i] === x)
+  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg'
+  if (starts(0x89, 0x50, 0x4e, 0x47)) return 'image/png'
+  if (starts(0x47, 0x49, 0x46, 0x38)) return 'image/gif'
+  if (starts(0x52, 0x49, 0x46, 0x46) && head.slice(8, 12) === 'WEBP') return 'image/webp'
+  return null
+}
+
+/** A claim's value as a node: a picture for an image, else text (objects as JSON). */
+function claimValue(value) {
+  const uri = imageUri(value)
+  if (uri) {
+    const img = el('img', { cls: 'claim-image', attrs: { src: uri, alt: 'Image from the credential' } })
+    img.addEventListener('click', () => showImage(uri))
+    return img
+  }
+  // A list: one line per item (driving_privileges, say)
+  if (Array.isArray(value)) return el('div', { cls: 'claim-list' }, ...value.map((v) => el('div', {}, claimValue(v))))
+  // An object: its entries on one line, "key: value · key: value"
+  if (value !== null && typeof value === 'object') {
+    const line = el('span')
+    Object.entries(value).forEach(([k, v], i) => {
+      if (i) line.append(' · ')
+      line.append(el('span', { cls: 'muted', text: `${k}: ` }), claimValue(v))
+    })
+    return line
+  }
+  return document.createTextNode(String(value))
+}
+
+function showImage(uri) {
+  $('detail-title').textContent = 'Image'
+  $('detail-body').replaceChildren(el('img', { cls: 'detail-image', attrs: { src: uri, alt: 'Image from the credential' } }))
+  $('detail').showModal()
 }
 
 function showDetail(title, value) {
@@ -552,7 +619,7 @@ async function openidRequestCard(request) {
     for (const [query, shared] of Object.entries(preview)) {
       const dl = el('dl', { cls: 'claims' })
       for (const [path, value] of shared.disclosed) {
-        dl.append(el('dt', { text: pathText(path) }), el('dd', { text: typeof value === 'object' ? JSON.stringify(value) : value }))
+        dl.append(el('dt', { text: pathText(path) }), el('dd', {}, claimValue(value)))
       }
       card.append(el('div', { cls: 'small muted', text: `${query}: ${shared.credential_type} from ${shortDid(shared.issuer)}` }), dl)
     }
@@ -600,7 +667,7 @@ async function proofCard(exchange, canAnswer) {
     for (const [query, shared] of Object.entries(preview)) {
       const dl = el('dl', { cls: 'claims' })
       for (const [path, value] of shared.disclosed) {
-        dl.append(el('dt', { text: pathText(path) }), el('dd', { text: typeof value === 'object' ? JSON.stringify(value) : value }))
+        dl.append(el('dt', { text: pathText(path) }), el('dd', {}, claimValue(value)))
       }
       card.append(el('div', { cls: 'small muted', text: `${query}: ${shared.credential_type} from ${shortDid(shared.issuer)}` }), dl)
     }
@@ -707,7 +774,7 @@ async function refreshCredentials() {
           el('span', { cls: 'kind', text: formatName[c.format] ?? c.format }),
           el('div', { cls: 'title', text: c.credential_type }),
           el('div', { cls: 'muted small mono', text: `Issuer ${shortDid(c.issuer)}` }),
-          scalarClaims(c.claims),
+          scalarClaims(c.claims, c.format),
           el('div', { cls: 'muted small', text: `Received ${when(c.received_at)}` }),
           statusLine(c),
           el(
