@@ -157,6 +157,25 @@ impl Certificate {
             .collect()
     }
 
+    /// The email addresses (rfc822Name) in its Subject Alternative Name.
+    pub fn emails(&self) -> Vec<String> {
+        let Some(san) = self.extension(SUBJECT_ALT_NAME).and_then(|der| SubjectAltName::from_der(der).ok()) else { return Vec::new() };
+        san.0
+            .into_iter()
+            .filter_map(|name| match name {
+                GeneralName::Rfc822Name(email) => Some(email.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Its serial number, as lowercase hex without leading zero bytes.
+    pub fn serial_hex(&self) -> String {
+        let bytes = self.cert.tbs_certificate.serial_number.as_bytes();
+        let start = bytes.iter().position(|b| *b != 0).unwrap_or(bytes.len().saturating_sub(1));
+        bytes[start..].iter().map(|b| format!("{b:02x}")).collect()
+    }
+
     /// Its extended key usages (OIDs, dotted).
     pub fn extended_key_usages(&self) -> Vec<String> {
         self.extension(EXTENDED_KEY_USAGE)
@@ -247,6 +266,54 @@ impl CertificateKey {
     }
 }
 
+/// The certificates of a PEM chain (`application/pem-certificate-chain`), in order.
+pub fn parse_pem_chain(text: &str) -> Result<Vec<Certificate>> {
+    const END: &str = "-----END CERTIFICATE-----";
+    let mut chain = Vec::new();
+    let mut rest = text;
+    while let Some(start) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let end = rest[start..].find(END).ok_or_else(|| malformed("certificate chain: an unterminated PEM block"))? + start + END.len();
+        chain.push(Certificate::parse(&rest[start..end])?);
+        rest = &rest[end..];
+    }
+    if chain.is_empty() {
+        return Err(malformed("certificate chain: no certificates"));
+    }
+    Ok(chain)
+}
+
+fn der_length(len: usize) -> Vec<u8> {
+    if len < 0x80 {
+        return vec![len as u8];
+    }
+    let bytes: Vec<u8> = len.to_be_bytes().into_iter().skip_while(|b| *b == 0).collect();
+    let mut out = vec![0x80 | bytes.len() as u8];
+    out.extend(bytes);
+    out
+}
+
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend(der_length(content.len()));
+    out.extend_from_slice(content);
+    out
+}
+
+/// A PKCS#10 certificate request for an Ed25519 key, subject `CN=<common_name>`, signed by `sign` (the key's own
+/// signature over the request info).
+pub fn ed25519_csr(public: &[u8; 32], common_name: &str, sign: impl FnOnce(&[u8]) -> Vec<u8>) -> Vec<u8> {
+    const ED25519_OID: [u8; 5] = [0x06, 0x03, 0x2b, 0x65, 0x70];
+    const COMMON_NAME_OID: [u8; 5] = [0x06, 0x03, 0x55, 0x04, 0x03];
+    let algorithm = der(0x30, &ED25519_OID);
+    let attribute = der(0x30, &[COMMON_NAME_OID.as_slice(), &der(0x0c, common_name.as_bytes())].concat());
+    let subject = der(0x30, &der(0x31, &attribute));
+    let key = der(0x03, &[&[0u8][..], public].concat());
+    let spki = der(0x30, &[algorithm.as_slice(), &key].concat());
+    let info = der(0x30, &[&[0x02, 0x01, 0x00][..], &subject, &spki, &[0xa0, 0x00]].concat());
+    let signature = der(0x03, &[vec![0u8], sign(&info)].concat());
+    der(0x30, &[info, algorithm, signature].concat())
+}
+
 /// Validate `chain` (leaf first, as `x5c` has it) at `now`: each certificate in its validity period and signed by
 /// the next, which must be a CA, and the last one a trust anchor or signed by one. Returns the anchor.
 pub fn verify_chain<'a>(chain: &[Certificate], anchors: &'a [Certificate], now: u64) -> Result<&'a Certificate> {
@@ -287,6 +354,23 @@ mod tests {
     const NOW: u64 = 1_800_000_000;
 
     #[test]
+    fn ed25519_certificate_requests() {
+        use x509_cert::request::CertReq;
+        let key = owt_didcomm::Ed25519KeyPair::generate();
+        let public: [u8; 32] = key.public().bytes().try_into().unwrap();
+        let long = "x".repeat(200);
+        for cn in ["mailto:pat@example.com", long.as_str()] {
+            let der = ed25519_csr(&public, cn, |info| key.sign(info).to_vec());
+            let request = CertReq::from_der(&der).unwrap();
+            assert_eq!(request.info.public_key.algorithm.oid, ED25519);
+            assert_eq!(request.info.public_key.subject_public_key.raw_bytes(), public);
+            assert_eq!(request.info.subject.to_string(), format!("CN={cn}"));
+            let info = request.info.to_der().unwrap();
+            key.public().verify_ed25519(&info, request.signature.raw_bytes()).unwrap();
+        }
+    }
+
+    #[test]
     fn chains_to_a_trusted_root() {
         let (root, leaf, other) = (Certificate::parse(ROOT).unwrap(), Certificate::parse(LEAF).unwrap(), Certificate::parse(OTHER).unwrap());
         assert!(root.is_ca() && !leaf.is_ca());
@@ -294,6 +378,8 @@ mod tests {
         assert_eq!(leaf.common_name().as_deref(), Some("Test Verifier"));
         assert!(matches!(leaf.public_key().unwrap(), PublicKey::P256(_)));
         assert_eq!(Certificate::from_base64(&leaf.to_base64()).unwrap(), leaf);
+        assert_eq!(parse_pem_chain(&format!("{LEAF}\n{ROOT}")).unwrap(), vec![leaf.clone(), root.clone()]);
+        assert!(parse_pem_chain("nothing").is_err());
 
         assert_eq!(verify_chain(std::slice::from_ref(&leaf), &[other.clone(), root.clone()], NOW).unwrap(), &root);
         assert_eq!(verify_chain(&[leaf.clone(), root.clone()], std::slice::from_ref(&root), NOW).unwrap(), &root);

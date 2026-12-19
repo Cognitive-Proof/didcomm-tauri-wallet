@@ -12,6 +12,7 @@
 //!
 //! No I/O: DIDs resolve through [`owt_didcomm::DidResolver`].
 
+pub mod cawg;
 pub mod dcql;
 pub mod error;
 pub mod jsonld;

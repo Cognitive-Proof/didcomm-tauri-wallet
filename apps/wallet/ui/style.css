@@ -101,6 +101,7 @@ label.check input { width: auto; }
 .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; display: flex; flex-direction: column; gap: 6px; }
 .card .kind { font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--accent); font-weight: 600; }
 .card .actions { margin-top: auto; padding-top: 8px; }
+.fingerprint { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 28px; letter-spacing: .12em; font-weight: 700; text-align: center; padding: 8px 0; }
 .claims { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; margin: 4px 0; font-size: 13px; }
 .claims dt { color: var(--muted); }
 .claims dd { margin: 0; word-break: break-word; }
@@ -121,5 +122,6 @@ dialog pre { max-height: 60vh; overflow: auto; background: var(--bg); padding: 1
 .scan-video { width: 100%; max-height: 320px; background: #111; border-radius: 6px; object-fit: contain; }
 .claims dt.namespace { grid-column: 1 / -1; margin-top: 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; }
 .claim-image { display: block; width: 96px; height: 96px; object-fit: cover; border-radius: 8px; border: 1px solid var(--border); cursor: zoom-in; }
+.signoff-thumb { display: block; max-width: 240px; max-height: 180px; object-fit: contain; border-radius: 8px; border: 1px solid var(--border); }
 .detail-image { display: block; max-width: 100%; max-height: 70vh; margin: 0 auto; border-radius: 8px; }
 .claim-list > div + div { margin-top: 2px; }

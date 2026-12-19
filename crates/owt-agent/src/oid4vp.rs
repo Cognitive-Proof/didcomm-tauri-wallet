@@ -121,6 +121,8 @@ pub enum TrustUse {
     Verifiers,
     /// Credential issuers named by X.509 certificates, and the status lists they sign.
     Issuers,
+    /// CAs that certify the wallet's own signing keys (CAWG Certificate Enrollment).
+    Signing,
 }
 
 fn verifiers_only() -> Vec<TrustUse> {

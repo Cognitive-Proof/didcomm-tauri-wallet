@@ -9,7 +9,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use owt_agent::oid4vci::{self, LoopbackRedirect};
-use owt_agent::{oid4vp, Agent};
+use owt_agent::{oid4vp, Agent, OutOfBandInvitation};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::ipc::{InvokeBody, Request};
@@ -51,6 +51,10 @@ pub enum Opened {
     Offer { offer: Value },
     Request { request: Value },
     SignedIn { offer: Value },
+    /// A CA's CAWG certificate enrollment invitation: the window asks for the email, then enrolls.
+    Enrollment { invitation: String, ca: Option<String> },
+    /// A CAWG sign-off (or delegation) request: the wallet connected, and the request follows as an event.
+    Signoff { signoff: Value },
 }
 
 /// Open any link the wallet takes: a credential offer, a presentation request, or a sign-in answer.
@@ -70,8 +74,16 @@ async fn open(agent: &Agent, link: &str) -> CmdResult<Opened> {
     } else if oid4vci::is_offer_link(link) {
         let offer = agent.receive_openid_offer(link).await.map_err(err)?;
         Ok(Opened::Offer { offer: offer.public() })
+    } else if let Some(invitation) = OutOfBandInvitation::parse(link).ok().filter(|i| i.goal_code.as_deref() == Some(owt_agent::cawg::GOAL_CODE)) {
+        Ok(Opened::Enrollment { invitation: link.to_string(), ca: invitation.goal })
+    } else if OutOfBandInvitation::parse(link)
+        .ok()
+        .is_some_and(|i| matches!(i.goal_code.as_deref(), Some(owt_agent::signoff::GOAL_SIGNOFF | owt_agent::signoff::GOAL_DELEGATE)))
+    {
+        let signoff = agent.accept_signoff_invitation(link).await.map_err(err)?;
+        Ok(Opened::Signoff { signoff: signoff.public() })
     } else {
-        Err("this isn't a credential offer or a presentation request".into())
+        Err("this isn't a credential offer, a presentation request, a certificate enrollment invitation or a sign-off request".into())
     }
 }
 

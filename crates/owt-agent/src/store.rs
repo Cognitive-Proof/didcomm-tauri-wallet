@@ -296,6 +296,15 @@ pub struct WalletData {
     /// Certificates trusted to vouch for OpenID4VP verifiers (see [`crate::oid4vp`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trusted_certificates: Vec<crate::oid4vp::TrustedCertificate>,
+    /// CAWG certificate enrollments and the signing certificates they got (see [`crate::cawg`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub enrollments: Vec<crate::cawg::Enrollment>,
+    /// CAWG Sign-off exchanges (see [`crate::signoff`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signoffs: Vec<crate::signoff::Signoff>,
+    /// Delegations we granted in CAWG Sign-off, with the notices of what was signed under them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grants: Vec<crate::signoff::Grant>,
     /// Backups, if set up (see [`crate::backup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSettings>,

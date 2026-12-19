@@ -224,7 +224,7 @@ function showTab(name) {
 for (const t of document.querySelectorAll('.tab')) t.addEventListener('click', () => showTab(t.dataset.tab))
 
 async function refreshAll() {
-  await Promise.all([refreshConnections(), refreshInbox(), refreshCredentials(), refreshSettings()])
+  await Promise.all([refreshConnections(), refreshInbox(), refreshCredentials(), refreshEnrollments(), refreshSignoffs(), refreshSettings()])
 }
 
 // ---- Connections
@@ -317,6 +317,12 @@ $('show-invite').addEventListener('click', () => {
 // A credential offer, a presentation request, or the issuer's answer to a sign-in: whatever the link is
 async function openOfferLink(link) {
   const opened = await invoke('open_link', { link })
+  if (opened.kind === 'enrollment') return startEnrollment(opened.invitation, opened.ca)
+  if (opened.kind === 'signoff') {
+    showTab('certificates')
+    notify('Connected. Waiting for the request…')
+    return refreshSignoffs()
+  }
   if (opened.kind === 'signed-in') notify('Signed in. Credential received')
   showTab('inbox')
   await refreshInbox()
@@ -460,7 +466,7 @@ $('accept-form').addEventListener('submit', async (e) => {
   e.preventDefault()
   const invitation = $('accept-input').value.trim()
   if (!invitation) return
-  if (isOfferLink(invitation) || isRequestLink(invitation)) {
+  if (isOfferLink(invitation) || isRequestLink(invitation) || isEnrollmentInvitation(invitation) || isSignoffInvitation(invitation)) {
     try {
       await openOfferLink(invitation)
       $('accept-input').value = ''
@@ -799,6 +805,261 @@ async function refreshCredentials() {
   $('credentials-empty').hidden = state.credentials.length > 0
 }
 
+// ---- Signing certificates (CAWG Certificate Enrollment)
+
+// The goal code of an out-of-band invitation link, if it is one
+function invitationGoal(text) {
+  try {
+    const encoded = new URL(text.trim()).searchParams.get('_oob') ?? new URL(text.trim()).searchParams.get('oob')
+    if (!encoded) return null
+    const json = JSON.parse(atob(encoded.replace(/-/g, '+').replace(/_/g, '/').padEnd(Math.ceil(encoded.length / 4) * 4, '=')))
+    return json?.body?.goal_code ?? null
+  } catch {
+    return null
+  }
+}
+
+// An out-of-band invitation whose goal code is a CA's certificate enrollment
+const isEnrollmentInvitation = (text) => invitationGoal(text) === 'cawg.cert-enroll'
+// A requester's CAWG sign-off or delegation invitation
+const isSignoffInvitation = (text) => ['cawg.signoff', 'cawg.delegate'].includes(invitationGoal(text))
+
+function startEnrollment(invitation, ca) {
+  showTab('certificates')
+  $('enroll-invitation').value = invitation
+  notify(`Certificate enrollment${ca ? ` with ${ca}` : ''}: enter your email`)
+  $('enroll-email').focus()
+}
+
+$('enroll-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const invitation = $('enroll-invitation').value.trim()
+  const email = $('enroll-email').value.trim()
+  if (!invitation || !email) return notify('Give the CA invitation and your email', true)
+  try {
+    await invoke('enroll_certificate', { invitation, email, renews: null })
+    $('enroll-invitation').value = ''
+    await refreshEnrollments()
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+
+const enrollmentState = {
+  requested: 'Waiting for the CA',
+  'code-needed': 'Enter the emailed code',
+  'confirm-on-site': 'Confirm on the CA\'s site',
+  issued: 'Issued',
+  failed: 'Failed',
+}
+
+// A field and a button that send a fresh CA invitation (renewal and revocation each need one)
+function invitationAction(label, onInvitation, cls) {
+  const input = el('input', { attrs: { placeholder: 'A new invitation from the CA' } })
+  const form = el('div', { cls: 'row' }, input, button(label, async () => {
+    const invitation = input.value.trim()
+    if (!invitation) throw new Error('Paste a new invitation from the CA (each one works once)')
+    await onInvitation(invitation)
+    await refreshEnrollments()
+  }, cls))
+  form.hidden = true
+  const toggle = button(`${label}…`, async () => {
+    form.hidden = !form.hidden
+    if (!form.hidden) input.focus()
+  }, cls)
+  return [toggle, form]
+}
+
+function enrollmentCard(e) {
+  const c = e.certificate
+  const parts = [
+    el('span', { cls: 'kind', text: e.renews ? 'Renewal' : 'Signing certificate' }),
+    el('div', { cls: 'row' }, el('span', { cls: 'title', text: e.email }), el('span', { cls: 'state', text: c?.revoked ? `Revoked (${c.revoked})` : enrollmentState[e.state] ?? e.state })),
+    el('div', { cls: 'muted small', text: `${e.ca ? `${e.ca} · ` : ''}started ${when(e.created_at)}` }),
+    el('div', { cls: 'muted small mono', text: e.key }),
+  ]
+  if (e.state === 'confirm-on-site') {
+    parts.push(
+      el('div', { text: 'The CA\'s page should show this fingerprint. If it matches, click "Yes, it matches" there:' }),
+      el('div', { cls: 'fingerprint', text: e.fingerprint }),
+      el('div', { cls: 'muted small', text: 'Keep the wallet open: the certificate arrives when you confirm (within 15 minutes).' }),
+    )
+  }
+  if (e.state === 'code-needed') {
+    const input = el('input', { attrs: { inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123456' } })
+    parts.push(
+      el('div', { text: `The CA emailed a code to ${e.sent_to ?? e.email}.` }),
+      e.retry ? el('div', { cls: 'warn', text: e.retry }) : null,
+      el('div', { cls: 'row' }, input, button('Send code', async () => {
+        await invoke('submit_enrollment_code', { id: e.id, code: input.value })
+        await refreshEnrollments()
+      }, 'primary')),
+    )
+  }
+  if (e.state === 'requested') parts.push(el('div', { cls: 'muted small', text: 'Keep the wallet open until the CA answers.' }))
+  if (e.error) parts.push(el('div', { cls: 'warn', text: e.error }))
+  if (c) {
+    parts.push(
+      el('dl', { cls: 'claims' },
+        el('dt', { text: 'Serial' }), el('dd', { cls: 'mono', text: c.serial }),
+        el('dt', { text: 'Expires' }), el('dd', { text: when(c.not_after) }),
+        el('dt', { text: 'CA' }), el('dd', { text: c.trusted_via }),
+        el('dt', { text: 'Checked by' }), el('dd', { text: e.method ?? '' }),
+      ),
+    )
+    const actions = [button('Chain', async () => showDetail(`Certificate ${c.serial}`, c.chain_pem))]
+    const extra = []
+    if (!c.revoked) {
+      const [renew, renewForm] = invitationAction('Renew', (invitation) => invoke('enroll_certificate', { invitation, email: e.email, renews: e.id }))
+      const [revoke, revokeForm] = invitationAction('Revoke', async (invitation) => {
+        if (!confirm(`Revoke the certificate ${c.serial}? It can't be undone.`)) return
+        await invoke('revoke_certificate', { id: e.id, invitation, reason: 'keyCompromise' })
+        notify('Certificate revoked')
+      }, 'danger')
+      actions.push(renew, revoke)
+      extra.push(renewForm, revokeForm)
+    }
+    parts.push(el('div', { cls: 'actions' }, ...actions), ...extra)
+  }
+  return el('li', { cls: 'card' }, ...parts)
+}
+
+async function refreshEnrollments() {
+  const list = await invoke('enrollments')
+  list.sort((a, b) => b.created_at - a.created_at)
+  $('enrollment-list').replaceChildren(...list.map(enrollmentCard))
+  $('enrollments-empty').hidden = list.length > 0
+}
+
+// ---- CAWG Sign-off
+
+$('signoff-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const link = $('signoff-invitation').value.trim()
+  if (!link) return
+  try {
+    await openOfferLink(link)
+    $('signoff-invitation').value = ''
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+
+const signoffState = {
+  connecting: 'Waiting for the request',
+  'request-received': 'Waiting for you',
+  approved: 'Approved',
+  'signature-sent': 'Signed, waiting for the manifest',
+  signed: 'Signed',
+  unconfirmed: 'Signed, not confirmed',
+  granted: 'Granted',
+  declined: 'Declined',
+  failed: 'Failed',
+}
+
+const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', delegated: 'Sign as an agent' }
+
+function dl(pairs) {
+  const items = []
+  for (const [k, v] of pairs) if (v !== undefined && v !== null && v !== '') items.push(el('dt', { text: k }), el('dd', { text: v }))
+  return el('dl', { cls: 'claims' }, ...items)
+}
+
+function scopeText(scope) {
+  return scope ? `${scope.production} · ${scope.domain} · ${(scope.uses ?? []).join(', ')}` : ''
+}
+
+function signoffCard(s) {
+  const r = s.request ?? {}
+  const d = r.delegation
+  const parts = [
+    el('span', { cls: 'kind', text: signoffKind[s.mode] ?? 'Sign-off' }),
+    el('div', { cls: 'row' }, el('span', { cls: 'title', text: r.asset?.title || r.purpose || 'Sign-off request' }), el('span', { cls: 'state', text: signoffState[s.state] ?? s.state })),
+    el('div', { cls: 'muted small', text: `${r.requester_did ? `${shortDid(r.requester_did)} · ` : ''}${when(s.created_at)}` }),
+  ]
+  if (s.thumbnail) parts.push(el('img', { cls: 'signoff-thumb', attrs: { src: s.thumbnail, alt: 'The asset' } }))
+  if (r.purpose && r.asset?.title) parts.push(el('div', { text: r.purpose }))
+  const assertions = (r.assertions ?? []).map((a) => `${a.label}${a.summary ? `: ${a.summary}` : ''}`)
+  parts.push(dl([
+    ['Asset SHA-256', r.asset?.sha256],
+    ['Format', r.asset?.format],
+    ['Roles', (r.role ?? []).join(', ')],
+    ['Agent', d && s.mode === 'delegate' ? d.agent : null],
+    ['Principal', d?.principal],
+    ['Scope', scopeText(d?.scope)],
+    ['Valid', d?.valid_until ? `${d.valid_from} to ${d.valid_until}` : null],
+    ['Expires', s.expires_time ? when(s.expires_time) : null],
+  ]))
+  if (assertions.length) parts.push(el('div', { cls: 'muted small', text: 'You sign over:' }), el('ul', { cls: 'small' }, ...assertions.map((a) => el('li', { text: a }))))
+  if (s.consent) {
+    const c = s.consent.credentialSubject ?? {}
+    const terms = c.consent ?? {}
+    parts.push(el('div', { cls: 'muted small', text: 'You also cosign this consent:' }), dl([
+      ['For', c.id],
+      ['Uses', (terms.permittedUses ?? []).join(', ')],
+      ['Territory', terms.territory],
+      ['AI training', terms.aiTraining],
+      ['Digital replica', terms.digitalReplica],
+    ]))
+    if (s.agreement) parts.push(el('div', { cls: 'actions' }, button('Private terms', async () => showDetail('Private terms (only their digest goes in the manifest)', JSON.stringify(s.agreement.agreement, null, 2)))))
+  }
+  if (s.state === 'request-received') {
+    if (s.blocker) parts.push(el('div', { cls: 'warn', text: s.blocker }))
+    parts.push(el('div', { cls: 'actions' },
+      button(s.mode === 'delegate' ? 'Grant' : 'Sign', async () => {
+        await invoke('approve_signoff', { id: s.id, enrollment: null })
+        await refreshSignoffs()
+      }, 'primary'),
+      button('Decline', async () => {
+        await invoke('decline_signoff', { id: s.id, reason: null })
+        await refreshSignoffs()
+      }),
+    ))
+  }
+  if (s.ack?.manifest_label) parts.push(dl([['Manifest', s.ack.manifest_label], ['Identity assertion', s.ack.identity_label]]))
+  if (s.error) parts.push(el('div', { cls: 'warn', text: s.error }))
+  return el('li', { cls: 'card' }, ...parts)
+}
+
+function grantCard(g) {
+  const subject = g.credential.credentialSubject ?? {}
+  const parts = [
+    el('span', { cls: 'kind', text: 'Delegation' }),
+    el('div', { cls: 'row' }, el('span', { cls: 'title', text: scopeText(subject.scope) }), el('span', { cls: 'state', text: g.revoked ? `Revoked ${g.revoked}` : 'In force' })),
+    dl([['Agent', subject.id], ['For', subject.principal], ['Until', g.credential.validUntil], ['Granted', when(g.created_at)]]),
+  ]
+  if (g.notices.length) {
+    parts.push(el('div', { cls: 'muted small', text: 'Signed under it:' }), el('ul', { cls: 'small' }, ...g.notices.map((n) => el('li', { text: `${n.manifest_label} at ${n.signed_at}` }))))
+  }
+  const actions = [button('Credential', async () => showDetail('Delegation credential', JSON.stringify(g.credential, null, 2)))]
+  if (!g.revoked) {
+    actions.push(button('Check for notices', async () => {
+      await invoke('check_grant_notices', { id: g.id })
+    }))
+    actions.push(button('Revoke', async () => {
+      if (!confirm('Revoke this delegation? The agent can no longer sign for you under it. It can\'t be undone.')) return
+      await invoke('revoke_grant', { id: g.id, reason: null })
+      notify('Delegation revoked')
+      await refreshSignoffs()
+    }, 'danger'))
+  }
+  parts.push(el('div', { cls: 'actions' }, ...actions))
+  return el('li', { cls: 'card' }, ...parts)
+}
+
+async function refreshSignoffs() {
+  const [list, grants] = await Promise.all([invoke('signoffs'), invoke('grants')])
+  list.sort((a, b) => b.created_at - a.created_at)
+  $('signoff-list').replaceChildren(...list.map(signoffCard))
+  $('signoffs-empty').hidden = list.length > 0
+  grants.sort((a, b) => b.created_at - a.created_at)
+  $('grant-list').replaceChildren(...grants.map(grantCard))
+  $('grants-empty').hidden = grants.length > 0
+  const waiting = list.filter((s) => s.state === 'request-received').length
+  $('signoff-count').hidden = waiting === 0
+  $('signoff-count').textContent = String(waiting)
+}
+
 // ---- Settings
 
 async function refreshTrusted() {
@@ -820,11 +1081,11 @@ async function refreshTrusted() {
   if (!list.children.length) list.append(el('li', { cls: 'muted', text: 'None yet.' }))
 }
 function trustUses(uses) {
-  return (uses ?? ['verifiers']).join(' and ')
+  return (uses ?? ['verifiers']).map((u) => (u === 'signing' ? 'signing certificates' : u)).join(' and ')
 }
 async function trust(args) {
-  const uses = [$('trust-verifiers').checked && 'verifiers', $('trust-issuers').checked && 'issuers'].filter(Boolean)
-  if (!uses.length) throw new Error('Choose verifiers, issuers, or both')
+  const uses = [$('trust-verifiers').checked && 'verifiers', $('trust-issuers').checked && 'issuers', $('trust-signing').checked && 'signing'].filter(Boolean)
+  if (!uses.length) throw new Error('Choose what to trust it for')
   const added = await invoke('trust_certificate', { ...args, uses })
   notify(`Trusting ${trustUses(added.uses)} certified by ${added.subject}`)
   $('trust-input').value = ''
@@ -1052,6 +1313,34 @@ listen('agent-event', ({ payload: event }) => {
     case 'proof-requested':
       notify(`Proof request from ${connectionName(event.exchange.connection_id)}`)
       break
+    case 'enrollment-updated': {
+      const e = event.enrollment
+      if (e.state === 'issued' && !e.certificate?.revoked) notify(`Signing certificate issued for ${e.email}`)
+      if (e.state === 'code-needed') notify(`Enter the code the CA emailed to ${e.sent_to ?? e.email}`)
+      if (e.state === 'confirm-on-site') {
+        notify(`Confirm fingerprint ${e.fingerprint} on the CA's site`)
+        showTab('certificates')
+      }
+      if (e.state === 'failed') notify(`Certificate enrollment: ${e.error}`, true)
+      break
+    }
+    case 'signoff-updated': {
+      const s = event.signoff
+      if (s.state === 'request-received') {
+        notify(s.mode === 'delegate' ? 'A delegation request is waiting for you' : 'A sign-off request is waiting for you')
+        showTab('certificates')
+      }
+      if (s.state === 'signed') notify('Signed. The identity assertion in the manifest is the one you signed')
+      if (s.state === 'granted') notify('Delegation granted')
+      if (s.state === 'failed' || s.state === 'unconfirmed') notify(`Sign-off: ${s.error}`, true)
+      break
+    }
+    case 'grant-updated': {
+      const g = event.grant
+      if (g.revoked) notify(`Delegation revoked ${g.revoked}`)
+      else if (g.notices?.length) notify(`An agent signed under your delegation: ${g.notices[g.notices.length - 1].manifest_label}`)
+      break
+    }
     case 'problem-report':
       notify(`Problem from ${event.connection_id ? connectionName(event.connection_id) : 'a peer'}: ${event.body?.comment ?? event.body?.code ?? ''}`, true)
       break

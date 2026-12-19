@@ -107,6 +107,83 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
     OpenID4VP). A list that can't be fetched keeps the last known status and records why. Lists are cached as long as
     the issuer says (`ttl`, `exp`), else five minutes
 
+## Signing certificates from a CAWG CA
+
+The wallet does the applicant's side of CAWG Certificate Enrollment 1.0 (`crates/owt-agent/src/cawg.rs`), as
+[ca-example-cawg](https://github.com/Cognitive-Proof/ca-example-cawg) runs it: it gets an X.509 certificate for an
+Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509.cose`) in C2PA manifests.
+
+- Out-of-band invitations with goal code `cawg.cert-enroll`, from a link, a QR code or the app's Certificates tab
+  (Connections refuses them, since connecting would use up the single-use invitation). Each exchange gets a DID
+  without an endpoint and stays on the CA's WebSocket, where the CA sends `status` and `issue`
+- `request` with a PKCS#10 CSR, `challenge`, `response` with a detached EdDSA JWS by the key (`proof`, JCS of the
+  message statement), then `status` / `issue` and `ack`
+- Proofing: web enrollment (the wallet shows the key's fingerprint to confirm on the CA's site) and email codes
+  (with retries after a wrong code)
+- The chain must lead to a CA trusted for signing certificates (Settings, or `owt trust <file> signing`), certify the
+  wallet's key, carry digitalSignature and documentSigning, not be a CA, and name the email. Otherwise the wallet
+  sends `chain-mismatch` and the CA revokes the certificate
+- Renewal (new key; `prior-proof` by the old key; the old certificate is superseded) and revocation (`revoke` signed by
+  the certificate's key), each with a fresh invitation
+- Keys and certificates are kept in the encrypted wallet file. An exchange left open when the app quits fails, and
+  starts again with a new invitation
+
+Test against a running CA (`cargo run` in its checkout):
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-agent --test cawg_interop
+```
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc signing_certificate
+```
+
+## Signing content credentials: CAWG Sign-off
+
+With such a certificate the wallet signs CAWG identity assertions for a requester's C2PA manifests, as the wallet in
+CAWG Sign-off 1.0 ([did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron) `docs/protocols`;
+`crates/owt-agent/src/signoff.rs`, with the credential and COSE checks in `crates/owt-vc/src/cawg.rs`):
+
+- Invitations with goal code `cawg.signoff` or `cawg.delegate`, from a link, a QR code or the Certificates tab. The
+  wallet connects on the requester's WebSocket, pings, and shows the `request`: the asset (thumbnail, hash), the
+  purpose, the assertions it will sign over, the roles, any consent credential and private terms, any delegation
+- `direct`: approving sends `consent` (the certificate chain, a proof by its key, the consent credential cosigned
+  with `eddsa-jcs-2022`). The `sign-request` that follows is signed only if its COSE `Sig_structure` is
+  `cawg.x509.cose` with EdDSA, references exactly the announced assertions plus a hard binding, has the requested
+  roles and no other fields, and names our certificate. The `ack`'s identity assertion is checked against what was
+  signed (same `signer_payload`, our signature, detached payload, zero padding)
+- `delegate`: approving issues a `CawgDelegationCredential` (scope, at most 31 days, the requester's status list
+  entry) signed by the certificate's key; the requester returns it countersigned. Notices of what an agent signed
+  under it arrive on the requester's socket (`owt check-grant` or "Check for notices" reconnects for ones kept while
+  the wallet was away), and either side can revoke it
+- `delegated`: the wallet as the remote agent: it checks the relayed delegation (to its key, from the principal,
+  signed by the issuer, valid now, covering the requested scope), countersigns it once, and signs as in `direct`.
+  A consent under a delegation must be for the principal, name the delegation as evidence, and stay within its uses
+- Requests are refused with the protocol's problem codes when expired, not tied to the invitation, without Ed25519,
+  without a root the wallet's certificate chains to, or with a consent that was tampered with or is for someone else
+
+Test against did-com-o-tron and a CA that issues under its CAWG test root. In ca-example-cawg:
+
+```bash
+PORT=4011 CA_CERT=../did-com-o-tron/pki/cawg-root.pem CA_KEY=../did-com-o-tron/pki/cawg-root.key cargo run
+```
+
+In did-com-o-tron:
+
+```bash
+PORT=8080 STUB_WALLET=0 cargo run -p api --bin did-com-o-tron
+```
+
+Then:
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 cargo test -p owt-agent --test signoff_interop
+```
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 cargo test -p owt-wallet --test ipc signing_certificate
+```
+
 Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over
 `crates/owt-vc/tests/jsonld_fixtures.json`, including the documents both must refuse.
 
@@ -268,6 +345,11 @@ the Credo peer isn't installed.
   Schema filters beyond the common keywords; `limit_disclosure: required` (LDP credentials can't disclose
   selectively) and frames. One presentation per request, so credentials bound to different keys can't be shared
   together.
+- **CAWG enrollment**: the `agent` profile (a service's did:web key), the `presentation` proofing method, P-256 keys,
+  delivery through our mediator when the socket drops, and exporting the certificate and key.
+- **CAWG Sign-off**: `withdraw` of a cosigned consent (did-com-o-tron doesn't take it yet), choosing among several
+  fitting certificates in the app (the CLI can), notices while the wallet is away other than by reconnecting (no
+  mediator delivery), and building manifests ourselves: the wallet signs what a requester assembles.
 - **Credential roles**: we are a holder only, not an issuer or a verifier. Proposals for SD-JWT VC.
 - **OpenID4VC**: deferred issuance, encrypted credential responses, wallet and key attestations (and so wallet
   authentication at PAR), and batch issuance. Verifiers identified by verifier attestations or OpenID Federation;

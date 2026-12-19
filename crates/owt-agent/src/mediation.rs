@@ -435,6 +435,7 @@ impl Agent {
     /// A WebSocket closed. When it carried live delivery from our mediator, reopen it and ask again, with backoff.
     pub(crate) fn websocket_closed(&self, uri: &str) {
         self.inner.ws.remove(uri);
+        self.enrollment_socket_closed(uri);
         self.restart_live_delivery();
     }
 

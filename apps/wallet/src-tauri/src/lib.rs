@@ -425,6 +425,65 @@ async fn trust_certificate(
     agent(&wallet).await?.trust_certificate_for(&text, &uses).map_err(err)
 }
 
+/// CAWG certificate enrollments and the signing certificates they got.
+#[tauri::command]
+async fn enrollments(wallet: State<'_, Wallet>) -> CmdResult<Vec<Value>> {
+    Ok(agent(&wallet).await?.enrollments().iter().map(owt_agent::Enrollment::public).collect())
+}
+
+/// Ask a CA (its invitation) for a signing certificate for a new key, for `email`; with `renews`, renewing that
+/// enrollment's certificate.
+#[tauri::command]
+async fn enroll_certificate(wallet: State<'_, Wallet>, invitation: String, email: String, renews: Option<String>) -> CmdResult<Value> {
+    agent(&wallet).await?.enroll_certificate(&invitation, &email, renews.as_deref()).await.map(|e| e.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn submit_enrollment_code(wallet: State<'_, Wallet>, id: String, code: String) -> CmdResult<Value> {
+    agent(&wallet).await?.submit_enrollment_code(&id, &code).await.map(|e| e.public()).map_err(err)
+}
+
+/// Revoke an enrollment's certificate, with a fresh invitation of its CA.
+#[tauri::command]
+async fn revoke_certificate(wallet: State<'_, Wallet>, id: String, invitation: String, reason: Option<String>) -> CmdResult<Value> {
+    let reason = reason.unwrap_or_else(|| "keyCompromise".into());
+    agent(&wallet).await?.revoke_certificate(&id, &invitation, &reason).await.map(|e| e.public()).map_err(err)
+}
+
+/// CAWG sign-off requests, newest last.
+#[tauri::command]
+async fn signoffs(wallet: State<'_, Wallet>) -> CmdResult<Vec<Value>> {
+    Ok(agent(&wallet).await?.signoffs().iter().map(owt_agent::Signoff::public).collect())
+}
+
+/// Sign (or grant a delegation) for a sign-off request, with an enrollment's certificate (default: the newest that
+/// fits).
+#[tauri::command]
+async fn approve_signoff(wallet: State<'_, Wallet>, id: String, enrollment: Option<String>) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_signoff(&id, enrollment.as_deref()).await.map(|s| s.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn decline_signoff(wallet: State<'_, Wallet>, id: String, reason: Option<String>) -> CmdResult<Value> {
+    agent(&wallet).await?.decline_signoff(&id, reason.as_deref()).await.map(|s| s.public()).map_err(err)
+}
+
+/// Delegations granted through sign-off, with the notices of what was signed under them.
+#[tauri::command]
+async fn grants(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_agent::Grant>> {
+    Ok(agent(&wallet).await?.grants())
+}
+
+#[tauri::command]
+async fn revoke_grant(wallet: State<'_, Wallet>, id: String, reason: Option<String>) -> CmdResult<owt_agent::Grant> {
+    agent(&wallet).await?.revoke_grant(&id, reason.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn check_grant_notices(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.check_grant_notices(&id).await.map_err(err)
+}
+
 #[tauri::command]
 async fn untrust_certificate(wallet: State<'_, Wallet>, sha256: String) -> CmdResult<()> {
     agent(&wallet).await?.untrust_certificate(&sha256).map_err(err)
@@ -497,6 +556,16 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             trusted_certificates,
             trust_certificate,
             untrust_certificate,
+            enrollments,
+            enroll_certificate,
+            submit_enrollment_code,
+            signoffs,
+            approve_signoff,
+            decline_signoff,
+            grants,
+            revoke_grant,
+            check_grant_notices,
+            revoke_certificate,
             links::take_links,
             links::open_link,
             links::sign_in_openid_offer,

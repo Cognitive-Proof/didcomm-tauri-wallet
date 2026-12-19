@@ -52,7 +52,25 @@ commands:
                                 Presentation Exchange input descriptor)
   decline-proof <id> [reason]   decline a proof request
   trusted                       list the certificates X.509 verifiers are trusted through
-  trust <file>                  trust a CA (or verifier) certificate, PEM or DER, for OpenID4VP verifiers
+  trust <file> [verifiers|issuers|both|signing]
+                                trust a CA (or verifier) certificate, PEM or DER, for OpenID4VP verifiers (default),
+                                X.509 credential issuers, or CAs of our signing certificates (CAWG)
+  enroll <url> <email>          get a CAWG signing certificate for a new key from a CA's invitation; then confirm
+                                the fingerprint on the CA's site, or give the emailed code with `code`
+  code <enrollment> <code>      the code the CA emailed
+  renew <enrollment> <url>      renew an enrollment's certificate (new key) with a fresh invitation
+  revoke <enrollment> <url> [reason]
+                                revoke an enrollment's certificate with a fresh invitation (default keyCompromise)
+  certificates                  list enrollments and signing certificates
+  chain <enrollment>            print a certificate's PEM chain
+  signoff <url>                 answer a CAWG sign-off (or delegation) invitation; its request follows
+  signoffs                      list sign-off requests: what to sign, under which delegation, and how they ended
+  approve <signoff> [enrollment]
+                                sign (or grant) with a signing certificate (default: the newest that fits)
+  decline-signoff <id> [reason] decline a sign-off request
+  grants                        list delegations we granted, with notices of what was signed under them
+  revoke-grant <grant> [reason] revoke a delegation we granted
+  check-grant <grant>           reconnect to a grant's requester to receive notices it kept
   untrust <sha256>              stop trusting a certificate
   security                      how the wallet file opens (keychain, passphrase)
   passphrase [remove]           set or change the wallet's passphrase (a way in without the keychain), or remove it
@@ -329,7 +347,11 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         }
         "trusted" => {
             for t in agent.trusted_certificates() {
-                let uses: Vec<&str> = t.uses.iter().map(|u| if *u == owt_agent::oid4vp::TrustUse::Issuers { "issuers" } else { "verifiers" }).collect();
+                let uses: Vec<&str> = t.uses.iter().map(|u| match u {
+                    owt_agent::oid4vp::TrustUse::Verifiers => "verifiers",
+                    owt_agent::oid4vp::TrustUse::Issuers => "issuers",
+                    owt_agent::oid4vp::TrustUse::Signing => "signing certificates",
+                }).collect();
                 println!("{}  {}  {}  for {}  until {}", &t.sha256[..12], if t.is_ca { "CA  " } else { "cert" }, t.subject, uses.join(", "), t.not_after);
             }
         }
@@ -339,7 +361,8 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
                 [file, "verifiers"] => (file, vec![owt_agent::oid4vp::TrustUse::Verifiers]),
                 [file, "issuers"] => (file, vec![owt_agent::oid4vp::TrustUse::Issuers]),
                 [file, "both"] => (file, vec![owt_agent::oid4vp::TrustUse::Verifiers, owt_agent::oid4vp::TrustUse::Issuers]),
-                _ => bail!("trust <file> [verifiers|issuers|both]"),
+                [file, "signing"] => (file, vec![owt_agent::oid4vp::TrustUse::Signing]),
+                _ => bail!("trust <file> [verifiers|issuers|both|signing]"),
             };
             let bytes = std::fs::read(file)?;
             let text = match String::from_utf8(bytes) {
@@ -348,6 +371,131 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             };
             let t = agent.trust_certificate_for(&text, &uses)?;
             println!("trusting {:?} certified by {} ({})", t.uses, t.subject, &t.sha256[..12]);
+        }
+        "enroll" => {
+            let [url, email] = rest.as_slice() else { bail!("enroll <invitation-url> <email>") };
+            let e = agent.enroll_certificate(url, email, None).await?;
+            println!("enrollment {} for {}: key {}, fingerprint {}", &e.id[..8], e.email, e.key_did(), e.fingerprint());
+        }
+        "code" => {
+            let [id, code] = rest.as_slice() else { bail!("code <enrollment> <code>") };
+            let id = find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?;
+            agent.submit_enrollment_code(&id, code).await?;
+            println!("sent");
+        }
+        "renew" => {
+            let [id, url] = rest.as_slice() else { bail!("renew <enrollment> <invitation-url>") };
+            let old = agent.enrollment(&find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?)?;
+            let e = agent.enroll_certificate(url, &old.email, Some(&old.id)).await?;
+            println!("renewal {} with key {}", &e.id[..8], e.key_did());
+        }
+        "revoke" => {
+            let [id, url, reason @ ..] = rest.as_slice() else { bail!("revoke <enrollment> <invitation-url> [reason]") };
+            let id = find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?;
+            agent.revoke_certificate(&id, url, reason.first().copied().unwrap_or("keyCompromise")).await?;
+            println!("revoked");
+        }
+        "certificates" => {
+            for e in agent.enrollments() {
+                let state = serde_json::to_value(e.state)?;
+                print!("{}  {}  {}  fingerprint {}", &e.id[..8], state.as_str().unwrap_or_default(), e.email, e.fingerprint());
+                if let Some(c) = &e.certificate {
+                    print!("  serial {}  until {}  via {}", c.serial, c.not_after, c.trusted_via);
+                    if let Some(why) = &c.revoked {
+                        print!("  revoked ({why})");
+                    }
+                }
+                if let Some(error) = &e.error {
+                    print!("  {error}");
+                }
+                println!();
+            }
+        }
+        "chain" => {
+            let [id] = rest.as_slice() else { bail!("chain <enrollment>") };
+            let e = agent.enrollment(&find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?)?;
+            print!("{}", e.certificate.map(|c| c.chain_pem).unwrap_or_default());
+        }
+        "signoff" => {
+            let [url] = rest.as_slice() else { bail!("signoff <invitation-url>") };
+            let s = agent.accept_signoff_invitation(url).await?;
+            println!("sign-off {}: connected, waiting for the request", &s.id[..8]);
+        }
+        "signoffs" => {
+            for s in agent.signoffs() {
+                let state = serde_json::to_value(s.state)?;
+                let body = s.request.clone().unwrap_or_default();
+                print!("{}  {}  {}", &s.id[..8], state.as_str().unwrap_or_default(), s.mode.as_deref().unwrap_or("-"));
+                if let Some(purpose) = body["purpose"].as_str() {
+                    print!("  {purpose:?}");
+                }
+                if let Some(title) = body["asset"]["title"].as_str() {
+                    print!("  asset {title}");
+                }
+                if let Some(scope) = body["delegation"]["scope"].as_object() {
+                    print!("  scope {} {}", scope["production"], scope["uses"]);
+                }
+                let assertions: Vec<&str> = body["assertions"].as_array().into_iter().flatten().filter_map(|a| a["label"].as_str()).collect();
+                if !assertions.is_empty() {
+                    print!("  assertions {}", assertions.join(","));
+                }
+                if s.consent.is_some() {
+                    print!("  with consent");
+                }
+                if let Some(blocker) = s.blocker.as_ref().filter(|_| s.state == owt_agent::SignoffState::RequestReceived) {
+                    print!("  can't approve: {blocker}");
+                }
+                if let Some(label) = s.ack.as_ref().and_then(|a| a["manifest_label"].as_str()) {
+                    print!("  manifest {label}");
+                }
+                if let Some(error) = &s.error {
+                    print!("  {error}");
+                }
+                println!();
+            }
+        }
+        "approve" => {
+            let [id, enrollment @ ..] = rest.as_slice() else { bail!("approve <signoff> [enrollment]") };
+            let id = find_id("sign-off", agent.signoffs().into_iter().map(|s| s.id), id)?;
+            let enrollment = match enrollment.first() {
+                Some(e) => Some(find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), e)?),
+                None => None,
+            };
+            agent.approve_signoff(&id, enrollment.as_deref()).await?;
+            println!("approved");
+        }
+        "decline-signoff" => {
+            let [id, reason @ ..] = rest.as_slice() else { bail!("decline-signoff <id> [reason]") };
+            let id = find_id("sign-off", agent.signoffs().into_iter().map(|s| s.id), id)?;
+            let reason = (!reason.is_empty()).then(|| reason.join(" "));
+            agent.decline_signoff(&id, reason.as_deref()).await?;
+            println!("declined");
+        }
+        "grants" => {
+            for g in agent.grants() {
+                let subject = &g.credential["credentialSubject"];
+                print!("{}  to {}  {} {}  until {}", g.id, subject["id"].as_str().unwrap_or_default(), subject["scope"]["production"], subject["scope"]["uses"], g.credential["validUntil"].as_str().unwrap_or_default());
+                if let Some(why) = &g.revoked {
+                    print!("  revoked {why}");
+                }
+                println!();
+                for n in &g.notices {
+                    println!("    signed {} ({}) at {}", n["manifest_label"].as_str().unwrap_or_default(), n["asset_sha256"].as_str().unwrap_or_default(), n["signed_at"]);
+                }
+            }
+        }
+        "revoke-grant" => {
+            let [id, reason @ ..] = rest.as_slice() else { bail!("revoke-grant <grant> [reason]") };
+            let id = find_id("grant", agent.grants().into_iter().map(|g| g.id), id)?;
+            let reason = (!reason.is_empty()).then(|| reason.join(" "));
+            agent.revoke_grant(&id, reason.as_deref()).await?;
+            println!("revoked");
+        }
+        "check-grant" => {
+            let [id] = rest.as_slice() else { bail!("check-grant <grant>") };
+            let id = find_id("grant", agent.grants().into_iter().map(|g| g.id), id)?;
+            agent.check_grant_notices(&id).await?;
+            println!("asked");
         }
         "untrust" => {
             let [prefix] = rest.as_slice() else { bail!("untrust <sha256>") };

@@ -73,6 +73,12 @@ pub enum AgentEvent {
     /// wallet holds what it asks for.
     ProofRequested { exchange: crate::store::ProofExchange, can_answer: bool },
     ProofExchangeUpdated { exchange: crate::store::ProofExchange },
+    /// A CAWG certificate enrollment changed (as [`crate::cawg::Enrollment::public`] shows it).
+    EnrollmentUpdated { enrollment: Value },
+    /// A CAWG sign-off changed (as [`crate::signoff::Signoff::public`] shows it): a request to approve, or progress.
+    SignoffUpdated { signoff: Value },
+    /// A delegation we granted changed: a notice of an asset signed under it, or a revocation.
+    GrantUpdated { grant: Value },
     /// Messages a mediator delivered (picked up or live).
     MessagesDelivered { count: usize },
     TransportClosed { uri: String },
@@ -93,6 +99,8 @@ pub(crate) struct Inner {
     pub(crate) reconnecting: std::sync::atomic::AtomicBool,
     /// Credential status lists fetched lately.
     pub(crate) status_lists: crate::status::StatusListCache,
+    /// Connections whose messages go only over the peer's WebSocket, which must stay open (CAWG enrollments).
+    pub(crate) websocket_only: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -158,8 +166,8 @@ struct Route {
 /// Find the transport endpoint and routing keys of a DID document's DIDComm v2 services. A service whose URI is
 /// a DID (a mediator's routing DID) routes through that DID: its endpoint, with its key agreement key as the
 /// first routing key.
-fn route_to(doc: &DidDoc, resolver: &dyn DidResolver) -> Result<Route> {
-    let transport = |uri: &str| is_http(uri) || is_websocket(uri);
+fn route_to(doc: &DidDoc, resolver: &dyn DidResolver, websocket_only: bool) -> Result<Route> {
+    let transport = |uri: &str| is_websocket(uri) || (!websocket_only && is_http(uri));
     for service in doc.didcomm_v2_services() {
         if service.uri.starts_with("did:") {
             let Ok(mediator) = resolver.resolve(&service.uri) else { continue };
@@ -196,6 +204,7 @@ impl Agent {
                 pending: Mutex::new(HashMap::new()),
                 reconnecting: Default::default(),
                 status_lists: Default::default(),
+                websocket_only: Default::default(),
             }),
         })
     }
@@ -333,6 +342,13 @@ impl Agent {
     /// which makes the connection on the inviter's side.
     pub async fn accept_invitation(&self, invitation: &str) -> Result<Connection> {
         let invitation = OutOfBandInvitation::parse(invitation)?;
+        // Connecting would use up the CA's single-use invitation
+        if invitation.goal_code.as_deref() == Some(crate::cawg::GOAL_CODE) {
+            return Err(AgentError::Invitation("this is a CA's certificate enrollment invitation: enroll with it (Certificates) instead".into()));
+        }
+        if matches!(invitation.goal_code.as_deref(), Some(crate::signoff::GOAL_SIGNOFF | crate::signoff::GOAL_DELEGATE)) {
+            return Err(AgentError::Invitation("this is a CAWG sign-off invitation: open it as a sign-off request instead".into()));
+        }
         let own = self.create_did().await?;
         self.connect(&invitation, own).await
     }
@@ -360,7 +376,7 @@ impl Agent {
             let mut store = self.store();
             // The inviter's DID must resolve, and its long form is what later short forms refer to
             let doc = owt_didcomm::did::resolve_local(&invitation.from)?;
-            route_to(&doc, &*store).map_err(|e| AgentError::Invitation(e.to_string()))?;
+            route_to(&doc, &*store, false).map_err(|e| AgentError::Invitation(e.to_string()))?;
             store.remember_did(&invitation.from);
             let connection = Connection {
                 id: uuid::Uuid::new_v4().to_string(),
@@ -533,7 +549,7 @@ impl Agent {
                 .own_did(&connection.our_did)
                 .ok_or_else(|| AgentError::NotFound(format!("our DID {}", connection.our_did)))?;
             let their_doc = store.resolve(&connection.their_did)?;
-            let route = route_to(&their_doc, &*store)?;
+            let route = route_to(&their_doc, &*store, self.websocket_only(&store, connection_id))?;
             message.from = Some(own.did.clone());
             message.to = Some(vec![connection.their_did.clone()]);
             if message.from_prior.is_none() {
@@ -687,8 +703,11 @@ impl Agent {
         }
         // A reply someone is waiting for
         if connection_id.is_some() {
-            if let Some(thid) = &unpacked.message.thid {
-                let waiting = self.inner.pending.lock().unwrap().remove(thid);
+            // A problem report names the thread it ends as its parent
+            let message = &unpacked.message;
+            let threads = [message.thid.clone(), message.pthid.clone().filter(|_| message.type_ == PROBLEM_REPORT)];
+            for thid in threads.into_iter().flatten() {
+                let waiting = self.inner.pending.lock().unwrap().remove(&thid);
                 if let Some(waiting) = waiting {
                     let _ = waiting.send(unpacked.message);
                     return Ok(());
@@ -747,6 +766,19 @@ impl Agent {
             PRESENT_PROOF_REQUEST | PRESENT_PROOF_ACK | PRESENT_PROOF_PROBLEM_REPORT => {
                 self.handle_proof_message(&connection_id, &message).await?;
             }
+            t if crate::signoff::is_signoff(t) => {
+                if !self.handle_signoff_message(&connection_id, &message).await? {
+                    self.emit(AgentEvent::Unhandled { connection_id: Some(connection_id), message: serde_json::to_value(&message).unwrap() });
+                }
+            }
+            PROBLEM_REPORT if self.handle_signoff_message(&connection_id, &message).await? => {}
+            t if crate::cawg::is_cawg(t) => {
+                if !self.handle_enrollment_message(&connection_id, &message).await? {
+                    self.emit(AgentEvent::Unhandled { connection_id: Some(connection_id), message: serde_json::to_value(&message).unwrap() });
+                }
+            }
+            // The end of an enrollment
+            PROBLEM_REPORT if self.handle_enrollment_message(&connection_id, &message).await? => {}
             PROBLEM_REPORT | PICKUP_PROBLEM_REPORT => {
                 self.emit(AgentEvent::ProblemReport { connection_id: Some(connection_id), body: message.body.clone() })
             }
