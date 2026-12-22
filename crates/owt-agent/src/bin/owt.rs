@@ -94,7 +94,7 @@ struct Args {
 }
 
 fn parse_args() -> anyhow::Result<Args> {
-    let mut config = AgentConfig { data_file: Some(PathBuf::from("wallet.owt.json")), ..Default::default() };
+    let mut config = AgentConfig { data_file: Some(PathBuf::from("wallet.owt.json")), hosts: owt_agent::Hosts::from_env(), ..Default::default() };
     let mut bind = Some(SocketAddr::from(([127, 0, 0, 1], 7070)));
     let mut mediator = None;
     let mut restore = None;
@@ -571,8 +571,17 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             let chosen = choices(agent, picks)?;
             for (query, shared) in agent.proof_request_preview(&id, &chosen)? {
                 println!("{query}: credential {} ({})", &shared.credential_id[..8], shared.credential_type);
+                if let Some(reason) = &shared.reason {
+                    println!("  why: {reason}");
+                }
                 for (path, value) in shared.disclosed {
                     println!("    {} = {value}", serde_json::to_string(&path)?);
+                }
+                for (path, value) in shared.always {
+                    println!("    {} = {value} (always shown)", serde_json::to_string(&path)?);
+                }
+                for pointer in shared.missing {
+                    println!("    {pointer}: asked for, but not in the credential");
                 }
             }
             if command == "present" {

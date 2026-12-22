@@ -1,6 +1,7 @@
 //! Linked Data Proofs with Ed25519: `Ed25519Signature2018` (a detached JWS) and `Ed25519Signature2020`
 //! (a multibase `proofValue`), signed over
-//! `sha256(canonical proof options) ‖ sha256(canonical document)` as jsonld-signatures does.
+//! `sha256(canonical proof options) ‖ sha256(canonical document)` as jsonld-signatures does. Also the Data Integrity
+//! cryptosuites that sign the same bytes: `eddsa-rdfc-2022` (Ed25519) and, to verify, `ecdsa-rdfc-2019` with P-256.
 
 use owt_didcomm::did::{did_of, DidResolver};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode, base58_decode, base58_encode};
@@ -15,6 +16,11 @@ pub const ED25519_SIGNATURE_2018: &str = "Ed25519Signature2018";
 pub const ED25519_SIGNATURE_2020: &str = "Ed25519Signature2020";
 pub const ED25519_2020_CONTEXT: &str = "https://w3id.org/security/suites/ed25519-2020/v1";
 pub const SECURITY_V2_CONTEXT: &str = "https://w3id.org/security/v2";
+
+/// The proof type of every Data Integrity cryptosuite.
+pub const DATA_INTEGRITY_PROOF: &str = "DataIntegrityProof";
+pub const EDDSA_RDFC_2022: &str = "eddsa-rdfc-2022";
+pub const ECDSA_RDFC_2019: &str = "ecdsa-rdfc-2019";
 
 pub const ASSERTION_METHOD: &str = "assertionMethod";
 pub const AUTHENTICATION: &str = "authentication";
@@ -119,6 +125,36 @@ pub fn sign(document: &Value, options: &ProofOptions, key: &Ed25519KeyPair, load
     Ok(document)
 }
 
+/// Signs a document with a `DataIntegrityProof` of cryptosuite `eddsa-rdfc-2022`, for authentication over a
+/// verifier's `challenge` and `domain`. The document's own contexts must define the proof's terms, as
+/// `https://www.w3.org/ns/credentials/v2` does.
+pub fn sign_eddsa_rdfc_2022(
+    document: &Value,
+    verification_method: &str,
+    challenge: &str,
+    domain: &str,
+    created: &str,
+    key: &Ed25519KeyPair,
+    loader: &dyn DocumentLoader,
+) -> Result<Value> {
+    let mut document = document.clone();
+    document.as_object_mut().ok_or_else(|| malformed("not a JSON-LD object"))?.remove("proof");
+    let proof = json!({
+        "type": DATA_INTEGRITY_PROOF,
+        "cryptosuite": EDDSA_RDFC_2022,
+        "created": created,
+        "verificationMethod": verification_method,
+        "proofPurpose": AUTHENTICATION,
+        "challenge": challenge,
+        "domain": domain,
+    });
+    let Value::Object(mut proof) = proof else { unreachable!() };
+    let signature = key.sign(&verify_data(&document, &proof, loader)?);
+    proof.insert("proofValue".into(), json!(format!("z{}", base58_encode(signature))));
+    document["proof"] = Value::Object(proof);
+    Ok(document)
+}
+
 /// Verifies a document's proof: its signature, by a key of the DID that the verification method belongs to and
 /// that the DID lists for `purpose`, and the challenge and domain when given.
 pub fn verify(
@@ -135,8 +171,10 @@ pub fn verify(
         _ => return Err(invalid("no proof")),
     };
     let proof_type = proof.get("type").and_then(Value::as_str).unwrap_or_default();
-    if !supported_proof_type(proof_type) {
-        return Err(Error::Unsupported(format!("proof type {proof_type}")));
+    let cryptosuite = proof.get("cryptosuite").and_then(Value::as_str).unwrap_or_default();
+    let data_integrity = proof_type == DATA_INTEGRITY_PROOF && matches!(cryptosuite, EDDSA_RDFC_2022 | ECDSA_RDFC_2019);
+    if !data_integrity && !supported_proof_type(proof_type) {
+        return Err(Error::Unsupported(format!("proof type {proof_type} {cryptosuite}")));
     }
     if proof.get("proofPurpose").and_then(Value::as_str) != Some(purpose) {
         return Err(invalid(format!("proof purpose is not {purpose}")));
@@ -172,8 +210,9 @@ pub fn verify(
         _ => return Err(Error::Unsupported(format!("proof purpose {purpose}"))),
     }
     .ok_or_else(|| invalid(format!("{vm} is not an {purpose} key of {controller}")))?;
-    if !matches!(method.key, PublicKey::Ed25519(_)) {
-        return Err(Error::Unsupported("a key that is not Ed25519".into()));
+    let p256 = data_integrity && cryptosuite == ECDSA_RDFC_2019;
+    if !matches!((&method.key, p256), (PublicKey::Ed25519(_), false) | (PublicKey::P256(_), true)) {
+        return Err(Error::Unsupported(format!("a {} key for a {proof_type} {cryptosuite} proof", method.key.crv())));
     }
 
     let data = verify_data(document, proof, loader)?;
@@ -194,7 +233,7 @@ pub fn verify(
     } else {
         let value = proof.get("proofValue").and_then(Value::as_str).ok_or_else(|| invalid("no proofValue"))?;
         let encoded = value.strip_prefix('z').ok_or_else(|| malformed("proofValue is not base58btc multibase"))?;
-        method.key.verify_ed25519(&data, &base58_decode(encoded)?)?;
+        method.key.verify(if p256 { "ES256" } else { "EdDSA" }, &data, &base58_decode(encoded)?)?;
     }
     Ok(VerifiedProof {
         proof_type: proof_type.to_string(),

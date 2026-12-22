@@ -68,6 +68,7 @@ pub(crate) fn references(credential: &StoredCredential) -> Result<Vec<StatusRefe
         StoredCredential::Mdoc(doc) => Ok(doc.status.clone().into_iter().collect()),
         StoredCredential::SdJwt(vc) => Ok(status::sd_jwt_status(&vc.claims).map_err(|e| problem(e.to_string()))?.into_iter().collect()),
         StoredCredential::JsonLd(vc) => status::ld_status(&vc.credential).map_err(|e| problem(e.to_string())),
+        StoredCredential::Sd(vc) => status::ld_status(&vc.base_credential).map_err(|e| problem(e.to_string())),
     }
 }
 
@@ -145,6 +146,9 @@ impl Agent {
     }
 
     async fn read_status(&self, credential: &StoredCredential, reference: &StatusReference) -> Result<Status> {
+        if let StoredCredential::Sd(vc) = credential {
+            return self.read_sd_status(vc, reference).await;
+        }
         let url = reference.list_url();
         checked_url(url, "status list")?;
         let now = now_seconds();
@@ -183,10 +187,8 @@ impl Agent {
 
     /// A list's body: from the cache while it is fresh, else fetched.
     async fn status_list_body(&self, url: &str, accept: &str) -> Result<Vec<u8>> {
-        if let Some((body, fresh_until)) = self.inner.status_lists.0.lock().unwrap().get(url) {
-            if *fresh_until > now_seconds() {
-                return Ok(body.clone());
-            }
+        if let Some(body) = self.kept_status_list(url) {
+            return Ok(body);
         }
         let response = self.inner.http.get(url).header("accept", accept).send().await?;
         let status = response.status();
@@ -200,7 +202,12 @@ impl Agent {
         Ok(bytes.to_vec())
     }
 
-    fn keep_status_list(&self, url: &str, body: Vec<u8>, fresh_until: u64) {
+    /// A list fetched before, while it is fresh.
+    pub(crate) fn kept_status_list(&self, url: &str) -> Option<Vec<u8>> {
+        self.inner.status_lists.0.lock().unwrap().get(url).filter(|(_, fresh_until)| *fresh_until > now_seconds()).map(|(body, _)| body.clone())
+    }
+
+    pub(crate) fn keep_status_list(&self, url: &str, body: Vec<u8>, fresh_until: u64) {
         self.inner.status_lists.0.lock().unwrap().insert(url.to_string(), (body, fresh_until));
     }
 

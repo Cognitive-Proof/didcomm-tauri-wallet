@@ -6,6 +6,7 @@
 //! - A mediator: Coordinate Mediation 2.0, Message Pickup 4.0 (polling and live delivery), sending to DIDs
 //!   whose endpoint is a mediator's routing DID
 //! - Credentials as holder: Issue Credential 2.0 with SD-JWT VC, Present Proof 2.0 with DCQL (see `owt-vc`)
+//! - Selective-disclosure W3C credentials (`ecdsa-sd-2023`) over the same protocols, with Utopia World's formats
 //! - CAWG Certificate Enrollment 1.0 as the applicant: X.509 signing certificates for keys the wallet holds
 //! - CAWG Sign-off 1.0 as the wallet: identity assertions for C2PA manifests, consent, delegations
 //! - HTTP and WebSocket transports (inbound HTTP for an agent with an endpoint)
@@ -23,11 +24,13 @@ pub mod error;
 pub mod ld;
 pub mod mediation;
 pub mod protocols;
+pub mod sdvc;
 pub mod signoff;
 pub mod status;
 pub mod store;
 pub mod transport;
 pub mod vault;
+pub mod web;
 
 pub use backup::{BackupStatus, RecoveryKey};
 pub use cawg::{Enrollment, EnrollmentState, SigningCertificate};
@@ -37,6 +40,7 @@ pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
 pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};
 pub use error::{AgentError, Result};
 pub use mediation::Migration;
+pub use web::Hosts;
 pub use vault::{KeyStore, MemoryKeyStore, OsKeychain, SlotKind, Unlock};
 pub use credentials::{CredentialSummary, SharedCredential};
 pub use store::{
