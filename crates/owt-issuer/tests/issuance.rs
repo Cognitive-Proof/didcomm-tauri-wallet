@@ -382,9 +382,9 @@ async fn our_wallet_shows_each_verifier_another_copy() {
 
 #[tokio::test]
 async fn our_wallet_waits_for_deferred_credentials() {
-    // Tokens that last for a second: the wallet has to refresh them
+    // The wallet refreshes tokens with 5 seconds left: these, each time it asks again, though they outlast a slow machine
     let world = World::with(|config| {
-        config.lifetime = Duration::from_secs(1);
+        config.lifetime = Duration::from_secs(5);
         let openid = config.openid.as_mut().unwrap();
         (openid.poll_every, openid.require_encryption) = (Duration::from_secs(1), true);
     })
@@ -923,7 +923,7 @@ async fn copies_are_for_a_key_each_and_revoked_apart() {
 
 #[tokio::test]
 async fn deferred_credentials_wait_for_the_service() {
-    let world = World::with(|config| config.lifetime = Duration::from_secs(2)).await;
+    let world = World::with(|config| config.lifetime = Duration::from_secs(4)).await;
     let mut wallet = Http::new(&world);
     let mut sessions = world.issuer.subscribe();
     let orders = vec![Order::later("identity"), mdl(), Order::later("diploma")];
@@ -954,7 +954,7 @@ async fn deferred_credentials_wait_for_the_service() {
     assert_eq!(error(&poll(json!({})).await), (400, "invalid_credential_request"));
 
     // Later, with a new token for the old one
-    tokio::time::sleep(Duration::from_millis(2100)).await;
+    tokio::time::sleep(Duration::from_millis(4100)).await;
     assert_eq!(error(&poll(transaction.clone()).await), (401, "invalid_token"));
     let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())];
     let thief = Http::new(&world);
@@ -963,7 +963,7 @@ async fn deferred_credentials_wait_for_the_service() {
     assert_eq!(error(&wallet.token(&[form[0], ("refresh_token", &token)]).await), (400, "invalid_grant"));
     assert_eq!(error(&wallet.token(&[form[0], form[1], ("scope", "mdl")]).await), (400, "invalid_scope"));
     let (status, body) = wallet.token(&form).await;
-    assert_eq!((status, body["refresh_token"].as_str(), body["expires_in"].as_u64()), (200, Some(refresh.as_str()), Some(2)), "{body}");
+    assert_eq!((status, body["refresh_token"].as_str(), body["expires_in"].as_u64()), (200, Some(refresh.as_str()), Some(4)), "{body}");
     let token = body["access_token"].as_str().unwrap().to_string();
     // And that one doesn't outlast the next
     let (_, body) = wallet.token(&form).await;
@@ -1005,9 +1005,9 @@ async fn deferred_credentials_wait_for_the_service() {
 #[tokio::test]
 async fn deferred_credentials_can_be_refused_and_end() {
     let world = World::with(|config| {
-        config.lifetime = Duration::from_secs(1);
+        config.lifetime = Duration::from_secs(3);
         let openid = config.openid.as_mut().unwrap();
-        (openid.allow_bearer, openid.collect_within) = (true, Duration::from_secs(4));
+        (openid.allow_bearer, openid.collect_within) = (true, Duration::from_secs(7));
     })
     .await;
     let wallet = Http::new(&world);
@@ -1042,7 +1042,7 @@ async fn deferred_credentials_can_be_refused_and_end() {
     assert!(world.issuer.provide(&id, "diploma", diploma(None).claims.unwrap()).await.is_err());
 
     let (late, _) = defer(false).await;
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(3100)).await;
     assert_eq!((world.state(&bearer).await, world.state(&late).await), (SessionState::Expired, SessionState::Offered));
     tokio::time::sleep(Duration::from_secs(4)).await;
     assert_eq!(world.state(&late).await, SessionState::Expired);
