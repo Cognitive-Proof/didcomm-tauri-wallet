@@ -8,6 +8,9 @@
 // report what it received. On start it prints one line of JSON to stdout:
 //   {"ready":true,"control":"http://127.0.0.1:<port>","didcomm":"http://127.0.0.1:<port>"}
 //
+// As holder it has credentials that it issues to itself (/hold), and presents them: over DIDComm to whoever asks on a
+// connection, and over OpenID4VP to a link (/oid4vp/answer).
+//
 // As issuer and verifier it offers SD-JWT VC credentials (Issue Credential 2.0, signed with a did:key) and asks for
 // DCQL presentations (Present Proof 2.0), issuing and verifying automatically.
 //
@@ -569,7 +572,8 @@ const routes: Record<string, Handler> = {
   // Credo signs CWT lists only with X.509. An entry goes in a credential as `status: { status_list: { idx, uri } }`
   'POST /status-list': async (body) => {
     const id = crypto.randomUUID()
-    const uri = `${openidBase}/status/${id}`
+    // `base`: a published https address that the test maps to `openid`, for those that fetch https only
+    const uri = `${body.base ?? openidBase}/status/${id}`
     const format = body.format === 'cwt' ? 'cwt' : 'jwt'
     const signer = (body.signer as ListSigner | undefined) ?? (format === 'cwt' ? 'issuer' : 'did')
     const { statusList } = await agent.tokenStatusList.createTokenStatusList({
@@ -600,7 +604,7 @@ const routes: Record<string, Handler> = {
   // /issuer-did), served at `uri`. Credo doesn't check these itself, but signs them like any credential
   'POST /bitstring-list': async (body) => {
     const id = crypto.randomUUID()
-    const uri = `${openidBase}/bitstring/${id}`
+    const uri = `${body.base ?? openidBase}/bitstring/${id}`
     const list = { issuer: String(body.issuer), purpose: String(body.purpose ?? 'revocation'), bits: new Uint8Array(16 * 1024), uri }
     bitstringLists.set(id, { ...list, credential: await signBitstringList(list) })
     return { id, uri, context: STATUS_CONTEXT }
@@ -619,6 +623,80 @@ const routes: Record<string, Handler> = {
   'GET /x509/verifier-root': async () => {
     const { root, leaf } = await verifierCertificates()
     return { root: root.toString('pem'), leafSha256: Buffer.from(await crypto.subtle.digest('SHA-256', leaf.rawCertificate)).toString('base64url') }
+  },
+  // Holder: a credential from the issuer's key above, bound to a key of this agent. As SD-JWT VC, bound to a did:key or
+  // (binding 'jwk') to a bare P-256 key; as mdoc, by the X.509 issuer; or as JSON-LD, by `credential.issuer`
+  'POST /hold': async (body) => {
+    const p256 = async () => {
+      const key = await agent.kms.createKey({ type: { kty: 'EC', crv: 'P-256' } })
+      return { id: key.keyId, jwk: Kms.PublicJwk.fromPublicJwk(key.publicJwk) }
+    }
+    const newDid = async () => {
+      const did = (await agent.dids.create({ method: 'key', options: { createKey: { type: { kty: 'OKP', crv: 'Ed25519' } } } })).didState.did
+      if (!did) throw new Error('could not create a did:key')
+      return { did, didUrl: `${did}#${did.slice('did:key:'.length)}` }
+    }
+    if (body.format === 'mso_mdoc') {
+      const key = await p256()
+      const status = body.status as { idx: number; uri: string } | undefined
+      const mdoc = await agent.mdoc.sign({
+        docType: String(body.doctype),
+        namespaces: body.claims as never,
+        holderKey: key.jwk,
+        issuerCertificate: (await issuerCertificates()).mdoc,
+        validityInfo: { validUntil: new Date(Date.now() + 86400000) },
+        statusInfo: status && { index: status.idx, uri: status.uri },
+      })
+      mdoc.deviceKeyId = key.id
+      await agent.mdoc.store({ record: credoCore.MdocRecord.fromMdoc(mdoc) })
+      return { issuer: null }
+    }
+    if (body.format === 'ldp_vc') {
+      const holder = await newDid()
+      const { issuer, ...rest } = body.credential as { issuer: string; credentialSubject: Record<string, unknown> }
+      const signed = await agent.w3cCredentials.signCredential({
+        format: credoCore.ClaimFormat.LdpVc,
+        credential: credoCore.JsonTransformer.fromJSON(
+          { ...rest, issuer, credentialSubject: { id: holder.did, ...rest.credentialSubject } },
+          credoCore.W3cCredential,
+        ),
+        proofType: 'Ed25519Signature2018',
+        verificationMethod: `${issuer}#${issuer.slice('did:key:'.length)}`,
+      })
+      await agent.w3cCredentials.store({ record: credoCore.W3cCredentialRecord.fromCredential(signed) })
+      return { issuer, holder: holder.did }
+    }
+    const didUrl = await issuerDidUrl()
+    const claims = body.claims as Record<string, unknown>
+    const key = body.binding === 'jwk' ? await p256() : undefined
+    const holder = key ? undefined : await newDid()
+    const sdJwtVc = await agent.sdJwtVc.sign({
+      payload: { vct: String(body.vct), ...claims, ...(body.status ? { status: { status_list: body.status } } : {}) } as never,
+      holder: key ? { method: 'jwk', jwk: key.jwk } : { method: 'did', didUrl: holder!.didUrl },
+      issuer: { method: 'did', didUrl },
+      disclosureFrame: { _sd: Object.keys(claims) } as never,
+    })
+    if (key) sdJwtVc.kmsKeyId = key.id
+    await agent.sdJwtVc.store({ record: credoCore.SdJwtVcRecord.fromSdJwtVc(sdJwtVc) })
+    return { issuer: didUrl.split('#')[0], holder: holder?.did ?? null }
+  },
+  // Holder: answer an OpenID4VP link with the credentials that match, or decline it. `trust`: the verifier's CA (PEM)
+  'POST /oid4vp/answer': async (body) => {
+    const api = agent.modules.openid4vc.holder
+    const resolved = await api.resolveOpenId4VpAuthorizationRequest(String(body.link), {
+      trustedCertificates: body.trust ? [String(body.trust)] : undefined,
+    })
+    const authorizationRequestPayload = resolved.authorizationRequestPayload
+    const verifier = (resolved.verifier as { effectiveClientIdPrefix?: string } | undefined) ?? null
+    if (body.decline) {
+      const declined = await api.declineOpenId4VpAuthorizationRequest({ authorizationRequestPayload })
+      return { verifier, declined }
+    }
+    const answered = await api.acceptOpenId4VpAuthorizationRequest({
+      authorizationRequestPayload,
+      dcql: { credentials: api.selectCredentialsForDcqlRequest(resolved.dcql!.queryResult) },
+    })
+    return { verifier, ok: answered.ok, response: answered.serverResponse ?? null, redirectUri: answered.redirectUri ?? null }
   },
   'POST /oid4vp/session': async (body) => {
     const api = agent.modules.openid4vc.verifier!

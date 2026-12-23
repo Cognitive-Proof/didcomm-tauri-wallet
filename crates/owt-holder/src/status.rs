@@ -190,7 +190,9 @@ impl Agent {
         if let Some(body) = self.kept_status_list(url) {
             return Ok(body);
         }
-        let response = self.http().get(url).header("accept", accept).send().await?;
+        // http is on this machine already (see `checked_url`)
+        let place = if url.starts_with("http://") { checked_url(url, "status list")? } else { self.web().hosts.locate(url)? };
+        let response = self.http().get(place).header("accept", accept).send().await?;
         let status = response.status();
         if !status.is_success() {
             return Err(problem(format!("the status list at {url} answered {status}")));

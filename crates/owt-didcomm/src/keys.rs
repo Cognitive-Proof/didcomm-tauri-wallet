@@ -216,6 +216,14 @@ impl P256KeyPair {
         Self { p256_secret: Zeroizing::new(sk.to_bytes().into()) }
     }
 
+    /// The key in a PKCS #8 PEM file (`BEGIN PRIVATE KEY`), such as goes with a certificate.
+    pub fn from_pem(pem: &str) -> Result<Self> {
+        use p256::pkcs8::DecodePrivateKey as _;
+        // What is wrong with it is not told: it is a secret
+        let sk = p256::SecretKey::from_pkcs8_pem(pem.trim()).map_err(|_| malformed("not a P-256 private key in PKCS #8 PEM"))?;
+        Ok(Self { p256_secret: Zeroizing::new(sk.to_bytes().into()) })
+    }
+
     fn signing_key(&self) -> p256::ecdsa::SigningKey {
         p256::ecdsa::SigningKey::from_bytes(self.p256_secret.as_ref().into()).expect("a valid P-256 secret")
     }
@@ -230,6 +238,12 @@ impl P256KeyPair {
         use p256::ecdsa::signature::Signer as _;
         let signature: p256::ecdsa::Signature = self.signing_key().sign(message);
         signature.to_bytes().into()
+    }
+
+    /// Decrypt a compact ECDH-ES JWE made to this key, as [`crate::jwe::ecdh_es_compact`] makes them.
+    pub fn decrypt(&self, jwe: &str) -> Result<Vec<u8>> {
+        let secret = p256::SecretKey::from_slice(self.p256_secret.as_ref()).expect("a valid P-256 secret");
+        crate::jwe::ecdh_es_compact_decrypt(jwe, &secret)
     }
 }
 
