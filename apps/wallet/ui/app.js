@@ -213,6 +213,11 @@ async function enter(status) {
   await takeLinks()
   // Revocation: check the credentials that have a status, in the background
   invoke('check_credential_statuses').then(refreshCredentials, () => {})
+  // Credentials that issuers give later: ask for those that are due, now and while the wallet is open
+  const collect = () => invoke('collect_openid_offers').catch(() => {})
+  collect()
+  clearInterval(state.collecting)
+  state.collecting = setInterval(collect, 30_000)
   // Trust registries: ask about the issuers again, in the background
   invoke('check_credential_issuers').then(refreshCredentials, () => {})
 }
@@ -345,7 +350,7 @@ async function takeLinks() {
 listen('links-waiting', () => takeLinks())
 
 listen('sign-in-finished', ({ payload }) => {
-  if (payload.ok) notify('Signed in. Credential received')
+  if (payload.ok) notify(`Signed in. ${openidOutcome(payload.offer)}`)
   else notify(`Sign-in: ${payload.error}`, true)
   refreshSoon()
 })
@@ -555,8 +560,42 @@ const hostOf = (url) => {
   }
 }
 
+const openidOutcome = (offer) =>
+  offer.state === 'waiting' ? 'The issuer gives the credential later: the wallet asks for it now and then' : 'Credential received'
+
+const openidOfferTitle = (offer) => offer.credentials.map((c) => c.name || c.vct || c.configuration_id).join(', ')
+const openidOfferFrom = (offer) => (offer.issuer_name ? `${offer.issuer_name} (${hostOf(offer.credential_issuer)})` : hostOf(offer.credential_issuer))
+
+// An accepted offer whose issuer gives (some of) its credentials later
+function openidWaitingCard(offer) {
+  const came = offer.credential_ids.length
+  return el(
+    'li',
+    { cls: 'card' },
+    el('span', { cls: 'kind', text: 'Waiting for the issuer · OpenID4VCI' }),
+    el('div', { cls: 'title', text: openidOfferTitle(offer) }),
+    el('div', { cls: 'muted small', text: `From ${openidOfferFrom(offer)} · ${when(offer.created_at)}` }),
+    el('div', { cls: 'small', text: `The issuer gives ${came ? 'the rest' : 'this'} later. While the wallet is open it asks again by itself, next ${when(offer.check_at)}.` }),
+    came ? el('div', { cls: 'small', text: `${came} of ${offer.credentials.length} received` }) : null,
+    offer.error ? el('div', { cls: 'warn', text: offer.error }) : null,
+    el(
+      'div',
+      { cls: 'actions' },
+      button('Stop waiting', async () => {
+        if (!confirm('Stop waiting? What the issuer has not given yet will not come.')) return
+        await invoke('decline_openid_offer', { id: offer.id })
+        await refreshInbox()
+      }, 'danger'),
+      button('Ask now', async () => {
+        const now = await invoke('collect_openid_offer', { id: offer.id })
+        notify(now.error || (now.state === 'waiting' ? 'Not ready yet' : 'Credential received'), !!now.error)
+        await refreshInbox()
+      }, 'primary'),
+    ),
+  )
+}
+
 function openidOfferCard(offer) {
-  const from = offer.issuer_name ? `${offer.issuer_name} (${hostOf(offer.credential_issuer)})` : hostOf(offer.credential_issuer)
   const code = offer.tx_code
     ? el('input', {
         attrs: {
@@ -572,8 +611,8 @@ function openidOfferCard(offer) {
     'li',
     { cls: 'card' },
     el('span', { cls: 'kind', text: 'Credential offer · OpenID4VCI' }),
-    el('div', { cls: 'title', text: offer.credentials.map((c) => c.name || c.vct || c.configuration_id).join(', ') }),
-    el('div', { cls: 'muted small', text: `From ${from} · ${when(offer.created_at)}` }),
+    el('div', { cls: 'title', text: openidOfferTitle(offer) }),
+    el('div', { cls: 'muted small', text: `From ${openidOfferFrom(offer)} · ${when(offer.created_at)}` }),
     offer.sign_in ? el('div', { cls: 'small', text: 'The issuer asks you to sign in with it first. Its sign-in page opens in your browser.' }) : null,
     offer.error ? el('div', { cls: 'warn', text: offer.error }) : null,
     ...offer.credentials.filter((c) => c.unsupported).map((c) => el('div', { cls: 'warn', text: `${c.name || c.vct || c.configuration_id}: ${c.unsupported}` })),
@@ -598,8 +637,7 @@ function openidOfferCard(offer) {
               code.focus()
               throw 'Type the code the issuer sent you'
             }
-            await invoke('accept_openid_offer', { id: offer.id, txCode })
-            notify('Credential received')
+            notify(openidOutcome(await invoke('accept_openid_offer', { id: offer.id, txCode })))
             await refreshInbox()
           }, 'primary')
         : null,
@@ -816,8 +854,10 @@ async function refreshInbox() {
     ...proofs.filter((p) => p.state === 'request-received').map((p) => ({ kind: 'proof', at: p.created_at, x: p })),
   ].sort((a, b) => b.at - a.at)
   const cards = await Promise.all(waiting.map((w) => (w.kind === 'offer' ? offerCard(w.x) : w.kind === 'openid' ? openidOfferCard(w.x) : w.kind === 'vp' ? openidRequestCard(w.x) : proofCard(w.x))))
-  $('inbox-list').replaceChildren(...cards)
-  $('inbox-empty').hidden = waiting.length > 0
+  // Offers that wait for the issuer come last, and aren't counted: they ask nothing of the user
+  const later = openid.filter((o) => o.state === 'waiting').sort((a, b) => b.created_at - a.created_at)
+  $('inbox-list').replaceChildren(...cards, ...later.map(openidWaitingCard))
+  $('inbox-empty').hidden = waiting.length + later.length > 0
   $('inbox-count').hidden = waiting.length === 0
   $('inbox-count').textContent = String(waiting.length)
 
@@ -825,7 +865,7 @@ async function refreshInbox() {
     ...offers.filter((o) => o.state !== 'offer-received').map((o) => ({ at: o.created_at, text: `Credential · ${formatName[o.format]} · ${o.state}`, x: o })),
     ...proofs.filter((p) => p.state !== 'request-received').map((p) => ({ at: p.created_at, text: `Proof · ${formatName[p.format]} · ${p.state}`, x: p })),
     ...openid
-      .filter((o) => o.state !== 'offer-received')
+      .filter((o) => o.state !== 'offer-received' && o.state !== 'waiting')
       .map((o) => ({ at: o.created_at, text: `Credential · OpenID4VCI · ${o.state}`, from: o.issuer_name || hostOf(o.credential_issuer), x: o })),
     ...vp
       .filter((r) => r.state !== 'request-received')
@@ -903,6 +943,9 @@ async function refreshCredentials() {
           el('div', { cls: 'muted small mono', text: `Issuer ${shortDid(c.issuer)}` }),
           c.format === 'sd-vc' ? fieldList(Object.entries(c.claims)) : scalarClaims(c.claims, c.format),
           el('div', { cls: 'muted small', text: `Received ${when(c.received_at)}` }),
+          c.copies > 1
+            ? el('div', { cls: 'muted small', text: `${c.copies} copies, so that verifiers can't tell by it that they saw the same person · ${c.unused_copies} not shown yet` })
+            : null,
           statusLine(c),
           issuerTrustLine(c.issuer_trust),
           el(

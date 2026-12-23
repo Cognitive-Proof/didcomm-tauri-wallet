@@ -184,6 +184,62 @@ const mappedFetch: typeof fetch = (input, init) => {
   return agentDependencies.fetch((to ? `${to}${url.pathname}${url.search}` : input) as never, init as never) as never
 }
 
+// What an OpenID4VCI offer says to issue
+type Issuance = {
+  issuerDidUrl: string
+  x509?: boolean
+  mdocSigner?: 'P-384' | 'Ed25519'
+  claims: Record<string, unknown>
+  selectivelyDisclosable?: string[]
+  status?: Record<string, unknown>
+  defer?: boolean
+}
+type Configuration = { format: string; doctype?: string; vct?: string }
+// What was deferred, by transaction, and the sessions that are ready to give it
+const deferred = new Map<string, Configuration>()
+const provided = new Set<string>()
+
+/** The credentials of a session, signed with the did:key it names, bound to each proof's key. */
+async function signFor(
+  session: { issuerId: string; issuanceMetadata?: Record<string, unknown> },
+  keys: Array<{ jwk: unknown }>,
+  credentialConfiguration: Configuration,
+): Promise<never> {
+  const meta = (session.issuanceMetadata ?? {}) as Issuance
+  if (credentialConfiguration.format === 'mso_mdoc') {
+    const status = meta.status?.status_list as { idx: number; uri: string } | undefined
+    // The document signer: P-256 (an mDL signer), or a P-384 or Ed25519 one (without the mDL purpose)
+    const issuerCertificate = meta.mdocSigner ? await mdocSigner(meta.mdocSigner) : (await issuerCertificates()).mdoc
+    return {
+      type: 'credentials',
+      format: 'mso_mdoc',
+      credentials: keys.map((holder) => ({
+        docType: credentialConfiguration.doctype,
+        namespaces: meta.claims,
+        holderKey: holder.jwk,
+        issuerCertificate,
+        validityInfo: { validUntil: new Date(Date.now() + 86400000) },
+        statusInfo: status && { index: status.idx, uri: status.uri },
+      })),
+    } as never
+  }
+  const { vct } = credentialConfiguration
+  return {
+    type: 'credentials',
+    format: 'dc+sd-jwt',
+    credentials: await Promise.all(keys.map(async (holder) => ({
+      // status stays an always-disclosed claim, as Token Status List requires
+      payload: { vct, ...meta.claims, ...(meta.status ? { status: meta.status } : {}) },
+      holder,
+      // An X.509 issuer: its certificate (SAN dNSName localhost) names the issuer URL's host
+      issuer: meta.x509
+        ? { method: 'x5c', x5c: [(await issuerCertificates()).issuer], issuer: `${openidBase}/oid4vci/${session.issuerId}` }
+        : { method: 'did', didUrl: meta.issuerDidUrl },
+      disclosureFrame: { _sd: meta.selectivelyDisclosable ?? Object.keys(meta.claims) },
+    }))),
+  } as never
+}
+
 const logLevel = process.env.CREDO_LOG ? LogLevel[process.env.CREDO_LOG as keyof typeof LogLevel] : LogLevel.Off
 
 const agent = new Agent({
@@ -203,49 +259,19 @@ const agent = new Agent({
       app: openidApp,
       issuer: {
         baseUrl: `${openidBase}/oid4vci`,
-        // Issue what the offer's issuanceMetadata says, signed with the did:key it names, bound to each proof's key
+        // Issue what the offer's issuanceMetadata says, or, if that says to defer, once /oid4vci/provide was called
         credentialRequestToCredentialMapper: async ({ issuanceSession, holderBinding, credentialConfiguration }) => {
-          const meta = (issuanceSession.issuanceMetadata ?? {}) as {
-            issuerDidUrl: string
-            x509?: boolean
-            mdocSigner?: 'P-384' | 'Ed25519'
-            claims: Record<string, unknown>
-            selectivelyDisclosable?: string[]
-            status?: Record<string, unknown>
+          if (!(issuanceSession.issuanceMetadata as Partial<Issuance> | undefined)?.defer) {
+            return signFor(issuanceSession, holderBinding.keys, credentialConfiguration)
           }
-          if (credentialConfiguration.format === 'mso_mdoc') {
-            const status = meta.status?.status_list as { idx: number; uri: string } | undefined
-            // The document signer: P-256 (an mDL signer), or a P-384 or Ed25519 one (without the mDL purpose)
-            const issuerCertificate = meta.mdocSigner ? await mdocSigner(meta.mdocSigner) : (await issuerCertificates()).mdoc
-            return {
-              type: 'credentials',
-              format: 'mso_mdoc',
-              credentials: holderBinding.keys.map((holder) => ({
-                docType: credentialConfiguration.doctype,
-                namespaces: meta.claims,
-                holderKey: holder.jwk,
-                issuerCertificate,
-                validityInfo: { validUntil: new Date(Date.now() + 86400000) },
-                statusInfo: status && { index: status.idx, uri: status.uri },
-              })),
-            } as never
-          }
-          const vct = (credentialConfiguration as { vct?: string }).vct
-          return {
-            type: 'credentials',
-            format: 'dc+sd-jwt',
-            credentials: await Promise.all(holderBinding.keys.map(async (holder) => ({
-              // status stays an always-disclosed claim, as Token Status List requires
-              payload: { vct, ...meta.claims, ...(meta.status ? { status: meta.status } : {}) },
-              holder,
-              // An X.509 issuer: its certificate (SAN dNSName localhost) names the issuer URL's host
-              issuer: meta.x509
-                ? { method: 'x5c', x5c: [(await issuerCertificates()).issuer], issuer: `${openidBase}/oid4vci/${issuanceSession.issuerId}` }
-                : { method: 'did', didUrl: meta.issuerDidUrl },
-              disclosureFrame: { _sd: meta.selectivelyDisclosable ?? Object.keys(meta.claims) },
-            }))),
-          } as never
+          const transactionId = crypto.randomUUID()
+          deferred.set(transactionId, credentialConfiguration)
+          return { type: 'deferral', transactionId, interval: 1 }
         },
+        deferredCredentialRequestToCredentialMapper: async ({ issuanceSession, transaction: { transactionId, holderBinding } }) =>
+          provided.has(issuanceSession.id)
+            ? signFor(issuanceSession, holderBinding!.keys, deferred.get(transactionId)!)
+            : { type: 'deferral', transactionId, interval: 1 },
       },
       verifier: { baseUrl: `${openidBase}/oid4vp` },
     }),
@@ -527,7 +553,8 @@ const routes: Record<string, Handler> = {
     const vct = String(body.doctype ?? body.vct ?? 'https://example.org/Membership')
     const proofAlgs = (body.proofAlgs as string[] | undefined) ?? (body.doctype ? ['ES256'] : ['EdDSA', 'ES256'])
     const signIn = body.signIn === true
-    const issuer = await openidIssuer(vct, proofAlgs, signIn, !!body.doctype)
+    const extras = { batchSize: body.batchSize as number | undefined, encryption: body.encryption as Extras['encryption'] }
+    const issuer = await openidIssuer(vct, proofAlgs, signIn, !!body.doctype, extras)
     const didUrl = await issuerDidUrl(body.issuerKey === 'P-256' ? 'P-256' : 'Ed25519')
     const { credentialOffer, issuanceSession } = await agent.modules.openid4vc.issuer!.createCredentialOffer({
       issuerId: issuer,
@@ -546,10 +573,24 @@ const routes: Record<string, Handler> = {
         claims: body.claims ?? {},
         selectivelyDisclosable: body.selectivelyDisclosable,
         status: body.status,
+        defer: body.defer,
       },
+      // Credo's refresh tokens need DPoP
+      ...(body.refresh ? { generateRefreshTokens: true, authorization: { requireDpop: true } } : {}),
       version: 'v1',
     })
     return { offer: credentialOffer, sessionId: issuanceSession.id, txCode: issuanceSession.userPin ?? null }
+  },
+  // The credentials that a session deferred are ready
+  'POST /oid4vci/provide': async (body) => {
+    provided.add(String(body.id))
+    return {}
+  },
+  // How long access tokens last from now on
+  'POST /oid4vci/token-lifetime': async (body) => {
+    const config = agent.modules.openid4vc.issuer!.config as unknown as { options: { accessTokenExpiresInSeconds?: number } }
+    config.options.accessTokenExpiresInSeconds = Number(body.seconds)
+    return {}
   },
   'POST /oid4vci/session': async (body) => {
     const s = await agent.modules.openid4vc.issuer!.getIssuanceSessionById(String(body.id))
@@ -921,9 +962,13 @@ async function acceptCredentials(offer: Offer, accessToken: string, taken: Taken
 const openidIssuers = new Map<string, string>()
 const configurationId = (vct: string) => vct.replace(/[^A-Za-z0-9]/g, '_')
 // One issuer per vct and proof algorithms (an issuer that takes ES256 proofs only, say)
-async function openidIssuer(vct: string, proofAlgs: string[], signIn = false, mdoc = false): Promise<string> {
-  const known = openidIssuers.get(`${vct} ${proofAlgs} ${signIn} ${mdoc}`)
+type Extras = { batchSize?: number; encryption?: 'offered' | 'required' }
+async function openidIssuer(vct: string, proofAlgs: string[], signIn = false, mdoc = false, { batchSize, encryption }: Extras = {}): Promise<string> {
+  const name = `${vct} ${proofAlgs} ${signIn} ${mdoc} ${batchSize} ${encryption}`
+  const known = openidIssuers.get(name)
   if (known) return known
+  const required = encryption === 'required'
+  const encryptionKey = async () => Kms.PublicJwk.fromKmsKey(await agent.kms.createKey({ type: { kty: 'EC', crv: 'P-256' } }))
   const { issuerId } = await agent.modules.openid4vc.issuer!.createIssuer({
     credentialConfigurationsSupported: {
       [configurationId(vct)]: mdoc ? {
@@ -953,9 +998,12 @@ async function openidIssuer(vct: string, proofAlgs: string[], signIn = false, md
           },
         ]
       : undefined,
+    batchCredentialIssuance: batchSize ? { batchSize } : undefined,
+    credentialRequestEncryption: encryption ? { required, keys: [await encryptionKey()] } : undefined,
+    credentialResponseEncryption: encryption ? { required } : undefined,
     display: [{ name: 'Credo test issuer', locale: 'en' }],
   })
-  openidIssuers.set(`${vct} ${proofAlgs} ${signIn} ${mdoc}`, issuerId)
+  openidIssuers.set(name, issuerId)
   return issuerId
 }
 let certificates: { root: X509Certificate; leaf: X509Certificate; chain: X509Certificate[] } | undefined

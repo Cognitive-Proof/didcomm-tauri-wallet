@@ -78,6 +78,15 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
     provider. DPoP-bound tokens (RFC 9449, a fresh key per offer, with `DPoP-Nonce` retries), the nonce endpoint, a
     `jwt` proof from a fresh did:key (or JWK) per credential, and the notification endpoint. The SD-JWT VC is
     verified and must be the `vct` offered, bound to our key. Credo then also verifies a DIDComm presentation of it
+  - Batches: an issuer that gives several copies at once is asked for up to 10, each for a key of its own. They must say
+    the same. Each presentation uses the least shown copy that isn't revoked, so that verifiers who compare can't tell
+    by its key or signature that they saw the same person. When all were shown, they are used again: the wallet doesn't
+    ask for new ones
+  - Deferred issuance: an accepted offer waits, in the wallet file, for what the issuer gives later. The wallet asks again
+    when the issuer allows it, while it is open (or with `collect`, or Ask now), with a new token if the issuer gave a
+    refresh token. Errors that may pass leave it waiting; declining the offer stops it
+  - Encrypted requests and answers (`ECDH-ES` with P-256, and AES-GCM), whenever the issuer can, with a new key for each
+    answer. An answer in the clear is then refused
   - Key types: proofs, DPoP and Key Binding JWTs use Ed25519 (EdDSA) when the other side takes it, else P-256
     (ES256): an issuer that only takes ES256 proofs gets a P-256 key, and an issuer signing with P-256 is verified
   - OpenID4VP: a request link (`openid4vp://`, `haip-vp://`…) is read, its request object fetched (`request_uri`,
@@ -355,6 +364,7 @@ OpenID4VC links go through `accept` too, and then wait in the same lists:
 > accept 'openid-credential-offer://?credential_offer_uri=…'
 > accept-offer 1f3a 493536   # with the transaction code, if the issuer sent one
 > accept-offer 2b07          # an offer that needs a sign-in: opens the issuer's page in the browser
+> collect 1f3a               # ask again for what the issuer gives later (the wallet also does while it runs)
 > trust verifier-ca.pem      # trust verifiers certified by this CA (trusted, untrust <sha256> to list and undo)
 > trust issuer-ca.pem issuers  # trust issuers certified by this CA (or: verifiers, both)
 > status                     # check whether credentials were revoked or suspended (or: status <cred>)
@@ -473,8 +483,8 @@ the Credo peer isn't installed.
   fitting certificates in the app (the CLI can), notices while the wallet is away other than by reconnecting (no
   mediator delivery), and building manifests ourselves: the wallet signs what a requester assembles.
 - **Credential roles**: the wallet is a holder only; services verify with `owt-verifier` and issue with `owt-issuer`. Proposals for SD-JWT VC.
-- **OpenID4VC**: deferred issuance, encrypted credential responses, wallet and key attestations (and so wallet
-  authentication at PAR), and batch issuance. Verifiers identified by verifier attestations or OpenID Federation;
+- **OpenID4VC**: wallet and key attestations (and so wallet authentication at PAR); JSON-LD and JWT credentials over
+  OpenID4VCI; renewing credentials, or topping up copies that were all shown. Verifiers identified by verifier attestations or OpenID Federation;
   certificate revocation (CRLs, OCSP) for X.509 verifiers and issuers, and trust lists (the wallet trusts only the CAs the user
   adds); Presentation Exchange over OpenID4VP; the Digital Credentials API; mdoc device MACs. The sign-in redirect uses a
   loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted

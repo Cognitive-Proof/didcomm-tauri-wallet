@@ -300,7 +300,7 @@ async fn our_wallet_takes_credentials_over_didcomm() {
 
 #[tokio::test]
 async fn our_wallet_takes_credentials_over_openid4vci() {
-    let world = World::new().await;
+    let world = World::with(|config| config.openid.as_mut().unwrap().batch_size = 1).await;
     let wallet = Wallet::new(&world).await;
     let offered = world.issuer.offer_by_openid(vec![identity(), mdl()], OpenIdOptions { tx_code: true }).await.unwrap();
     let offer = wallet.agent.receive_openid_offer(&offered.link).await.unwrap();
@@ -321,6 +321,102 @@ async fn our_wallet_takes_credentials_over_openid4vci() {
         change_status(&world, &wallet, &credential.id, issuance, suspendable).await;
     }
     assert_eq!(credentials[1].claims[NS], json!({ "given_name": "Ann", "birth_date": "1990-02-03", "portrait": "AQID" }));
+}
+
+/// Which holder key an SD-JWT VC the wallet is to present next is bound to.
+fn next_key(wallet: &Wallet, credential: &str) -> String {
+    let document = wallet.agent.credential_document(credential).unwrap();
+    let vc = SdJwt::parse(document.as_str().unwrap()).unwrap().verify_with(&LocalResolver, &[ca()], now_seconds()).unwrap();
+    vc.claims["cnf"]["kid"].as_str().unwrap().to_string()
+}
+
+#[tokio::test]
+async fn our_wallet_shows_each_verifier_another_copy() {
+    let world = World::new().await;
+    let mut wallet = Wallet::new(&world).await;
+    let offered = world.issuer.offer_by_openid(vec![identity(), mdl()], OpenIdOptions::default()).await.unwrap();
+    let offer = wallet.agent.receive_openid_offer(&offered.link).await.unwrap();
+    assert_eq!(wallet.agent.accept_openid_offer(&offer.id, None).await.unwrap().state, OpenIdOfferState::Done);
+    let credentials = wallet.agent.credentials();
+    assert_eq!(credentials.iter().map(|c| (c.copies, c.unused_copies)).collect::<Vec<_>>(), [(3, 3), (3, 3)]);
+    let issuances = world.issuer.session(&offered.session.id).await.unwrap().issuances;
+    assert_eq!(issuances.len(), 6);
+
+    let agent = Agent::new(AgentConfig { hosts: world.hosts.clone(), ..Default::default() }).unwrap();
+    agent.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let verifier = Verifier::new(&agent, VerifierConfig { trusted_issuers: vec![TrustedIssuer::did(&world.p256)], ..Default::default() }).unwrap();
+    let invitation = agent.create_invitation(None, None, false).await.unwrap();
+    wallet.agent.accept_invitation(&invitation.url).await.unwrap();
+    let connection = agent.connections().await.unwrap().remove(0).id;
+    let id = credentials[0].id.clone();
+    let mut keys = vec![];
+    for unused in [2, 1, 0, 0] {
+        keys.push(next_key(&wallet, &id));
+        let dcql = json!({ "credentials": [{ "id": "identity", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] }, "claims": [{ "path": ["age_over_18"] }] }] });
+        let asked = verifier.request_by_didcomm(&connection, Question::Dcql(dcql), None).await.unwrap();
+        let request = wallet.next(|e| match e {
+            AgentEvent::ProofRequested { exchange, .. } => Some(exchange.id.clone()),
+            _ => None,
+        });
+        let request = request.await;
+        wallet.agent.accept_proof_request(&request, &Default::default()).await.unwrap();
+        let answered = tokio::time::timeout(TIMEOUT, verifier.finished(&asked.id)).await.unwrap().unwrap();
+        assert!(answered.credentials().unwrap()[0].is_acceptable());
+        assert_eq!(wallet.agent.credentials()[0].unused_copies, unused);
+    }
+    assert_eq!(keys[..3].iter().collect::<HashSet<_>>().len(), 3);
+    assert!(keys[..3].contains(&keys[3]));
+
+    // Copies are revoked apart: the credential is good while one is
+    for (revoked, status) in [(0, Status::Valid), (1, Status::Valid), (2, Status::Revoked)] {
+        world.issuer.set_status(&issuances[revoked], State::Revoked).await.unwrap();
+        assert_eq!(wallet.status(&id).await, status, "{revoked}");
+        let shown = wallet.agent.credential_document(&id).unwrap();
+        assert_eq!(world.published(&shown).await, status);
+    }
+    for credential in credentials {
+        wallet.agent.delete_credential(&credential.id).unwrap();
+    }
+    assert!(wallet.agent.credentials().is_empty());
+}
+
+#[tokio::test]
+async fn our_wallet_waits_for_deferred_credentials() {
+    // Tokens that last for a second: the wallet has to refresh them
+    let world = World::with(|config| {
+        config.lifetime = Duration::from_secs(1);
+        let openid = config.openid.as_mut().unwrap();
+        (openid.poll_every, openid.require_encryption) = (Duration::from_secs(1), true);
+    })
+    .await;
+    let wallet = Wallet::new(&world).await;
+    let offered = world.issuer.offer_by_openid(vec![Order::later("identity"), mdl(), Order::later("certified")], OpenIdOptions::default()).await.unwrap();
+    let id = offered.session.id.as_str();
+    let offer = wallet.agent.receive_openid_offer(&offered.link).await.unwrap();
+    let waiting = wallet.agent.accept_openid_offer(&offer.id, None).await.unwrap();
+    assert_eq!((waiting.state, waiting.credential_ids.len(), waiting.error), (OpenIdOfferState::Waiting, 1, None));
+    assert_eq!(world.state(id).await, SessionState::Deferred);
+
+    let pause = || tokio::time::sleep(Duration::from_millis(1100));
+    pause().await;
+    assert_eq!(wallet.agent.collect_openid_offers().await, 0);
+    let still = wallet.agent.openid_offer(&offer.id).unwrap();
+    assert_eq!((still.state, still.error), (OpenIdOfferState::Waiting, None));
+    world.issuer.provide(id, "identity", json!({ "given_name": "Ann" })).await.unwrap();
+    pause().await;
+    assert_eq!(wallet.agent.collect_openid_offers().await, 1);
+    let credential = wallet.agent.credentials().remove(1);
+    assert_eq!((credential.claims["given_name"].as_str(), credential.copies), (Some("Ann"), 3));
+    assert_eq!(wallet.status(&credential.id).await, Status::Valid);
+
+    // The last one won't come
+    world.issuer.withdraw(id, "not a member").await.unwrap();
+    pause().await;
+    assert_eq!(wallet.agent.collect_openid_offers().await, 0);
+    let done = wallet.agent.openid_offer(&offer.id).unwrap();
+    assert_eq!((done.state, done.credential_ids.len(), done.check_at), (OpenIdOfferState::Done, 2, None));
+    assert!(done.error.is_some());
+    assert_eq!(wallet.agent.credentials().len(), 2);
 }
 
 #[tokio::test]

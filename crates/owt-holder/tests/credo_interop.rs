@@ -1179,6 +1179,62 @@ async fn openid4vci_without_tx_code_and_decline() {
     assert!(refused.to_string().contains("https"), "{refused}");
 }
 
+/// Batches, deferred credentials with refreshed tokens, and encryption, of SD-JWT VCs and mdocs; and Credo as verifier
+/// takes every copy.
+#[tokio::test]
+async fn openid4vci_batches_deferred_and_encrypted() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, _events) = wallet().await;
+    let root = credo.call("GET", "/x509/issuer-root", json!({})).await;
+    agent.trust_certificate_for(root["root"].as_str().unwrap(), &[owt_holder::oid4vp::TrustUse::Issuers]).unwrap();
+    // Shorter than the wallet has patience with: it refreshes the token each time it asks
+    credo.call("POST", "/oid4vci/token-lifetime", json!({ "seconds": 4 })).await;
+    let mdl = json!({ "org.iso.18013.5.1": { "given_name": "Ann" } });
+    let offers = [
+        (json!({ "vct": VCT, "claims": { "given_name": "Ann" }, "batchSize": 3, "encryption": "required", "defer": true, "refresh": true }), 3),
+        (json!({ "doctype": "org.iso.18013.5.1.mDL", "claims": mdl, "batchSize": 2, "encryption": "offered", "defer": true, "refresh": true }), 2),
+        (json!({ "vct": VCT, "claims": { "given_name": "Bo" }, "encryption": "required" }), 1),
+        // An access token is all there is, but it lasts
+        (json!({ "vct": VCT, "claims": { "given_name": "Cy" }, "defer": true }), 1),
+    ];
+    for (at, (offer, copies)) in offers.into_iter().enumerate() {
+        if offer["refresh"].is_null() {
+            credo.call("POST", "/oid4vci/token-lifetime", json!({ "seconds": 60 })).await;
+        }
+        let made = credo.call("POST", "/oid4vci/offer", offer.clone()).await;
+        let received = agent.receive_openid_offer(made["offer"].as_str().unwrap()).await.unwrap();
+        let mut done = agent.accept_openid_offer(&received.id, None).await.unwrap();
+        if offer["defer"] == true {
+            for provided in [false, true] {
+                assert_eq!((done.state, &done.error), (owt_holder::OpenIdOfferState::Waiting, &None), "{offer}");
+                if provided {
+                    credo.call("POST", "/oid4vci/provide", json!({ "id": made["sessionId"] })).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                done = agent.collect_openid_offer(&received.id).await.unwrap();
+            }
+        }
+        assert_eq!((done.state, &done.error), (owt_holder::OpenIdOfferState::Done, &None), "{offer}");
+        assert_eq!(credo.call("POST", "/oid4vci/session", json!({ "id": made["sessionId"] })).await["state"], "Completed");
+        let credentials = agent.credentials();
+        assert_eq!((credentials.len(), credentials[at].copies, credentials[at].unused_copies), (at + 1, copies, copies));
+    }
+    // Each copy is good, bound to its own key
+    for (query, credential, copies) in [
+        (json!({ "id": "c", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] }, "claims": [{ "path": ["given_name"], "values": ["Ann"] }] }), 0, 3),
+        (json!({ "id": "c", "format": "mso_mdoc", "meta": { "doctype_value": "org.iso.18013.5.1.mDL" }, "claims": [{ "path": ["org.iso.18013.5.1", "given_name"] }] }), 1, 2),
+    ] {
+        for shown in 1..=copies {
+            let request = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": { "credentials": [query] } })).await;
+            let received = agent.receive_openid_request(request["request"].as_str().unwrap()).await.unwrap();
+            agent.accept_openid_request(&received.id, &Default::default()).await.unwrap();
+            let session = openid_session(&credo, request["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+            assert_eq!(session["state"], "ResponseVerified", "{session}");
+            assert_eq!(agent.credentials()[credential].unused_copies, copies - shown);
+        }
+    }
+}
+
 // --- OpenID4VP --------------------------------------------------------------------------------------------------
 
 /// A wallet holding an SD-JWT VC from Credo's OpenID4VCI issuer.

@@ -228,6 +228,8 @@ impl Agent {
             received_at: now_seconds(),
             status: None,
             issuer_trust: None,
+            copies: Vec::new(),
+            uses: 0,
         };
         self.store_credential(connection_id, &exchange, record).await
     }

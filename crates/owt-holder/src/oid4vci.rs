@@ -1,14 +1,16 @@
 //! OpenID for Verifiable Credential Issuance (OpenID4VCI 1.0), as wallet: credential offers by value or by
 //! reference, the pre-authorized code flow (with a transaction code when the issuer asks for one) and the
-//! authorization code flow (the user signs in with the issuer), and SD-JWT VC (`dc+sd-jwt`) credentials bound to a
-//! fresh key of their own (Ed25519, or P-256 for an issuer that takes ES256 only), proved with a `jwt` proof.
+//! authorization code flow (the user signs in with the issuer), and SD-JWT VC (`dc+sd-jwt`) and mdoc credentials
+//! bound to fresh keys of their own (Ed25519, or P-256 for an issuer that takes ES256 only), proved with `jwt` proofs.
 //!
 //! [`Agent::receive_openid_offer`] reads an offer link (`openid-credential-offer://…`), fetches the issuer's metadata
 //! and keeps the offer; nothing is requested until [`Agent::accept_openid_offer`], or for an offer that needs a
 //! sign-in, [`Agent::begin_openid_sign_in`] and [`Agent::complete_openid_sign_in`] (PAR, PKCE with S256, and the
 //! `iss` of the answer checked). Tokens are DPoP-bound (RFC 9449, with a fresh Ed25519 or P-256 key per offer) when
-//! the authorization server supports it, as HAIP issuers require. Not yet: deferred issuance, encrypted credential
-//! responses, and formats other than SD-JWT VC.
+//! the authorization server supports it, as HAIP issuers require. An issuer that gives batches is asked for copies of
+//! each credential, to show verifiers a different one each time ([`CredentialRecord::copies`]). One that issues
+//! later leaves the offer waiting: [`Agent::collect_openid_offers`] asks again. Requests and answers are encrypted
+//! when the issuer can. Not yet: JSON-LD and JWT credentials, and wallet and key attestations.
 //!
 //! Every URL must be https, except on the loopback interface (127.0.0.1, ::1, localhost), where test issuers run.
 
@@ -17,7 +19,7 @@ use owt_didcomm::encoding::b64url_encode;
 use owt_didcomm::message::now_seconds;
 use owt_didcomm::{Ed25519KeyPair, P256KeyPair, PublicKey, SigningKey};
 use owt_vc::sdjwt::SdJwt;
-use reqwest::header::AUTHORIZATION;
+use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -27,7 +29,13 @@ use url::Url;
 use crate::agent::{Agent, AgentEvent};
 use crate::credentials::{problem, CredentialSummary};
 use crate::error::Result;
-use crate::store::{CredentialRecord, HolderKey, StoredCredential};
+use crate::store::{CredentialCopy, CredentialRecord, HolderKey, StoredCredential};
+
+mod deferred;
+mod encryption;
+
+use deferred::{Collection, Waiting};
+use encryption::{Encryption, Reply};
 
 pub const OFFER_SCHEME: &str = "openid-credential-offer";
 /// The link schemes of credential offers: OpenID4VCI's, and HAIP's.
@@ -37,12 +45,16 @@ const AUTHORIZATION_CODE_GRANT: &str = "authorization_code";
 const PROOF_TYP: &str = "openid4vci-proof+jwt";
 /// Credential formats we take: SD-JWT VC, under its 1.0 name and the earlier one.
 const SD_JWT_FORMATS: &[&str] = &["dc+sd-jwt", "vc+sd-jwt"];
+/// How many copies of a credential we ask for, at most.
+const MAX_COPIES: u64 = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum OpenIdOfferState {
     /// Waiting for the user.
     OfferReceived,
+    /// Accepted, and the issuer will give some of its credentials later: see [`Agent::collect_openid_offers`].
+    Waiting,
     Done,
     Declined,
     Failed,
@@ -89,6 +101,9 @@ pub struct OpenIdOffer {
     /// The credentials it brought.
     #[serde(default)]
     pub credential_ids: Vec<String>,
+    /// When the issuer may be asked again for what it gives later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub check_at: Option<u64>,
     pub created_at: u64,
     // How to redeem it: kept out of what the app shows
     #[serde(skip_serializing_if = "Option::is_none", default)]
@@ -101,6 +116,14 @@ pub struct OpenIdOffer {
     nonce_endpoint: Option<String>,
     #[serde(default)]
     notification_endpoint: Option<String>,
+    #[serde(default)]
+    deferred_credential_endpoint: Option<String>,
+    /// How to encrypt what we send, and how the issuer can encrypt what it answers.
+    #[serde(default)]
+    encryption: Option<Encryption>,
+    /// How many copies of a credential the issuer gives at once.
+    #[serde(default)]
+    batch_size: u64,
     /// Each configuration's binding methods (`did:key`, `jwk`), in offer order.
     #[serde(default)]
     binding_methods: Vec<Vec<String>>,
@@ -127,6 +150,9 @@ pub struct OpenIdOffer {
     /// A sign-in under way: what the answer must match, and the key the token will be bound to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<PendingSignIn>,
+    /// While it waits: what it takes to come back.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    collection: Option<Collection>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -148,6 +174,9 @@ impl OpenIdOffer {
                 "credential_endpoint",
                 "nonce_endpoint",
                 "notification_endpoint",
+                "deferred_credential_endpoint",
+                "encryption",
+                "batch_size",
                 "binding_methods",
                 "proof_algs",
                 "dpop_alg",
@@ -158,6 +187,7 @@ impl OpenIdOffer {
                 "iss_in_response",
                 "scopes",
                 "pending",
+                "collection",
             ] {
                 map.remove(key);
             }
@@ -262,6 +292,15 @@ impl Agent {
             checked_url(endpoint, "nonce endpoint")?;
         }
         let notification_endpoint = metadata.get("notification_endpoint").and_then(Value::as_str).map(str::to_string);
+        let deferred_credential_endpoint = metadata.get("deferred_credential_endpoint").and_then(Value::as_str).map(str::to_string);
+        if let Some(endpoint) = &deferred_credential_endpoint {
+            checked_url(endpoint, "deferred credential endpoint")?;
+        }
+        let (encryption, no_encryption) = match Encryption::from_metadata(&metadata) {
+            Ok(encryption) => (encryption, None),
+            Err(error) => (None, Some(error.to_string())),
+        };
+        let batch_size = metadata.pointer("/batch_credential_issuance/batch_size").and_then(Value::as_u64).unwrap_or(1);
 
         // The grant: a pre-authorized code if there is one, else a sign-in (also when the offer names no grant)
         let grants = offer.get("grants").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -338,7 +377,7 @@ impl Agent {
                 if config["doctype"].as_str().is_none_or(str::is_empty) || (!methods.is_empty() && !methods.iter().any(|m| m == "cose_key" || m == "jwk"))
                     || (!algs.is_empty() && pick_alg(&algs).is_none()) {
                     Some("mdoc requires a doctype and a P-256 or Ed25519 device key".to_string())
-                } else { None }
+                } else { no_encryption.clone() }
             } else if !SD_JWT_FORMATS.contains(&format.as_str()) {
                 Some(format!("the {format} format is not supported yet"))
             } else if !methods.is_empty() && !methods.iter().any(|m| m == "did:key" || m == "jwk") {
@@ -346,7 +385,7 @@ impl Agent {
             } else if !methods.is_empty() && pick_alg(&algs).is_none() {
                 Some(format!("the issuer takes key proofs signed with {} only; this wallet signs with EdDSA or ES256", algs.join(", ")))
             } else {
-                None
+                no_encryption.clone()
             };
             credentials.push(OfferedCredential {
                 configuration_id: id,
@@ -369,6 +408,7 @@ impl Agent {
             state: OpenIdOfferState::OfferReceived,
             error: None,
             credential_ids: Vec::new(),
+            check_at: None,
             created_at: now_seconds(),
             sign_in,
             pre_authorized_code: code,
@@ -376,6 +416,9 @@ impl Agent {
             credential_endpoint: credential_endpoint.to_string(),
             nonce_endpoint,
             notification_endpoint,
+            deferred_credential_endpoint,
+            encryption,
+            batch_size,
             binding_methods,
             proof_algs,
             dpop_alg,
@@ -386,6 +429,7 @@ impl Agent {
             iss_in_response,
             scopes,
             pending: None,
+            collection: None,
         };
         {
             let mut store = self.store();
@@ -417,9 +461,12 @@ impl Agent {
         Ok(updated)
     }
 
-    /// Decline an offer: nothing is sent (the issuer learns nothing), and its code is forgotten.
+    /// Decline an offer: nothing is sent (the issuer learns nothing), and its code is forgotten. One that waits for
+    /// credentials stops waiting: they won't come, and what came already stays.
     pub fn decline_openid_offer(&self, id: &str) -> Result<OpenIdOffer> {
         self.update_openid_offer(id, |o| {
+            o.collection = None;
+            o.check_at = None;
             o.state = OpenIdOfferState::Declined;
             o.pre_authorized_code = None;
             o.pending = None;
@@ -550,22 +597,19 @@ impl Agent {
     }
 
     /// Record how redeeming an offer went.
-    fn finish_openid_offer(&self, offer: &OpenIdOffer, outcome: Result<Vec<String>>, retry_invalid_grant: bool) -> Result<OpenIdOffer> {
+    fn finish_openid_offer(&self, offer: &OpenIdOffer, outcome: Result<()>, retry_invalid_grant: bool) -> Result<OpenIdOffer> {
         match outcome {
-            Ok(credential_ids) => self.update_openid_offer(&offer.id, |o| {
-                o.state = OpenIdOfferState::Done;
-                o.pre_authorized_code = None;
-                o.pending = None;
-                o.error = None;
-                o.credential_ids = credential_ids;
-            }),
+            Ok(()) => self.openid_offer(&offer.id),
             Err(error) => {
                 let retry = retry_invalid_grant && matches!(&error, crate::error::AgentError::Protocol(m) if m.contains("invalid_grant"));
                 if !retry {
                     let reason = error.to_string();
                     self.update_openid_offer(&offer.id, |o| {
-                        o.state = OpenIdOfferState::Failed;
-                        o.error = Some(reason);
+                        // What was declined meanwhile stays so
+                        if o.state == OpenIdOfferState::OfferReceived {
+                            o.state = OpenIdOfferState::Failed;
+                            o.error = Some(reason);
+                        }
                         o.pre_authorized_code = None;
                         o.pending = None;
                     })?;
@@ -576,7 +620,8 @@ impl Agent {
     }
 
     /// A request to the issuer or its authorization server, with a DPoP proof when tokens are DPoP-bound. A server
-    /// that wants a DPoP nonce says so (`use_dpop_nonce`) and gets the request again with it.
+    /// that wants a DPoP nonce says so (`use_dpop_nonce`) and gets the request again with it. An encrypted answer is
+    /// returned as a string: the JWE.
     async fn oauth_call(&self, dpop: &mut Option<Dpop>, method: Method, url: &str, access_token: Option<&str>, body: Body) -> Result<(StatusCode, Value)> {
         for attempt in 0..2 {
             let mut request = self.http().request(method.clone(), url).header("accept", "application/json");
@@ -591,13 +636,22 @@ impl Agent {
                 Body::Empty => request,
                 Body::Form(form) => request.form(form),
                 Body::Json(json) => request.json(json),
+                Body::Jwt(jwt) => request.header(CONTENT_TYPE, "application/jwt").body(jwt.clone()),
             };
             let response = request.send().await?;
             let status = response.status();
             let nonce = response.headers().get("DPoP-Nonce").and_then(|v| v.to_str().ok()).map(str::to_string);
             let challenge = response.headers().get("WWW-Authenticate").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+            let encrypted = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/jwt"));
             let text = response.text().await?;
-            let value: Value = if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text).map_err(|_| problem(format!("{url} answered {status}, not JSON")))? };
+            let value: Value = match serde_json::from_str(&text) {
+                _ if text.trim().is_empty() => Value::Null,
+                _ if encrypted => Value::String(text),
+                Ok(value) => value,
+                // A proxy's error page, say
+                Err(_) if !status.is_success() => json!({ "error": status.to_string() }),
+                Err(_) => return Err(problem(format!("{url} answered {status}, not JSON"))),
+            };
             if let (Some(dpop), Some(nonce)) = (dpop.as_mut(), nonce) {
                 dpop.nonce = Some(nonce);
                 let wants_nonce = value.get("error").and_then(Value::as_str) == Some("use_dpop_nonce") || challenge.contains("use_dpop_nonce");
@@ -610,81 +664,79 @@ impl Agent {
         unreachable!()
     }
 
-    /// Trade a grant (`form`) for a token, and the token for the offer's credentials.
-    async fn redeem_openid_offer(&self, offer: &OpenIdOffer, form: Vec<(String, String)>, mut dpop: Option<Dpop>) -> Result<Vec<String>> {
+    /// Trade a grant (`form`) for a token, and the token for the offer's credentials: what comes, or is to come
+    /// later, is recorded with the offer as it happens.
+    async fn redeem_openid_offer(&self, offer: &OpenIdOffer, form: Vec<(String, String)>, mut dpop: Option<Dpop>) -> Result<()> {
+        // Not while deferred credentials are asked for: those of this offer may be due before we are done here
+        let _one = self.inner.collecting.lock().await;
+        if self.openid_offer(&offer.id)?.state != OpenIdOfferState::OfferReceived {
+            return Err(problem("the offer was answered meanwhile"));
+        }
         let (status, token) = self.oauth_call(&mut dpop, Method::POST, &offer.token_endpoint, None, Body::Form(form)).await?;
         if !status.is_success() {
             return Err(oauth_error("the issuer refused the code", &token));
         }
-        let access_token = token.get("access_token").and_then(Value::as_str).ok_or_else(|| problem("no access token"))?.to_string();
-        let token_type = token.get("token_type").and_then(Value::as_str).unwrap_or("Bearer");
-        match (token_type.to_ascii_lowercase().as_str(), dpop.is_some()) {
-            ("bearer", _) => dpop = None,
-            ("dpop", true) => {}
-            _ => return Err(problem(format!("the issuer gave a {token_type} token, which this wallet can't use"))),
-        }
+        let mut grant = Grant::parse(&token, dpop)?;
         let mut c_nonce = token.get("c_nonce").and_then(Value::as_str).map(str::to_string);
 
-        let mut credential_ids = Vec::new();
+        let mut offer = offer.clone();
+        let mut unsupported = Vec::new();
         let mut errors = Vec::new();
-        for (index, offered) in offer.credentials.iter().enumerate() {
+        for (index, offered) in offer.credentials.clone().iter().enumerate() {
             if let Some(reason) = &offered.unsupported {
-                errors.push(format!("{}: {reason}", offered.configuration_id));
+                unsupported.push(format!("{}: {reason}", offered.configuration_id));
                 continue;
             }
             if let Some(endpoint) = &offer.nonce_endpoint {
-                let (status, body) = self.oauth_call(&mut None, Method::POST, endpoint, None, Body::Empty).await?;
-                if !status.is_success() {
-                    return Err(oauth_error("the issuer gave no nonce", &body));
-                }
-                c_nonce = body.get("c_nonce").and_then(Value::as_str).map(str::to_string);
-            }
-            match self.fetch_openid_credential(offer, index, &access_token, &mut dpop, c_nonce.as_deref()).await {
-                Ok((id, notification_id)) => {
-                    credential_ids.push(id);
-                    if let (Some(endpoint), Some(notification_id)) = (&offer.notification_endpoint, notification_id) {
-                        // Best effort: the credential is ours whether or not the issuer hears back
-                        let body = json!({ "notification_id": notification_id, "event": "credential_accepted" });
-                        let _ = self.oauth_call(&mut dpop, Method::POST, endpoint, Some(&access_token), Body::Json(body)).await;
+                match self.oauth_call(&mut None, Method::POST, endpoint, None, Body::Empty).await {
+                    Ok((status, body)) if status.is_success() => c_nonce = body.get("c_nonce").and_then(Value::as_str).map(str::to_string),
+                    Ok((_, body)) => {
+                        errors.push(oauth_error("the issuer gave no nonce", &body).to_string());
+                        break;
+                    }
+                    Err(error) => {
+                        errors.push(error.to_string());
+                        break;
                     }
                 }
-                Err(error) => errors.push(format!("{}: {error}", offered.configuration_id)),
+            }
+            if let Err(error) = self.request_credential(&mut offer, index, &mut grant, c_nonce.as_deref()).await {
+                errors.push(format!("{}: {error}", offered.configuration_id));
             }
         }
-        if credential_ids.is_empty() {
-            return Err(problem(errors.join("; ")));
+        let after = self.update_openid_offer(&offer.id, |o| {
+            o.pre_authorized_code = None;
+            o.pending = None;
+            if matches!(o.state, OpenIdOfferState::OfferReceived | OpenIdOfferState::Waiting) {
+                // Kept with what we wait for, if anything
+                o.collection.get_or_insert_with(|| Collection { grant, waiting: Vec::new(), refused: Vec::new() }).refused.extend(errors.clone());
+                o.settle();
+            }
+        })?;
+        if after.state == OpenIdOfferState::Failed {
+            errors.splice(0..0, unsupported);
+            let reason = errors.join("; ");
+            self.update_openid_offer(&offer.id, |o| o.error = Some(reason.clone()))?;
+            return Err(problem(reason));
         }
-        Ok(credential_ids)
+        Ok(())
     }
 
-    async fn fetch_openid_credential(
-        &self,
-        offer: &OpenIdOffer,
-        index: usize,
-        access_token: &str,
-        dpop: &mut Option<Dpop>,
-        c_nonce: Option<&str>,
-    ) -> Result<(String, Option<String>)> {
-        let offered = &offer.credentials[index];
+    /// Ask for one of an offer's credentials: as many copies as the issuer gives at once, up to [`MAX_COPIES`].
+    async fn request_credential(&self, offer: &mut OpenIdOffer, index: usize, grant: &mut Grant, c_nonce: Option<&str>) -> Result<()> {
+        let offered = offer.credentials[index].clone();
         let methods = offer.binding_methods.get(index).map(Vec::as_slice).unwrap_or_default();
         let algs = offer.proof_algs.get(index).map(Vec::as_slice).unwrap_or_default();
-        // The proof of possession: a fresh key (Ed25519 if the issuer takes it, else P-256), named by did:key when
-        // the issuer takes it, else as a JWK
+        // The proofs of possession: fresh keys (Ed25519 if the issuer takes it, else P-256), named by did:key when
+        // the issuer takes it, else as JWKs
         let mdoc = offered.format == "mso_mdoc";
         // An mdoc's device key: P-256 (HAIP) if the issuer takes it, else Ed25519
-        let key = new_key(if mdoc {
+        let alg = if mdoc {
             if algs.is_empty() || algs.iter().any(|a| a == "ES256") { "ES256" } else { "EdDSA" }
         } else {
             pick_alg(algs).unwrap_or("EdDSA")
-        });
+        };
         let by_did = !mdoc && (methods.is_empty() || methods.iter().any(|m| m == "did:key"));
-        let (kid, jwk) = if by_did { (Some(did_key_url(&key.public())), None) } else { (None, Some(key.public().to_jwk())) };
-        let mut header = json!({ "typ": PROOF_TYP, "alg": key.alg() });
-        match (&kid, &jwk) {
-            (Some(kid), _) => header["kid"] = json!(kid),
-            (_, Some(jwk)) => header["jwk"] = jwk.clone(),
-            _ => unreachable!(),
-        }
         let mut claims = json!({ "aud": offer.credential_issuer, "iat": now_seconds() });
         // The client the token was issued to; a pre-authorized code is anonymous, so it names none
         if offer.sign_in {
@@ -693,78 +745,223 @@ impl Agent {
         if let Some(nonce) = c_nonce {
             claims["nonce"] = json!(nonce);
         }
-        let proof = sign_jwt(&key, &header, &claims);
+        let mut keys = Vec::new();
+        let mut proofs = Vec::new();
+        for _ in 0..offer.batch_size.clamp(1, MAX_COPIES) {
+            let key = new_key(alg);
+            let mut header = json!({ "typ": PROOF_TYP, "alg": key.alg() });
+            let (kid, jwk) = if by_did { (Some(did_key_url(&key.public())), None) } else { (None, Some(key.public().to_jwk())) };
+            match &kid {
+                Some(kid) => header["kid"] = json!(kid),
+                None => header["jwk"] = json!(jwk),
+            }
+            proofs.push(sign_jwt(&key, &header, &claims));
+            keys.push(HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key, created_at: now_seconds() });
+        }
 
-        let request = json!({ "credential_configuration_id": offered.configuration_id, "proofs": { "jwt": [proof] } });
-        let (status, body) = self.oauth_call(dpop, Method::POST, &offer.credential_endpoint, Some(access_token), Body::Json(request)).await?;
+        let request = json!({ "credential_configuration_id": offered.configuration_id, "proofs": { "jwt": proofs } });
+        let endpoint = offer.credential_endpoint.clone();
+        let (status, answer) = self.credential_call(offer, grant, &endpoint, request).await?;
         if !status.is_success() {
-            return Err(oauth_error("the issuer refused the credential request", &body));
+            return Err(oauth_error("the issuer refused the credential request", &answer));
         }
-        if body.get("transaction_id").is_some() {
-            return Err(problem("the issuer will issue later (deferred issuance), which this wallet can't do yet"));
-        }
-        // 1.0: credentials[].credential; earlier drafts: credential
-        let compact = body
-            .pointer("/credentials/0/credential")
-            .or(body.get("credential"))
-            .and_then(Value::as_str)
-            .ok_or_else(|| problem("the issuer's answer has no credential"))?
-            .to_string();
-
-        let holder = HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key, created_at: now_seconds() };
-        let issuer_anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
-        let credential = if mdoc {
-            StoredCredential::Mdoc(owt_vc::mdoc::VerifiedMdoc::verify(&compact, offered.vct.as_deref().unwrap_or_default(),
-                &holder.key.public(), &issuer_anchors, now_seconds()).map_err(|e| problem(e.to_string()))?)
-        } else {
-            let vc = {
-                let store = self.store();
-                let sd_jwt = SdJwt::parse(&compact).map_err(|e| problem(e.to_string()))?;
-                if sd_jwt.kb_jwt.is_some() {
-                    return Err(problem("an issued credential must not have a Key Binding JWT"));
+        if let Some(waiting) = Waiting::from_answer(index, &keys, &answer) {
+            if offer.deferred_credential_endpoint.is_none() {
+                return Err(problem("the issuer will issue later (deferred issuance), but names no place to ask"));
+            }
+            self.update_openid_offer(&offer.id, |o| {
+                if matches!(o.state, OpenIdOfferState::OfferReceived | OpenIdOfferState::Waiting) {
+                    o.collection.get_or_insert_with(|| Collection { grant: grant.clone(), waiting: Vec::new(), refused: Vec::new() }).waiting.push(waiting);
+                    o.settle();
                 }
-                crate::status::verify_issued(&sd_jwt, &store, &issuer_anchors)?
+            })?;
+            return Ok(());
+        }
+        let taken = self.take_credential(offer, index, keys, &answer).await;
+        self.notify_issuer(offer, grant, &answer, taken.is_ok()).await;
+        taken
+    }
+
+    /// Tell the issuer whether we took the credential of an answer, if it wants to know. Best effort: the credential
+    /// is ours whether or not the issuer hears back.
+    async fn notify_issuer(&self, offer: &OpenIdOffer, grant: &mut Grant, answer: &Value, taken: bool) {
+        if let (Some(endpoint), Some(notification_id)) = (&offer.notification_endpoint, answer.get("notification_id").and_then(Value::as_str)) {
+            let body = json!({ "notification_id": notification_id, "event": if taken { "credential_accepted" } else { "credential_failure" } });
+            let _ = self.oauth_call(&mut grant.dpop, Method::POST, endpoint, Some(&grant.access_token), Body::Json(body)).await;
+        }
+    }
+
+    /// A request to the (deferred) credential endpoint, encrypted if the issuer can, and the answer, decrypted. An
+    /// issuer whose key changed since we read its metadata gets the request again with the new one.
+    async fn credential_call(&self, offer: &mut OpenIdOffer, grant: &mut Grant, endpoint: &str, request: Value) -> Result<(StatusCode, Value)> {
+        for attempt in 0..2 {
+            let (body, reply) = match &offer.encryption {
+                Some(encryption) => encryption.seal(request.clone())?,
+                None => (Body::Json(request.clone()), Reply::PLAIN),
             };
-            if let Some(vct) = &offered.vct {
-                if &vc.vct != vct {
-                    return Err(problem(format!("the issuer sent a {} credential, not the {vct} offered", vc.vct)));
+            let (status, answer) = self.oauth_call(&mut grant.dpop, Method::POST, endpoint, Some(&grant.access_token), body).await?;
+            if status.is_success() {
+                return Ok((status, reply.open(answer)?));
+            }
+            if attempt == 0 && answer["error"] == "invalid_encryption_parameters" {
+                let metadata = self.issuer_metadata(&checked_url(&offer.credential_issuer, "credential issuer")?).await?;
+                let encryption = Encryption::from_metadata(&metadata)?;
+                if encryption != offer.encryption {
+                    offer.encryption = encryption.clone();
+                    self.update_openid_offer(&offer.id, |o| o.encryption = encryption)?;
+                    continue;
                 }
             }
-            check_bound(vc.cnf(), &holder)?;
-            StoredCredential::SdJwt(vc)
-        };
+            return Ok((status, answer));
+        }
+        unreachable!()
+    }
 
+    /// Check the credential an issuer answered with, in as many copies as it gave, and keep it: each copy must be
+    /// bound to another of `keys`, and all must say the same.
+    async fn take_credential(&self, offer: &OpenIdOffer, index: usize, mut keys: Vec<HolderKey>, answer: &Value) -> Result<()> {
+        let offered = &offer.credentials[index];
+        // 1.0: credentials[].credential; earlier drafts: credential
+        let given: Vec<&str> = match answer.get("credentials").and_then(Value::as_array) {
+            Some(all) => all.iter().map(|one| one.get("credential").and_then(Value::as_str)).collect::<Option<_>>(),
+            None => answer.get("credential").and_then(Value::as_str).map(|one| vec![one]),
+        }
+        .filter(|all| !all.is_empty())
+        .ok_or_else(|| problem("the issuer's answer has no credential"))?;
+        if given.len() > keys.len() {
+            return Err(problem(format!("the issuer gave {} copies of the credential, of the {} asked for", given.len(), keys.len())));
+        }
+        let mut copies: Vec<CredentialCopy> = Vec::new();
+        let mut used = Vec::new();
+        for compact in given {
+            // They come in the order of the proofs, as a rule
+            let mut first_error = None;
+            let found = keys.iter().enumerate().find_map(|(at, key)| match self.verify_issued_copy(offered, compact, key) {
+                Ok(credential) => Some((at, credential)),
+                Err(error) => {
+                    first_error.get_or_insert(error);
+                    None
+                }
+            });
+            let (at, credential) = match (found, first_error) {
+                (Some(found), _) => found,
+                (None, error) => return Err(error.unwrap_or_else(|| problem("the credential is bound to another key than ours"))),
+            };
+            if copies.first().is_some_and(|first| !same_credential(&first.credential, &credential)) {
+                return Err(problem("the issuer's copies of the credential don't say the same"));
+            }
+            let key = keys.remove(at);
+            copies.push(CredentialCopy { holder_key_id: Some(key.id.clone()), credential, status: None, uses: 0 });
+            used.push(key);
+        }
+        for copy in &mut copies {
+            copy.status = self.status_of_copy(&copy.credential, None).await;
+        }
+        let CredentialCopy { holder_key_id, credential, status, uses } = copies.remove(0);
         let mut record = CredentialRecord {
             id: uuid::Uuid::new_v4().to_string(),
             connection_id: None,
             exchange_id: Some(offer.id.clone()),
-            holder_key_id: Some(holder.id.clone()),
+            holder_key_id,
             credential,
             received_at: now_seconds(),
-            status: None,
+            status,
             issuer_trust: None,
+            copies,
+            uses,
         };
-        record.status = self.status_of(&record).await;
+        record.next_copy();
         record.issuer_trust = self.issuer_trust_of(&record).await;
         {
             let mut store = self.store();
-            store.data.holder_keys.push(holder);
+            let kept = store.data.openid_offers.iter_mut().find(|o| o.id == offer.id);
+            let Some(kept) = kept.filter(|o| matches!(o.state, OpenIdOfferState::OfferReceived | OpenIdOfferState::Waiting)) else {
+                return Err(problem("the offer was declined meanwhile"));
+            };
+            kept.came(index, record.id.clone());
+            store.data.holder_keys.extend(used);
             store.data.credentials.push(record.clone());
             store.save()?;
         }
         self.emit(AgentEvent::CredentialReceived { credential: CredentialSummary::from(&record) });
-        let notification_id = body.get("notification_id").and_then(Value::as_str).map(str::to_string);
-        Ok((record.id, notification_id))
+        Ok(())
     }
+
+    /// A credential an issuer gave, checked: its signature, that it is what was offered, and bound to `holder`.
+    fn verify_issued_copy(&self, offered: &OfferedCredential, compact: &str, holder: &HolderKey) -> Result<StoredCredential> {
+        let issuer_anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
+        if offered.format == "mso_mdoc" {
+            let doc = owt_vc::mdoc::VerifiedMdoc::verify(compact, offered.vct.as_deref().unwrap_or_default(), &holder.key.public(), &issuer_anchors, now_seconds());
+            return Ok(StoredCredential::Mdoc(doc.map_err(|e| problem(e.to_string()))?));
+        }
+        let sd_jwt = SdJwt::parse(compact).map_err(|e| problem(e.to_string()))?;
+        if sd_jwt.kb_jwt.is_some() {
+            return Err(problem("an issued credential must not have a Key Binding JWT"));
+        }
+        let vc = crate::status::verify_issued(&sd_jwt, &self.store(), &issuer_anchors)?;
+        if let Some(vct) = &offered.vct {
+            if &vc.vct != vct {
+                return Err(problem(format!("the issuer sent a {} credential, not the {vct} offered", vc.vct)));
+            }
+        }
+        check_bound(vc.cnf(), holder)?;
+        Ok(StoredCredential::SdJwt(vc))
+    }
+}
+
+/// Whether two copies say the same, but for what is each copy's own.
+fn same_credential(a: &StoredCredential, b: &StoredCredential) -> bool {
+    let said = |credential: &StoredCredential| {
+        let mut claims = credential.claims();
+        if matches!(credential, StoredCredential::SdJwt(_)) {
+            claims.retain(|name, _| !["cnf", "status", "iat", "nbf", "exp", "jti"].contains(&name.as_str()));
+        }
+        (credential.issuer().to_string(), credential.credential_type(), claims)
+    };
+    said(a) == said(b)
 }
 
 enum Body {
     Empty,
     Form(Vec<(String, String)>),
     Json(Value),
+    /// An encrypted request.
+    Jwt(String),
+}
+
+/// A token, and what it takes to use and renew it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Grant {
+    access_token: String,
+    expires_at: Option<u64>,
+    refresh_token: Option<String>,
+    /// The key the token is bound to, unless it is a bearer token.
+    dpop: Option<Dpop>,
+}
+
+impl Grant {
+    /// From a token endpoint's answer to a request with this DPoP key.
+    fn parse(token: &Value, dpop: Option<Dpop>) -> Result<Self> {
+        let string = |name: &str| token.get(name).and_then(Value::as_str).map(str::to_string);
+        let access_token = string("access_token").ok_or_else(|| problem("no access token"))?;
+        let token_type = string("token_type").unwrap_or_else(|| "Bearer".into());
+        let dpop = match (token_type.to_ascii_lowercase().as_str(), dpop) {
+            ("bearer", _) => None,
+            ("dpop", Some(dpop)) => Some(dpop),
+            _ => return Err(problem(format!("the issuer gave a {token_type} token, which this wallet can't use"))),
+        };
+        let expires_at = token.get("expires_in").and_then(Value::as_u64).map(|seconds| now_seconds().saturating_add(seconds));
+        Ok(Self { access_token, expires_at, refresh_token: string("refresh_token"), dpop })
+    }
+
+    /// Whether the token has ended, or is about to.
+    fn is_over(&self) -> bool {
+        self.expires_at.is_some_and(|at| at <= now_seconds() + 5)
+    }
 }
 
 /// A DPoP key (RFC 9449) for one offer's token, and the nonce the server last gave.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct Dpop {
     key: SigningKey,
     nonce: Option<String>,

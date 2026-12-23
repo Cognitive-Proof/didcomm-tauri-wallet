@@ -45,7 +45,8 @@ commands:
                                 type, credentialSubject claims); its subject is a new did:key of ours
   accept-offer <id> [code]      ask for an offered credential (OpenID4VCI: with the issuer's transaction code;
                                 an offer that needs a sign-in opens the issuer's page in the browser)
-  decline-offer <id> [reason]   decline a credential offer
+  decline-offer <id> [reason]   decline a credential offer, or stop waiting for one the issuer gives later
+  collect [offer]               ask issuers again for the credentials they give later (also done now and then)
   proofs                        list proof requests and exchanges
   preview <id> [query=cred …]   what answering a proof request would share
   present <id> [query=cred …]   answer a proof request (optionally choosing a credential per DCQL query or
@@ -300,7 +301,8 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         }
         "credentials" => {
             for c in agent.credentials() {
-                println!("{}  {:?}  {}  from {}{}{}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c), issuer_text(&c));
+                let copies = if c.copies > 1 { format!("  [{} copies, {} not shown yet]", c.copies, c.unused_copies) } else { String::new() };
+                println!("{}  {:?}  {}  from {}{}{}{copies}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c), issuer_text(&c));
                 println!("          {}", serde_json::Value::Object(c.claims));
             }
         }
@@ -566,7 +568,17 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             } else {
                 agent.accept_openid_offer(&id, code.first().copied()).await?
             };
-            println!("received {} credential(s)", offer.credential_ids.len());
+            print_openid_outcome(&offer);
+        }
+        "collect" => {
+            match rest.as_slice() {
+                [] => println!("received {} credential(s)", agent.collect_openid_offers().await),
+                [id] => {
+                    let id = find_id("offer", agent.openid_offers().into_iter().map(|o| o.id), id)?;
+                    print_openid_outcome(&agent.collect_openid_offer(&id).await?);
+                }
+                _ => bail!("collect [offer]"),
+            }
         }
         "decline-offer" if rest.first().is_some_and(|id| agent.openid_offers().iter().any(|o| o.id.starts_with(id))) => {
             let id = find_id("offer", agent.openid_offers().into_iter().map(|o| o.id), rest[0])?;
@@ -737,6 +749,15 @@ async fn main() -> anyhow::Result<()> {
         }
     });
 
+    // Credentials that issuers give later
+    let collector = agent.clone();
+    tokio::spawn(async move {
+        loop {
+            collector.collect_openid_offers().await;
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        }
+    });
+
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     loop {
         print!("> ");
@@ -791,6 +812,17 @@ fn status_text(c: &owt_holder::CredentialSummary) -> String {
     };
     let error = checked.error.as_deref().map(|e| format!(", last check failed: {e}")).unwrap_or_default();
     format!("  [{status}{error}]")
+}
+
+fn print_openid_outcome(offer: &owt_holder::OpenIdOffer) {
+    println!("received {} credential(s)", offer.credential_ids.len());
+    if let Some(at) = offer.check_at {
+        let seconds = at.saturating_sub(owt_didcomm::message::now_seconds());
+        println!("the issuer gives the rest later; the wallet asks again in {seconds} s, and so on while it is open");
+    }
+    if let Some(error) = &offer.error {
+        println!("{error}");
+    }
 }
 
 fn print_openid_offer(offer: &owt_holder::OpenIdOffer) {

@@ -362,6 +362,18 @@ async fn accept_openid_offer(wallet: State<'_, Wallet>, id: String, tx_code: Opt
     agent(&wallet).await?.accept_openid_offer(&id, tx_code.as_deref()).await.map(|o| o.public()).map_err(err)
 }
 
+/// Ask an offer's issuer again for the credentials it gives later.
+#[tauri::command]
+async fn collect_openid_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<Value> {
+    agent(&wallet).await?.collect_openid_offer(&id).await.map(|o| o.public()).map_err(err)
+}
+
+/// Ask all issuers that give credentials later and are due; returns how many credentials came.
+#[tauri::command]
+async fn collect_openid_offers(wallet: State<'_, Wallet>) -> CmdResult<usize> {
+    Ok(agent(&wallet).await?.collect_openid_offers().await)
+}
+
 #[tauri::command]
 async fn decline_openid_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
     agent(&wallet).await?.decline_openid_offer(&id).map(|_| ()).map_err(err)
@@ -578,6 +590,8 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             receive_openid_offer,
             accept_openid_offer,
             decline_openid_offer,
+            collect_openid_offer,
+            collect_openid_offers,
             openid_requests,
             receive_openid_request,
             openid_request_preview,

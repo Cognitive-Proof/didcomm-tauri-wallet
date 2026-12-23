@@ -208,6 +208,17 @@ fn app_commands_against_credo() {
     let done = ok(&w, "accept_openid_offer", json!({ "id": received["id"], "txCode": offer["txCode"] }));
     assert_eq!(done["state"], "done");
     assert_eq!(ok(&w, "openid_offers", json!({}))[0]["state"], "done");
+    // One that the issuer gives later
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": "https://example.org/Later", "claims": { "level": "silver" }, "defer": true, "batchSize": 2 }));
+    let received = ok(&w, "receive_openid_offer", json!({ "link": offer["offer"] }));
+    let waiting = ok(&w, "accept_openid_offer", json!({ "id": received["id"], "txCode": null }));
+    assert_eq!(waiting["state"], "waiting");
+    assert!(waiting["check_at"].is_u64() && waiting.get("collection").is_none());
+    credo.call("POST", "/oid4vci/provide", json!({ "id": offer["sessionId"] }));
+    poll("the deferred credential", || (ok(&w, "collect_openid_offers", json!({})) == 1).then_some(()));
+    assert_eq!(ok(&w, "collect_openid_offer", json!({ "id": received["id"] }))["state"], "done");
+    let later = ok(&w, "credentials", json!({})).as_array().unwrap().iter().find(|c| c["credential_type"] == "https://example.org/Later").cloned().unwrap();
+    assert_eq!((&later["copies"], &later["unused_copies"]), (&json!(2), &json!(2)));
     let query = json!({ "credentials": [{
         "id": "membership", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/Membership"] },
         "claims": [{ "path": ["level"] }]
@@ -240,8 +251,8 @@ fn app_commands_against_credo() {
     assert_eq!(invoke(&w, "open_wallet", json!({ "passphrase": "not the passphrase" })).unwrap_err(), "cannot unlock the wallet: wrong passphrase");
     ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
     assert_eq!(ok(&w, "connections", json!({})).as_array().unwrap().len(), 1);
-    assert_eq!(ok(&w, "credentials", json!({})).as_array().unwrap().len(), 2);
-    assert_eq!(ok(&w, "openid_offers", json!({})).as_array().unwrap().len(), 1);
+    assert_eq!(ok(&w, "credentials", json!({})).as_array().unwrap().len(), 3);
+    assert_eq!(ok(&w, "openid_offers", json!({})).as_array().unwrap().len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
