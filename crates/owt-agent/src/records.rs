@@ -13,15 +13,38 @@ pub fn canonical_did(did: &str) -> String {
     peer4_short_form(did).unwrap_or_else(|| did.to_string())
 }
 
+fn key_1() -> String {
+    "key-1".into()
+}
+
+fn key_2() -> String {
+    "key-2".into()
+}
+
+/// The DID method of the DIDs we make for connections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PeerMethod {
+    /// did:peer:4: a short form, once the peer has seen the long one.
+    #[default]
+    Peer4,
+    /// did:peer:2, for peers that don't resolve did:peer:4.
+    Peer2,
+}
+
 /// A DID we control.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct OwnDid {
-    /// The long form of the did:peer:4.
+    /// The DID; of a did:peer:4, the long form.
     pub did: String,
     pub short_did: String,
     pub authentication: Ed25519KeyPair,
     pub key_agreement: X25519KeyPair,
-    /// The DIDComm v2 service endpoint in the DID document: a URL, a mediator's routing DID, or none.
+    /// Which keys of the DID document these are.
+    #[serde(default = "key_1")]
+    pub authentication_id: String,
+    #[serde(default = "key_2")]
+    pub key_agreement_id: String,
+    /// The (first) DIDComm v2 service endpoint in the DID document: a URL, a mediator's routing DID, or none.
     #[serde(default)]
     pub service: Option<String>,
     pub created_at: u64,
@@ -29,10 +52,10 @@ pub struct OwnDid {
 
 impl OwnDid {
     pub fn authentication_kid(&self) -> String {
-        format!("{}#key-1", self.did)
+        format!("{}#{}", self.did, self.authentication_id)
     }
     pub fn key_agreement_kid(&self) -> String {
-        format!("{}#key-2", self.did)
+        format!("{}#{}", self.did, self.key_agreement_id)
     }
 }
 

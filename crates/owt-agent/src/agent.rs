@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use owt_didcomm::did::peer::{create_peer4, is_peer4_long_form, peer4_input_doc, peer4_short_form};
+use owt_didcomm::did::peer::{create_peer2, create_peer4, is_peer4_long_form, peer4_input_doc, peer4_short_form};
 use owt_didcomm::did::{did_of, same_did, DidDoc, DidResolver};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode};
 use owt_didcomm::envelope::{pack_authcrypt, unpack, wrap_in_forwards};
@@ -13,13 +13,13 @@ use owt_didcomm::message::{now_seconds, PLAINTEXT_MEDIA_TYPE};
 use owt_didcomm::{Ed25519KeyPair, Message, Unpacked, X25519KeyPair, DIDCOMM_ENCRYPTED_MEDIA_TYPE};
 use serde::Serialize;
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot};
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 use crate::error::{AgentError, Result};
 use crate::hooks::{Hooks, NoHooks, SocketUse};
 use crate::protocol::{is_of, Inbound, Outcome, Protocol};
 use crate::protocols::{self, *};
-use crate::records::{canonical_did, BasicMessageRecord, Connection, ConnectionRole, ConnectionState, Invitation, OwnDid, PeerDid};
+use crate::records::{canonical_did, BasicMessageRecord, Connection, ConnectionRole, ConnectionState, Invitation, OwnDid, PeerDid, PeerMethod};
 use crate::storage::{MemoryStorage, Storage, Stored, MAX_ATTEMPTS};
 use crate::transport::{is_http, is_websocket, WsPool};
 
@@ -33,6 +33,18 @@ pub struct AgentConfig {
     /// The URL peers send messages to. None: set by `start_http_inbound`, or no endpoint (messages to us then
     /// need a mediator or return routing).
     pub endpoint: Option<String>,
+    /// The WebSocket URL peers may use instead of `endpoint`: `<endpoint>/ws` where [`Agent::router`] is mounted.
+    pub websocket_endpoint: Option<String>,
+    /// The method of the DIDs we make.
+    pub peer_method: PeerMethod,
+    /// Refuse what is not authcrypted by the peer of a connection, or by who takes one of our invitations. Otherwise
+    /// such messages are [`AgentEvent::Unhandled`].
+    pub connections_only: bool,
+    /// Whether we send to peers' endpoints. Without, messages go only where a peer reached us: in the response to its
+    /// request, or on a WebSocket it opened.
+    pub dials: bool,
+    /// Tell a peer when we don't support a message of its, with a problem report.
+    pub reports_unsupported: bool,
     /// The base of invitation URLs we make (`<base>?_oob=…`).
     pub invitation_base_url: String,
     /// Published hosts served on this machine instead (local runs).
@@ -45,10 +57,58 @@ impl Default for AgentConfig {
             storage: Arc::new(MemoryStorage::default()),
             hooks: Arc::new(NoHooks),
             endpoint: None,
+            websocket_endpoint: None,
+            peer_method: PeerMethod::default(),
+            connections_only: false,
+            dials: true,
+            reports_unsupported: false,
             invitation_base_url: "https://owt.invalid/".into(),
             hosts: Default::default(),
         }
     }
+}
+
+impl AgentConfig {
+    /// For a service that peers connect to: reached at `url`, where it mounts [`Agent::router`]; takes only messages of
+    /// its peers, answers on the connections they opened, and says what it doesn't support.
+    pub fn service(url: &str) -> Self {
+        let url = url.trim_end_matches('/');
+        Self {
+            endpoint: Some(url.to_string()),
+            websocket_endpoint: Some(format!("{}/ws", url.replacen("http", "ws", 1))),
+            connections_only: true,
+            dials: false,
+            reports_unsupported: true,
+            ..Default::default()
+        }
+    }
+}
+
+/// Where a message came in, and so where its reply may go.
+#[derive(Clone, Debug)]
+pub enum Channel {
+    /// In a request, whose response carries the reply if the message asks for that (`return_route`).
+    Http,
+    /// On a WebSocket the peer opened. What is sent here goes out on it.
+    WebSocket(mpsc::UnboundedSender<String>),
+    /// On an exchange that we started: replies go to the peer's endpoint.
+    Ours,
+}
+
+/// A message that was taken, and is still to be handled.
+pub(crate) struct Accepted {
+    message: Message,
+    connection_id: Option<String>,
+    /// The sender waits for our reply in the response.
+    pub(crate) reply_in_response: bool,
+}
+
+/// How a message is to leave.
+enum Reach {
+    /// Through the peer's service, or on its WebSocket.
+    Any,
+    /// To the peer itself: on a connection it opened to us.
+    Direct,
 }
 
 /// What the agent tells the app.
@@ -74,6 +134,11 @@ pub(crate) struct Inner {
     storage: Arc<dyn Storage>,
     pub(crate) hooks: Arc<dyn Hooks>,
     endpoint: RwLock<Option<String>>,
+    websocket_endpoint: Option<String>,
+    peer_method: PeerMethod,
+    connections_only: bool,
+    dials: bool,
+    reports_unsupported: bool,
     invitation_base_url: String,
     http: reqwest::Client,
     /// For what others publish on their own hosts.
@@ -178,6 +243,11 @@ impl Agent {
                 storage: config.storage,
                 hooks: config.hooks,
                 endpoint: RwLock::new(config.endpoint),
+                websocket_endpoint: config.websocket_endpoint,
+                peer_method: config.peer_method,
+                connections_only: config.connections_only,
+                dials: config.dials,
+                reports_unsupported: config.reports_unsupported,
                 invitation_base_url: config.invitation_base_url,
                 http,
                 web: crate::web::Web::new(config.hosts)?,
@@ -250,18 +320,33 @@ impl Agent {
         Ok(self.storage().select(&vec![]).await?.into_iter().map(|i| i.value).collect())
     }
 
-    /// A new did:peer:4 of ours with `service` (a URL, or a mediator's routing DID) as its DIDComm v2 endpoint.
+    /// A new DID of ours with `service` (a URL, or a mediator's routing DID) as its DIDComm v2 endpoint.
     pub async fn create_did_with_service(&self, service: Option<&str>) -> Result<OwnDid> {
+        self.create_did_with_endpoints(service.as_slice()).await
+    }
+
+    async fn create_did_with_endpoints(&self, endpoints: &[&str]) -> Result<OwnDid> {
         let authentication = Ed25519KeyPair::generate();
         let key_agreement = X25519KeyPair::generate();
-        let doc = peer4_input_doc(&authentication.public(), &key_agreement.public(), service, &[]);
-        let (did, short_did) = create_peer4(&doc)?;
+        let (auth, agreement) = (authentication.public(), key_agreement.public());
+        let (did, short_did, [authentication_id, key_agreement_id]) = match self.inner.peer_method {
+            PeerMethod::Peer4 => {
+                let (long, short) = create_peer4(&peer4_input_doc(&auth, &agreement, endpoints, &[]))?;
+                (long, short, ["key-1", "key-2"])
+            }
+            PeerMethod::Peer2 => {
+                let did = create_peer2(&auth, &agreement, endpoints);
+                (did.clone(), did, ["key-2", "key-1"])
+            }
+        };
         let own = OwnDid {
             did,
             short_did,
             authentication,
             key_agreement,
-            service: service.map(str::to_string),
+            authentication_id: authentication_id.into(),
+            key_agreement_id: key_agreement_id.into(),
+            service: endpoints.first().map(|s| s.to_string()),
             created_at: now_seconds(),
         };
         self.storage().insert(own.clone()).await?;
@@ -271,8 +356,11 @@ impl Agent {
     /// A new DID for a connection: reachable where our [`Hooks`] say (through our mediator, which is then told about
     /// it), else at our endpoint.
     pub async fn create_did(&self) -> Result<OwnDid> {
-        let service = self.inner.hooks.service().or_else(|| self.endpoint());
-        let own = self.create_did_with_service(service.as_deref()).await?;
+        let endpoints: Vec<String> = match self.inner.hooks.service() {
+            Some(service) => vec![service],
+            None => self.endpoint().into_iter().chain(self.inner.websocket_endpoint.clone()).collect(),
+        };
+        let own = self.create_did_with_endpoints(&endpoints.iter().map(String::as_str).collect::<Vec<_>>()).await?;
         self.inner.hooks.did_created(&own.did).await?;
         Ok(own)
     }
@@ -319,8 +407,7 @@ impl Agent {
             return Err(AgentError::Invitation(format!("the inviter does not accept didcomm/v2: {:?}", invitation.accept)));
         }
         // The inviter's DID must resolve, and lead somewhere
-        let doc = owt_didcomm::did::resolve_local(&invitation.from)?;
-        self.with_dids(|known| route_to(&doc, known, false)).await.map_err(|e| AgentError::Invitation(e.to_string()))?;
+        self.with_dids(|known| route_to(&known.resolve(&invitation.from)?, known, false)).await.map_err(|e| AgentError::Invitation(e.to_string()))?;
         let connection = self.add_connection(invitation, &own).await?;
         // Out-of-band 2.0 has no handshake: our first message, which names the invitation as its parent thread,
         // makes the connection on the inviter's side
@@ -472,6 +559,30 @@ impl Agent {
         Ok(connection)
     }
 
+    /// Forget an invitation, so that nobody can take it any more. Connections it made stay.
+    pub async fn delete_invitation(&self, id: &str) -> Result<()> {
+        self.retry(|| async {
+            let stored = self.storage().load::<Invitation>(id).await?.ok_or_else(|| AgentError::NotFound(format!("invitation {id}")))?;
+            self.storage().commit(vec![stored.delete()]).await
+        })
+        .await
+    }
+
+    /// Forget a DID of ours and its keys: messages to it can't be read any more. Not one that a connection or an
+    /// invitation uses.
+    pub async fn delete_did(&self, did: &str) -> Result<()> {
+        self.retry(|| async {
+            let stored = self.storage().load::<OwnDid>(&canonical_did(did)).await?.ok_or_else(|| AgentError::NotFound(format!("our DID {did}")))?;
+            let used = !self.storage().select::<Connection>(&vec![("our_did", canonical_did(did))]).await?.is_empty()
+                || !self.storage().select::<Invitation>(&vec![("did", canonical_did(did))]).await?.is_empty();
+            if used {
+                return Err(AgentError::Protocol(format!("our DID {did} is in use")));
+            }
+            self.storage().commit(vec![stored.delete()]).await
+        })
+        .await
+    }
+
     /// Forget a connection and its messages.
     pub async fn delete_connection(&self, connection_id: &str) -> Result<()> {
         let connection = self
@@ -483,6 +594,7 @@ impl Agent {
                 Ok(stored.value)
             })
             .await?;
+        self.inner.ws.close_of_peer(connection_id);
         self.emit(AgentEvent::ConnectionDeleted { connection_id: connection_id.to_string() });
         for did in std::iter::once(connection.our_did).chain(connection.previous_our_dids) {
             if let Err(error) = self.inner.hooks.did_released(&did).await {
@@ -492,9 +604,39 @@ impl Agent {
         Ok(())
     }
 
-    /// Authcrypt `message` from our DID of the connection to the peer's, and deliver it to the peer's endpoint,
-    /// through the peer's mediator when it has one.
-    pub async fn send(&self, connection_id: &str, mut message: Message) -> Result<()> {
+    /// Authcrypt `message` from our DID of the connection to the peer's, and deliver it: on a WebSocket the peer opened
+    /// and wants to hear from us on, else to the peer's endpoint, through the peer's mediator when it has one.
+    pub async fn send(&self, connection_id: &str, message: Message) -> Result<()> {
+        let peer_socket = self.inner.ws.of_peer(connection_id);
+        if let Some(socket) = peer_socket.as_ref().filter(|socket| socket.asked || !self.inner.dials) {
+            let (_, payload, _) = self.pack(connection_id, message.clone(), Reach::Direct).await?;
+            if socket.tx.send(payload).is_ok() {
+                return Ok(());
+            }
+        }
+        if !self.inner.dials {
+            return Err(AgentError::Send("the peer has no open WebSocket to us".into()));
+        }
+        let (message, payload, uri) = self.pack(connection_id, message, Reach::Any).await?;
+        let socket_use = self.inner.hooks.socket_use(&message);
+        if socket_use != SocketUse::Never {
+            if let Some(tx) = self.inner.ws.of_connection(connection_id) {
+                return tx.try_send(payload).map_err(|_| AgentError::Send("the connection's WebSocket is unavailable".into()));
+            }
+            if socket_use == SocketUse::Only {
+                return Err(AgentError::Send("the connection's WebSocket is closed".into()));
+            }
+        }
+        match (uri, peer_socket) {
+            (Some(uri), _) => self.deliver(&uri, payload).await,
+            (None, Some(socket)) => socket.tx.send(payload).map_err(|_| AgentError::Send("the peer closed its WebSocket".into())),
+            (None, None) => Err(AgentError::Send("the peer has no open WebSocket to us".into())),
+        }
+    }
+
+    /// Address and authcrypt a message on a connection. Returns it with what to send, and to which transport URI: none
+    /// when it can only go on a WebSocket the peer opened.
+    async fn pack(&self, connection_id: &str, mut message: Message, reach: Reach) -> Result<(Message, String, Option<String>)> {
         let connection = self.connection(connection_id).await?;
         let own = self
             .own_did(&connection.our_did)
@@ -506,37 +648,37 @@ impl Agent {
         if message.from_prior.is_none() {
             message.from_prior = connection.pending_from_prior.clone();
         }
+        let has_socket = self.inner.ws.of_peer(connection_id).is_some();
         let (route, packed) = self
             .with_dids(|known| {
                 let mut message = message.clone();
                 let their_doc = known.resolve(&connection.their_did)?;
-                let route = route_to(&their_doc, known, websocket_only)?;
+                let route = match reach {
+                    Reach::Direct => None,
+                    Reach::Any => match route_to(&their_doc, known, websocket_only) {
+                        Ok(route) => Some(route),
+                        Err(_) if has_socket => None,
+                        Err(error) => return Err(error),
+                    },
+                };
                 // Ask for replies on this exchange when our DID has no endpoint (as with the mediator), or over a
                 // WebSocket, which stays open for them
-                if message.return_route.is_none() && (own.service.is_none() || is_websocket(&route.uri)) {
-                    message.return_route = Some("all".into());
+                if let Some(route) = &route {
+                    if message.return_route.is_none() && (own.service.is_none() || is_websocket(&route.uri)) {
+                        message.return_route = Some("all".into());
+                    }
                 }
                 let packed = pack_authcrypt(&message, &own.key_agreement_kid(), &own.key_agreement, &their_doc)?;
-                let packed = if route.routing_keys.is_empty() {
-                    packed
-                } else {
-                    wrap_in_forwards(packed, &their_doc.id, &route.routing_keys, known)?
+                let packed = match &route {
+                    Some(route) if !route.routing_keys.is_empty() => wrap_in_forwards(packed, &their_doc.id, &route.routing_keys, known)?,
+                    _ => packed,
                 };
                 Ok((route, packed))
             })
             .await?;
-        tracing::debug!(r#type = %message.type_, uri = %route.uri, hops = route.routing_keys.len(), "sending DIDComm v2 message");
-        let payload = serde_json::to_string(&packed).unwrap();
-        let socket_use = self.inner.hooks.socket_use(&message);
-        if socket_use != SocketUse::Never {
-            if let Some(tx) = self.inner.ws.of_connection(connection_id) {
-                return tx.try_send(payload).map_err(|_| AgentError::Send("the connection's WebSocket is unavailable".into()));
-            }
-            if socket_use == SocketUse::Only {
-                return Err(AgentError::Send("the connection's WebSocket is closed".into()));
-            }
-        }
-        self.deliver(&route.uri, payload).await
+        let uri = route.map(|r| r.uri);
+        tracing::debug!(r#type = %message.type_, uri = uri.as_deref().unwrap_or("the peer's own connection"), "sending DIDComm v2 message");
+        Ok((message, serde_json::to_string(&packed).unwrap(), uri))
     }
 
     /// Put an encrypted message on the wire to `uri`.
@@ -571,35 +713,83 @@ impl Agent {
         Box::pin(async move { self.receive(&raw).await })
     }
 
-    /// Process a received message. Errors are reported as events, not returned.
+    /// Process a message that came back to us, or that was fetched. Errors are reported as events, not returned.
     pub async fn receive(&self, raw: &[u8]) {
-        if let Err(error) = self.process(raw).await {
-            tracing::warn!(%error, "could not process a received message");
-            self.emit(AgentEvent::Error { error: error.to_string() });
+        let _ = self.receive_on(raw, Channel::Ours).await;
+    }
+
+    /// Process a message that came in on `channel`. Returns the encrypted reply when it goes back in the response.
+    /// Errors are reported as events too.
+    pub async fn receive_on(&self, raw: &[u8], channel: Channel) -> Result<Option<String>> {
+        match self.accept(raw, &channel).await? {
+            Some(accepted) => self.handle(accepted).await,
+            None => Ok(None),
         }
     }
 
-    async fn process(&self, raw: &[u8]) -> Result<()> {
+    fn report<T>(&self, result: Result<T>) -> Result<T> {
+        result.inspect_err(|error| {
+            tracing::warn!(%error, "could not process a received message");
+            self.emit(AgentEvent::Error { error: error.to_string() });
+        })
+    }
+
+    /// Decrypt a message and find its connection. None when it is the reply someone waited for: that is all there is to
+    /// do then.
+    pub(crate) async fn accept(&self, raw: &[u8], channel: &Channel) -> Result<Option<Accepted>> {
+        self.report(self.try_accept(raw, channel).await)
+    }
+
+    async fn try_accept(&self, raw: &[u8], channel: &Channel) -> Result<Option<Accepted>> {
         let unpacked = self.with_dids(|known| Ok(unpack(raw, known, known)?)).await?;
         tracing::debug!(r#type = %unpacked.message.type_, from = ?unpacked.message.from, "received DIDComm v2 message");
+        let proven = unpacked.metadata.authenticated && !unpacked.metadata.anonymous_sender;
+        if self.inner.connections_only && !proven {
+            return Err(AgentError::Protocol("only authcrypt messages are accepted".into()));
+        }
         let (connection_id, events) = self.retry(|| self.find_connection(&unpacked)).await?;
+        let message = unpacked.message;
+        let asks = message.return_route.as_deref() == Some("all");
+        // Before the events: who hears of the connection may write to the peer at once
+        if let (Some(id), Channel::WebSocket(tx)) = (&connection_id, channel) {
+            self.inner.ws.opened_by_peer(id, tx, asks);
+        }
         for event in events {
             self.emit(event);
         }
-        // A reply someone is waiting for
         if connection_id.is_some() {
             // A problem report names the thread it ends as its parent
-            let message = &unpacked.message;
             let threads = [message.thid.clone(), message.pthid.clone().filter(|_| message.type_ == PROBLEM_REPORT)];
             for thid in threads.into_iter().flatten() {
                 let waiting = self.inner.pending.lock().unwrap().remove(&thid);
                 if let Some(waiting) = waiting {
-                    let _ = waiting.send(unpacked.message);
-                    return Ok(());
+                    let _ = waiting.send(message);
+                    return Ok(None);
                 }
             }
         }
-        self.dispatch(unpacked.message, connection_id).await
+        Ok(Some(Accepted { message, connection_id, reply_in_response: asks && matches!(channel, Channel::Http) }))
+    }
+
+    /// Have the protocols handle a message, and send their reply. Returns the reply if it goes in the response.
+    ///
+    /// A boxed `Send` future, as with [`Self::receive_owned`].
+    pub(crate) fn handle(&self, accepted: Accepted) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send + '_>> {
+        Box::pin(async move { self.report(self.try_handle(accepted).await) })
+    }
+
+    async fn try_handle(&self, Accepted { message, connection_id, reply_in_response }: Accepted) -> Result<Option<String>> {
+        let Some(connection_id) = connection_id else {
+            // Messages without an authenticated peer: nothing here needs one yet
+            self.emit(AgentEvent::Unhandled { connection_id: None, message: serde_json::to_value(&message).unwrap() });
+            return Ok(None);
+        };
+        let Some(reply) = self.dispatch(message, &connection_id).await? else { return Ok(None) };
+        if reply_in_response {
+            return Ok(Some(self.pack(&connection_id, reply, Reach::Direct).await?.1));
+        }
+        self.send(&connection_id, reply).await?;
+        Ok(None)
     }
 
     /// The connection a message came on, by its proven sender and the DID of ours it was sent to: made now when it
@@ -616,6 +806,8 @@ impl Agent {
         }
         let mut events = Vec::new();
         let mut connection_id = None;
+        // Whether the message is for an invitation (which another peer may have)
+        let mut taken = false;
         if let Some(our_did) = our_did {
             let between = |theirs: &str| vec![("our_did", canonical_did(&our_did)), ("their_did", canonical_did(theirs))];
             let mut connection: Option<Stored<Connection>> = None;
@@ -636,6 +828,7 @@ impl Agent {
             // The first message from someone who accepted one of our invitations
             if connection.is_none() {
                 let invitations: Vec<Stored<Invitation>> = self.storage().select(&vec![("did", canonical_did(&our_did))]).await?;
+                taken = !invitations.is_empty();
                 if let Some(mut invitation) = invitations.into_iter().find(|i| i.value.reusable || !i.value.used) {
                     // Written even when it was used before: of two first messages at once, one then starts over, and
                     // finds the connection the other made
@@ -679,34 +872,36 @@ impl Agent {
                 }
             }
         }
+        if connection_id.is_none() && self.inner.connections_only {
+            let why = if taken { "the connection of this invitation belongs to another peer" } else { "there is no connection for this message" };
+            return Err(AgentError::Protocol(why.into()));
+        }
         if !writes.is_empty() {
             self.storage().commit(writes).await?;
         }
         Ok((connection_id, events))
     }
 
-    async fn dispatch(&self, message: Message, connection_id: Option<String>) -> Result<()> {
-        let Some(connection_id) = connection_id else {
-            // Messages without an authenticated peer: nothing here needs one yet
-            self.emit(AgentEvent::Unhandled { connection_id: None, message: serde_json::to_value(&message).unwrap() });
-            return Ok(());
-        };
-        let inbound = Inbound { connection_id, message };
+    /// Give a message on a connection to the protocol that takes it. Returns the reply.
+    async fn dispatch(&self, message: Message, connection_id: &str) -> Result<Option<Message>> {
+        let inbound = Inbound { connection_id: connection_id.to_string(), message };
         let handlers = self.inner.protocols.read().unwrap().clone();
         for protocol in handlers.iter().filter(|p| p.protocols().iter().any(|piuri| is_of(&inbound.message.type_, piuri))) {
             match protocol.handle(self, &inbound).await? {
-                Outcome::Done => return Ok(()),
-                Outcome::Reply(reply) => return self.send(&inbound.connection_id, *reply).await,
+                Outcome::Done => return Ok(None),
+                Outcome::Reply(reply) => return Ok(Some(*reply)),
                 Outcome::NotMine => {}
             }
         }
         let Inbound { connection_id, message } = inbound;
         if matches!(message.type_.as_str(), PROBLEM_REPORT | PICKUP_PROBLEM_REPORT) {
             self.emit(AgentEvent::ProblemReport { connection_id: Some(connection_id), body: message.body });
-        } else {
-            self.emit(AgentEvent::Unhandled { connection_id: Some(connection_id), message: serde_json::to_value(&message).unwrap() });
+            return Ok(None);
         }
-        Ok(())
+        self.emit(AgentEvent::Unhandled { connection_id: Some(connection_id), message: serde_json::to_value(&message).unwrap() });
+        Ok(self.inner.reports_unsupported.then(|| {
+            protocols::problem_report(&message, "e.p.msg.unsupported", &format!("message type {} is not supported", message.type_))
+        }))
     }
 
     /// Handle `protocol`'s messages too, after the protocols registered before it.

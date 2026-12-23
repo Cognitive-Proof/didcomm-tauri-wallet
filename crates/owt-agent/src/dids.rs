@@ -22,6 +22,8 @@ const MAX_ROUNDS: usize = 12;
 pub(crate) struct Known {
     long_forms: HashMap<String, String>,
     own: HashMap<String, OwnDid>,
+    /// Fetched did:web documents, or why there is none.
+    web: HashMap<String, Result<DidDoc, String>>,
     missing: Mutex<Missing>,
 }
 
@@ -29,11 +31,22 @@ pub(crate) struct Known {
 struct Missing {
     long_forms: BTreeSet<String>,
     own: BTreeSet<String>,
+    web: BTreeSet<String>,
 }
 
 impl DidResolver for Known {
     fn resolve(&self, did: &str) -> owt_didcomm::Result<DidDoc> {
         let did = did_of(did);
+        if did.starts_with("did:web:") {
+            let failed = |reason: &str| owt_didcomm::Error::DidResolution { did: did.into(), reason: reason.into() };
+            return match self.web.get(did) {
+                Some(found) => found.clone().map_err(|reason| failed(&reason)),
+                None => {
+                    self.missing.lock().unwrap().web.insert(did.to_string());
+                    Err(failed("not fetched"))
+                }
+            };
+        }
         match peer4_short_form(did) {
             Some(short) if !is_peer4_long_form(did) => match self.long_forms.get(&short) {
                 Some(long) => resolve_local(long),
@@ -55,7 +68,7 @@ impl SecretsResolver for Known {
             self.missing.lock().unwrap().own.insert(id);
             return None;
         };
-        (fragment == "key-2").then(|| own.key_agreement.clone())
+        (fragment == own.key_agreement_id).then(|| own.key_agreement.clone())
     }
 }
 
@@ -94,6 +107,12 @@ impl Agent {
                 known.long_forms.insert(short, long);
                 found = true;
             }
+        }
+        for did in missing.web {
+            // A failure counts as found: the step then reports it, or does without the DID
+            let fetched = self.web().peers_did_web(&did).await;
+            known.web.insert(did, fetched);
+            found = true;
         }
         Ok(found)
     }

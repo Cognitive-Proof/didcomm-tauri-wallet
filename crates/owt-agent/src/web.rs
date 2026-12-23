@@ -1,8 +1,11 @@
 //! Fetching what an issuer publishes on its own host: did:web documents, and status lists. Over
-//! https, without redirects (the host is what vouches for the document), and with a limit on size.
+//! https, without redirects (the host is what vouches for the document), with a limit on size, and never from an address
+//! inside our own network: the hosts are named by peers and credentials.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
+use std::collections::{BTreeMap, HashMap};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use owt_didcomm::did::DidDoc;
 use serde_json::Value;
@@ -11,6 +14,10 @@ use url::Url;
 use crate::error::{problem, AgentError, Result};
 
 const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
+/// How long a peer's did:web document is used before it is fetched again, and how long a failure to fetch it is.
+const KEEP: Duration = Duration::from_secs(5 * 60);
+const KEEP_FAILURE: Duration = Duration::from_secs(20);
+const MAX_KEPT: usize = 1000;
 
 /// Published hosts that are served on this machine instead, for local runs: `citizens.utopia-world.dev` at
 /// `http://localhost:4101`. Only loopback addresses are taken, so this can't send the wallet elsewhere.
@@ -92,16 +99,71 @@ fn did_web_url(did: &str) -> Result<Url> {
     Url::parse(&format!("https://{host}/{path}/did.json")).map_err(|_| bad())
 }
 
+/// Whether an address is on the public internet, and so not of our own machine or network.
+fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            let [a, b, c, _] = ip.octets();
+            !(ip.is_private()
+                || ip.is_loopback()
+                || ip.is_link_local()
+                || ip.is_documentation()
+                || ip.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b)) // carrier-grade NAT
+                || (a, b, c) == (192, 0, 0)
+                || (a == 198 && (b == 18 || b == 19))) // benchmarking
+        }
+        IpAddr::V6(ip) => {
+            let s = ip.segments();
+            let v4 = |high: u16, low: u16| {
+                let ([a, b], [c, d]) = (high.to_be_bytes(), low.to_be_bytes());
+                is_public(Ipv4Addr::new(a, b, c, d).into())
+            };
+            match s {
+                // An IPv4 address in another form: mapped, NAT64, 6to4
+                [0, 0, 0, 0, 0, 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] | [0x2002, high, low, ..] => v4(high, low),
+                // Global unicast, but for documentation
+                _ => s[0] & 0xe000 == 0x2000 && !(s[0] == 0x2001 && s[1] == 0xdb8),
+            }
+        }
+    }
+}
+
+/// Looks up names, and gives only public addresses: the check is on the address that is then connected to.
+struct PublicAddresses;
+
+impl reqwest::dns::Resolve for PublicAddresses {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let found = tokio::net::lookup_host((name.as_str(), 0)).await?;
+            let public: Vec<SocketAddr> = found.filter(|addr| is_public(addr.ip())).collect();
+            if public.is_empty() {
+                return Err(format!("{} has no public address", name.as_str()).into());
+            }
+            Ok(Box::new(public.into_iter()) as reqwest::dns::Addrs)
+        })
+    }
+}
+
+type Kept = (Instant, Result<DidDoc, String>);
+
 /// The client for issuers' own documents.
 pub struct Web {
-    client: reqwest::Client,
+    /// Connects to public addresses only, and so directly: a proxy may be inside our network, and look names up itself.
+    public: reqwest::Client,
+    /// For the hosts that are served on this machine.
+    local: reqwest::Client,
     pub hosts: Hosts,
+    peers: Mutex<HashMap<String, Kept>>,
 }
 
 impl Web {
     pub fn new(hosts: Hosts) -> Result<Self> {
-        let client = reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).build()?;
-        Ok(Self { client, hosts })
+        let client = || reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).no_proxy();
+        let public = client().dns_resolver(Arc::new(PublicAddresses)).build()?;
+        Ok(Self { public, local: client().build()?, hosts, peers: Mutex::default() })
     }
 
     pub async fn get(&self, url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
@@ -109,7 +171,18 @@ impl Web {
     }
 
     async fn fetch(&self, url: Url, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        let mut response = self.client.get(url.clone()).header(reqwest::header::ACCEPT, accept).send().await?;
+        // Plain http only comes out of `Hosts` for this machine
+        let client = if url.scheme() == "http" { &self.local } else { &self.public };
+        // The client looks up no address that the URL spells out
+        let ip = match url.host() {
+            Some(url::Host::Ipv4(ip)) => Some(IpAddr::from(ip)),
+            Some(url::Host::Ipv6(ip)) => Some(IpAddr::from(ip)),
+            _ => None,
+        };
+        if url.scheme() != "http" && ip.is_some_and(|ip| !is_public(ip)) {
+            return Err(problem(format!("{url} is not on the public internet")));
+        }
+        let mut response = client.get(url.clone()).header(reqwest::header::ACCEPT, accept).send().await?;
         if !response.status().is_success() {
             return Err(problem(format!("{url} answered {}", response.status())));
         }
@@ -127,6 +200,24 @@ impl Web {
     pub async fn did_web(&self, did: &str) -> Result<DidDoc> {
         let document = self.did_web_document(self.hosts.locate(did_web_url(did)?.as_str())?, did).await?;
         DidDoc::from_json(did, &document).map_err(AgentError::from)
+    }
+
+    /// As [`Self::did_web`], for a peer's DID, which each of its messages asks for: kept for a few minutes.
+    pub(crate) async fn peers_did_web(&self, did: &str) -> Result<DidDoc, String> {
+        let keep = |kept: &Kept| kept.0.elapsed() < if kept.1.is_ok() { KEEP } else { KEEP_FAILURE };
+        if let Some((_, found)) = self.peers.lock().unwrap().get(did).filter(|kept| keep(kept)) {
+            return found.clone();
+        }
+        let found = self.did_web(did).await.map_err(|error| error.to_string());
+        let mut peers = self.peers.lock().unwrap();
+        if peers.len() >= MAX_KEPT {
+            peers.retain(|_, kept| keep(kept));
+            if peers.len() >= MAX_KEPT {
+                peers.clear();
+            }
+        }
+        peers.insert(did.to_string(), (Instant::now(), found.clone()));
+        found
     }
 
     /// The DID document of a did:web that the user named, as JSON. On this machine it may be served over plain http, for
@@ -165,6 +256,31 @@ mod tests {
         for bad in ["a.example=https://b.example", "a.example=http://b.example", "a.example"] {
             assert!(Hosts::parse(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn addresses_of_our_own_network_are_not_public() {
+        for public in ["8.8.8.8", "172.32.0.1", "100.128.0.1", "2606:4700::1111", "::ffff:8.8.8.8", "64:ff9b::808:808"] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+        for ours in [
+            "127.0.0.1", "10.1.2.3", "172.16.0.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "255.255.255.255", "224.0.0.1",
+            "::1", "::", "fe80::1", "fd00::1", "ff02::1", "::ffff:127.0.0.1", "::127.0.0.1", "64:ff9b::a00:1", "2002:7f00:1::", "2001:db8::1",
+        ] {
+            assert!(!is_public(ours.parse().unwrap()), "{ours}");
+        }
+    }
+
+    #[tokio::test]
+    async fn nothing_is_fetched_from_our_own_network() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let web = Web::new(Hosts::default()).unwrap();
+        for did in [format!("did:web:localhost%3A{port}"), format!("did:web:127.0.0.1%3A{port}")] {
+            assert!(web.did_web(&did).await.is_err(), "{did}");
+        }
+        let connected = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(connected.is_err(), "it connected");
     }
 
     #[test]

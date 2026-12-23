@@ -156,6 +156,7 @@ impl Agent {
             endpoint: config.endpoint,
             invitation_base_url: config.invitation_base_url,
             hosts: config.hosts,
+            ..Default::default()
         })?;
         for protocol in crate::wallet::protocols(&link) {
             base.register(protocol);

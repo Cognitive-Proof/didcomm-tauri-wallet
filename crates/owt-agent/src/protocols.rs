@@ -97,6 +97,11 @@ pub fn pickup_live_delivery_change(live: bool) -> Message {
     Message::new(PICKUP_LIVE_DELIVERY_CHANGE, json!({ "live_delivery": live }))
 }
 
+/// A problem report that ends the thread of `message`.
+pub fn problem_report(message: &Message, code: &str, comment: &str) -> Message {
+    Message::new(PROBLEM_REPORT, json!({ "code": code, "comment": comment })).pthid(message.thread_id())
+}
+
 pub fn trust_ping(response_requested: bool) -> Message {
     Message::new(TRUST_PING, json!({ "response_requested": response_requested }))
 }

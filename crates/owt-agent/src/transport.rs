@@ -1,38 +1,104 @@
-//! Transports: HTTP inbound (peers POST to us), HTTP and WebSocket outbound.
+//! Transports, HTTP and WebSocket, inbound (peers reach us) and outbound.
 //!
-//! A WebSocket stays open after the first message: whatever the peer sends back on it (replies with return routing,
-//! live delivery from a mediator) goes to the agent.
+//! A WebSocket stays open after the first message. On ours, whatever the peer sends back (replies with return routing,
+//! live delivery from a mediator) goes to the agent. On the peer's, we may send what we have for the peer.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
 use axum::body::Bytes;
+use axum::extract::ws::{Message as Frame, WebSocket, WebSocketUpgrade};
 use axum::extract::State;
-use axum::http::StatusCode;
-use axum::routing::post;
-use axum::Router;
+use axum::http::{header, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
+use owt_didcomm::DIDCOMM_ENCRYPTED_MEDIA_TYPE;
 
-use crate::agent::{Agent, AgentEvent};
+use crate::agent::{Accepted, Agent, AgentEvent, Channel};
 use crate::error::{AgentError, Result};
 
 const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 
-async fn inbound(State(agent): State<Agent>, body: Bytes) -> StatusCode {
-    // Process after answering: the peer does not wait for our handling (no return routing on inbound HTTP yet)
-    tokio::spawn(agent.receive_owned(body.to_vec()));
-    StatusCode::ACCEPTED
+/// Messages of one socket that wait to be handled. More make the peer wait.
+const MAX_WAITING: usize = 32;
+
+/// A message in a request: refused, answered in the response if the peer asks for that, or accepted.
+async fn inbound(State(agent): State<Agent>, body: Bytes) -> Response {
+    let reply = match agent.accept(&body, &Channel::Http).await {
+        Ok(Some(accepted)) if accepted.reply_in_response => agent.handle(accepted).await,
+        Ok(Some(accepted)) => {
+            // The peer does not wait for our handling
+            tokio::spawn(async move { agent.handle(accepted).await });
+            Ok(None)
+        }
+        Ok(None) => Ok(None),
+        Err(error) => Err(error),
+    };
+    match reply {
+        Ok(Some(reply)) => ([(header::CONTENT_TYPE, DIDCOMM_ENCRYPTED_MEDIA_TYPE)], reply).into_response(),
+        Ok(None) => StatusCode::ACCEPTED.into_response(),
+        Err(error) => {
+            let (status, why) = match error {
+                AgentError::DidComm(_) | AgentError::Protocol(_) => (StatusCode::BAD_REQUEST, format!("DIDComm message refused: {error}")),
+                _ => (StatusCode::INTERNAL_SERVER_ERROR, "internal error".to_string()),
+            };
+            (status, Json(serde_json::json!({ "error": why }))).into_response()
+        }
+    }
+}
+
+async fn inbound_websocket(State(agent): State<Agent>, upgrade: WebSocketUpgrade) -> Response {
+    upgrade.max_message_size(MAX_MESSAGE_BYTES).on_upgrade(move |socket| peer_socket(agent, socket))
+}
+
+/// A WebSocket that a peer opened: its messages, and ours to the peer.
+async fn peer_socket(agent: Agent, socket: WebSocket) {
+    let (mut write, mut read) = socket.split();
+    let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+    let writer = tokio::spawn(async move {
+        while let Some(payload) = rx.recv().await {
+            if write.send(Frame::Text(payload.into())).await.is_err() {
+                break;
+            }
+        }
+    });
+    // Handled in the order they came, but apart from reading: a handler may wait for the reply to a message of its own
+    let (queue, mut waiting) = mpsc::channel::<Accepted>(MAX_WAITING);
+    let handler = agent.clone();
+    tokio::spawn(async move {
+        while let Some(accepted) = waiting.recv().await {
+            let _ = handler.handle(accepted).await;
+        }
+    });
+    let channel = Channel::WebSocket(tx);
+    while let Some(Ok(frame)) = read.next().await {
+        let data = match frame {
+            Frame::Text(text) => text.as_bytes().to_vec(),
+            Frame::Binary(bytes) => bytes.to_vec(),
+            Frame::Close(_) => break,
+            _ => continue,
+        };
+        // What we refuse is reported to us as an event, and the peer may go on
+        if let Ok(Some(accepted)) = agent.accept(&data, &channel).await {
+            if queue.send(accepted).await.is_err() {
+                break;
+            }
+        }
+    }
+    // Ends the channel, and so the socket's use
+    writer.abort();
+    let _ = writer.await;
+    agent.inner.ws.forget_closed();
 }
 
 pub async fn serve_http(agent: Agent, bind: SocketAddr) -> Result<(SocketAddr, JoinHandle<()>)> {
-    let app = Router::new()
-        .route("/", post(inbound))
-        .layer(axum::extract::DefaultBodyLimit::max(MAX_MESSAGE_BYTES))
-        .with_state(agent);
+    let app = agent.router();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     let addr = listener.local_addr()?;
     let task = tokio::spawn(async move {
@@ -57,9 +123,37 @@ pub struct WsPool {
     sockets: Mutex<HashMap<String, mpsc::UnboundedSender<String>>>,
     /// Sockets that belong to one connection, never to every user of their URL: opened with a ticket.
     of_connections: Mutex<HashMap<String, mpsc::Sender<String>>>,
+    /// Sockets that peers opened to us, by connection: the last that a message of the peer came on.
+    of_peers: Mutex<HashMap<String, PeerSocket>>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PeerSocket {
+    pub(crate) tx: mpsc::UnboundedSender<String>,
+    /// The peer asked for our messages here (`return_route`). Otherwise the socket may be of someone who passes the
+    /// peer's messages on, and is only for a peer that can't be reached elsewhere.
+    pub(crate) asked: bool,
 }
 
 impl WsPool {
+    pub(crate) fn of_peer(&self, connection_id: &str) -> Option<PeerSocket> {
+        self.of_peers.lock().unwrap().get(connection_id).filter(|socket| !socket.tx.is_closed()).cloned()
+    }
+
+    pub(crate) fn opened_by_peer(&self, connection_id: &str, tx: &mpsc::UnboundedSender<String>, asks: bool) {
+        let mut sockets = self.of_peers.lock().unwrap();
+        let asked = asks || sockets.get(connection_id).is_some_and(|socket| socket.asked && socket.tx.same_channel(tx));
+        sockets.insert(connection_id.to_string(), PeerSocket { tx: tx.clone(), asked });
+    }
+
+    pub(crate) fn close_of_peer(&self, connection_id: &str) {
+        self.of_peers.lock().unwrap().remove(connection_id);
+    }
+
+    fn forget_closed(&self) {
+        self.of_peers.lock().unwrap().retain(|_, socket| !socket.tx.is_closed());
+    }
+
     pub(crate) fn of_connection(&self, id: &str) -> Option<mpsc::Sender<String>> {
         self.of_connections.lock().unwrap().get(id).filter(|tx| !tx.is_closed()).cloned()
     }
@@ -188,6 +282,21 @@ impl WsPool {
 }
 
 impl Agent {
+    /// The endpoints peers send to: `POST /`, and a WebSocket at `/ws`. A service nests it in its own router, and names
+    /// the place in [`crate::AgentConfig::service`].
+    pub fn router(&self) -> Router {
+        Router::new()
+            .route("/", post(inbound))
+            .route("/ws", get(inbound_websocket))
+            .layer(axum::extract::DefaultBodyLimit::max(MAX_MESSAGE_BYTES))
+            .with_state(self.clone())
+    }
+
+    /// Whether the peer of a connection has a WebSocket open to us.
+    pub fn has_peer_socket(&self, connection_id: &str) -> bool {
+        self.inner.ws.of_peer(connection_id).is_some()
+    }
+
     /// Open a WebSocket that carries one connection's messages (see [`crate::hooks::SocketUse`]), at the WebSocket form
     /// of the peer's `endpoint`, with the `ticket` the peer gave us for it.
     pub async fn open_connection_socket(&self, connection_id: &str, endpoint: &str, ticket: &str) -> Result<()> {

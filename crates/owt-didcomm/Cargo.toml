@@ -26,3 +26,9 @@ rand_core.workspace = true
 subtle.workspace = true
 zeroize.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+# The other DIDComm v2 implementation in Rust, to test against (`uniffi` makes its resolvers `Send`)
+didcomm = { version = "0.4.1", features = ["uniffi"] }
+async-trait.workspace = true
+tokio.workspace = true

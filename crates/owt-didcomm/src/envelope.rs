@@ -235,7 +235,7 @@ mod tests {
         fn new(endpoint: &str) -> Self {
             let auth = Ed25519KeyPair::generate();
             let agreement = X25519KeyPair::generate();
-            let (did, _) = create_peer4(&peer4_input_doc(&auth.public(), &agreement.public(), Some(endpoint), &[])).unwrap();
+            let (did, _) = create_peer4(&peer4_input_doc(&auth.public(), &agreement.public(), &[endpoint], &[])).unwrap();
             Self { did, auth, agreement }
         }
         fn doc(&self) -> DidDoc {

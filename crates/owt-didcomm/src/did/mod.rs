@@ -2,6 +2,7 @@
 
 pub mod key;
 pub mod peer;
+pub mod web;
 
 use serde_json::Value;
 

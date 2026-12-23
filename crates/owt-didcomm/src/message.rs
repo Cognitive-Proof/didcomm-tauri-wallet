@@ -1,5 +1,6 @@
 //! DIDComm v2 plaintext messages.
 
+use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -81,6 +82,20 @@ impl Message {
         self
     }
 
+    pub fn expires_time(mut self, seconds: u64) -> Self {
+        self.expires_time = Some(seconds);
+        self
+    }
+
+    pub fn attach(mut self, attachment: Attachment) -> Self {
+        self.attachments.get_or_insert_with(Vec::new).push(attachment);
+        self
+    }
+
+    pub fn attachment(&self, id: &str) -> Option<&Attachment> {
+        self.attachments.iter().flatten().find(|a| a.id.as_deref() == Some(id))
+    }
+
     /// The thread of this message: `thid`, or the message's own id when it starts a thread.
     pub fn thread_id(&self) -> &str {
         self.thid.as_deref().unwrap_or(&self.id)
@@ -124,6 +139,19 @@ impl Attachment {
             data: serde_json::json!({ "json": json }),
             extra: Map::new(),
         }
+    }
+
+    /// An attachment of bytes, as base64.
+    pub fn base64(id: impl Into<String>, bytes: &[u8]) -> Self {
+        let mut attachment = Self::json(id, Value::Null);
+        attachment.media_type = None;
+        attachment.data = serde_json::json!({ "base64": STANDARD.encode(bytes) });
+        attachment
+    }
+
+    pub fn media_type(mut self, media_type: impl Into<String>) -> Self {
+        self.media_type = Some(media_type.into());
+        self
     }
 }
 
