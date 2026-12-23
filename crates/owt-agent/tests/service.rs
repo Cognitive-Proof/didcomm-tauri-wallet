@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use owt_agent::protocols::{basic_message, trust_ping, PROBLEM_REPORT, TRUST_PING_RESPONSE};
 use owt_agent::{Agent, AgentConfig, AgentError, AgentEvent, Hooks, Hosts, Inbound, Outcome, PeerMethod, Protocol};
 use owt_didcomm::did::web::{did_web_of, WebDid};
-use owt_didcomm::{pack_authcrypt, unpack, Ed25519KeyPair, LocalResolver, Message, SecretsResolver, X25519KeyPair};
+use owt_didcomm::{pack_authcrypt, unpack, Ed25519KeyPair, Identity, LocalResolver, Message, SecretsResolver, X25519KeyPair};
 use serde_json::{json, Value};
 
 /// A service mounted at `/didcomm`, with a protocol of its own.
@@ -234,4 +234,36 @@ async fn the_first_reply_goes_first() {
         }
         assert_eq!(seen, ["reply", "welcome"]);
     }
+}
+
+/// A peer whose invitation was used or ended is told by the closed socket, at once. A connected one may go on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_socket_of_nobody_is_closed() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message as Frame;
+
+    let (service, url) = service(Hosts::default()).await;
+    let invitation = service.create_invitation(None, None, false).await.unwrap();
+    let ours = owt_didcomm::did::resolve_local(&invitation.did).unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(format!("{}/ws", url.replacen("http", "ws", 1))).await.unwrap();
+    let peer = Identity::generate(&[]);
+    let ping = || {
+        let mut ping = trust_ping(true);
+        ping.from = Some(peer.did().into());
+        Frame::text(peer.pack(&ping, &ours).unwrap().to_string())
+    };
+    for frame in [ping(), Frame::text("garbage"), ping()] {
+        socket.send(frame).await.unwrap();
+    }
+    for _ in 0..2 {
+        let reply = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.unwrap().unwrap().unwrap();
+        assert_eq!(peer.unpack(&reply.into_data(), &LocalResolver).unwrap().message.type_, TRUST_PING_RESPONSE);
+    }
+
+    service.end_invitation(&invitation.id).await.unwrap();
+    assert!(service.connections().await.unwrap().is_empty() && service.invitations().await.unwrap().is_empty());
+    assert!(service.own_did(&invitation.did).await.unwrap().is_none());
+    socket.send(ping()).await.unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.expect("the socket closes");
+    assert!(matches!(end, None | Some(Err(_)) | Some(Ok(Frame::Close(_)))), "{end:?}");
 }

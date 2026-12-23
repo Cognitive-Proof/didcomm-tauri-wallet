@@ -70,9 +70,10 @@ pub fn peer4_input_doc(auth: &PublicKey, agreement: &PublicKey, endpoints: &[&st
 pub fn create_peer2(auth: &PublicKey, agreement: &PublicKey, endpoints: &[&str]) -> String {
     let mut did = format!("did:peer:2.E{}.V{}", agreement.to_multibase(), auth.to_multibase());
     for uri in endpoints {
-        let service = json!({ "t": "dm", "s": { "uri": uri, "a": ["didcomm/v2"] } });
+        // Written out: the order of the members is part of the DID, and that of `json!` depends on how serde_json is built
+        let service = format!(r#"{{"t":"dm","s":{{"uri":{},"a":["didcomm/v2"]}}}}"#, json!(uri));
         did.push_str(".S");
-        did.push_str(&b64url_encode(service.to_string()));
+        did.push_str(&b64url_encode(service));
     }
     did
 }
@@ -185,6 +186,16 @@ mod tests {
     }
 
     /// A did:peer:4 that Credo 0.8 made for an out-of-band 2.0 invitation.
+    #[test]
+    fn refuses_a_tampered_peer4() {
+        let (auth, agreement) = (Ed25519KeyPair::generate().public(), X25519KeyPair::generate().public());
+        let (long, _) = create_peer4(&peer4_input_doc(&auth, &agreement, &[], &[])).unwrap();
+        let (other, _) = create_peer4(&peer4_input_doc(&auth, &agreement, &["https://evil.example"], &[])).unwrap();
+        let (hash, _) = long.rsplit_once(':').unwrap();
+        let (_, document) = other.rsplit_once(':').unwrap();
+        assert!(resolve_peer4(&format!("{hash}:{document}")).is_err());
+    }
+
     #[test]
     fn resolves_credo_peer4() {
         let did = "did:peer:4zQmRsuEEFjsfmdfvUVtx8aeS1cYt5k7jG7TZ9ottBmx2ExJ:z4PjCzQxge47VyZmqcgcWLZNmWVg3UgE3QvtpqnXFfakjK8gFTUZoeTxed3QSvzEpEtHFa3FcmrHSBqwYCvyNmXSLz5aJc3G4whnMDAKsv7qhRhD97pX8A4QzBggxpUaJwkD9hLZdxgSrc4zWh2UJqN6syAiuUp7hiTadTc58LbaihuScGwGuVM7NBjEoDJMeotbmksANr2ENU4RyXjY4yJ8tVboLa2HL7Dy7Y2GihCtMF2V8TcpHN3zCSSjauAiP2RxHjuTrwN7ZGdity14FgpqR6Dn6tgVcEB5TYTQcMePfv1wByKHA2jtT5VLc5vuU6J2YhKz4D43k97Z9bQjzfC7wTnesJ6r8n89ZUsE2wy4xfX4nnMhQwnfkiAGhhaqSZDAVJVN5fgcFgxri6kYeFYiPMZwz21CxKA27QUN2JoMd9YpeUuRpoaygSQcffvsM6dqcjW9dNxJYgBuxWdpwpeVDSLRAyKGHdLSV4NFUsfBDRFh6Xx6WPn4rAiNRgwdEsVKTFXN2cRjEEGEsePbGDmCq7aMSQUj551TVJCgYb6jmMQn7jgjio86anzYJxucLDdCNsbxJBZb9FkQVcL4BdJdJkhQQkvF8xgvQNxV8eWr3KjsdMv";

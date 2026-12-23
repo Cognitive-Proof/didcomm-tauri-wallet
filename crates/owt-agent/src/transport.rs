@@ -91,9 +91,13 @@ async fn peer_socket(agent: Agent, socket: WebSocket) {
             Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
             Some(Ok(Frame::Close(_)) | Err(_)) | None => break,
         };
-        // What we refuse is reported to us as an event, and the peer may go on
-        if let Ok(Some(accepted)) = agent.accept(&data, &channel).await {
-            waiting.push_back(accepted);
+        match agent.accept(&data, &channel).await {
+            Ok(Some(accepted)) => waiting.push_back(accepted),
+            Ok(None) => {}
+            // What we refuse is reported to us as an event. We can't answer it: a peer with no connection here, whose
+            // invitation was used or ended, learns that from the closed socket. Another may go on.
+            Err(_) if agent.inner.connections_only && !agent.inner.ws.is_of_a_peer(&channel) => break,
+            Err(_) => {}
         }
     }
     // The peer left, but what it sent still counts
@@ -159,6 +163,11 @@ impl WsPool {
         let mut sockets = self.of_peers.lock().unwrap();
         let asked = asks || sockets.get(connection_id).is_some_and(|socket| socket.asked && socket.tx.same_channel(tx));
         sockets.insert(connection_id.to_string(), PeerSocket { tx: tx.clone(), asked });
+    }
+
+    fn is_of_a_peer(&self, channel: &Channel) -> bool {
+        let Channel::WebSocket(tx) = channel else { return false };
+        self.of_peers.lock().unwrap().values().any(|socket| socket.tx.same_channel(tx))
     }
 
     pub(crate) fn close_of_peer(&self, connection_id: &str) {

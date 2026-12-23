@@ -10,6 +10,7 @@ use owt_didcomm::did::{did_of, same_did, DidDoc, DidResolver};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode};
 use owt_didcomm::envelope::{pack_authcrypt, unpack, wrap_in_forwards};
 use owt_didcomm::message::{now_seconds, PLAINTEXT_MEDIA_TYPE};
+use owt_didcomm::routing::{route_to, Route};
 use owt_didcomm::{Ed25519KeyPair, Message, Unpacked, X25519KeyPair, DIDCOMM_ENCRYPTED_MEDIA_TYPE};
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -141,7 +142,7 @@ pub(crate) struct Inner {
     endpoint: RwLock<Option<String>>,
     websocket_endpoint: Option<String>,
     peer_method: PeerMethod,
-    connections_only: bool,
+    pub(crate) connections_only: bool,
     dials: bool,
     reports_unsupported: bool,
     invitation_base_url: String,
@@ -206,36 +207,6 @@ impl OutOfBandInvitation {
             raw,
         })
     }
-}
-
-/// Where a message to a peer goes.
-struct Route {
-    /// The transport URI (http, https, ws, wss).
-    uri: String,
-    /// Mediators' keys, first hop first.
-    routing_keys: Vec<String>,
-}
-
-/// Find the transport endpoint and routing keys of a DID document's DIDComm v2 services. A service whose URI is
-/// a DID (a mediator's routing DID) routes through that DID: its endpoint, with its key agreement key as the
-/// first routing key.
-fn route_to(doc: &DidDoc, resolver: &dyn DidResolver, websocket_only: bool) -> Result<Route> {
-    let transport = |uri: &str| is_websocket(uri) || (!websocket_only && is_http(uri));
-    for service in doc.didcomm_v2_services() {
-        if service.uri.starts_with("did:") {
-            let Ok(mediator) = resolver.resolve(&service.uri) else { continue };
-            let Some(key) = mediator.x25519_key_agreements().first().map(|vm| vm.id.clone()) else { continue };
-            if let Some(mediator_service) = mediator.didcomm_v2_services().into_iter().find(|s| transport(&s.uri)) {
-                let mut routing_keys = vec![key];
-                routing_keys.extend(mediator_service.routing_keys.iter().cloned());
-                routing_keys.extend(service.routing_keys.iter().cloned());
-                return Ok(Route { uri: mediator_service.uri.clone(), routing_keys });
-            }
-        } else if transport(&service.uri) {
-            return Ok(Route { uri: service.uri.clone(), routing_keys: service.routing_keys.clone() });
-        }
-    }
-    Err(AgentError::Send(format!("{} has no reachable DIDComm v2 endpoint", doc.id)))
 }
 
 impl Agent {
@@ -412,7 +383,7 @@ impl Agent {
             return Err(AgentError::Invitation(format!("the inviter does not accept didcomm/v2: {:?}", invitation.accept)));
         }
         // The inviter's DID must resolve, and lead somewhere
-        self.with_dids(|known| route_to(&known.resolve(&invitation.from)?, known, false)).await.map_err(|e| AgentError::Invitation(e.to_string()))?;
+        self.with_dids(|known| self.route_to(&known.resolve(&invitation.from)?, known, false)).await.map_err(|e| AgentError::Invitation(e.to_string()))?;
         let connection = self.add_connection(invitation, &own).await?;
         // Out-of-band 2.0 has no handshake: our first message, which names the invitation as its parent thread,
         // makes the connection on the inviter's side
@@ -573,6 +544,18 @@ impl Agent {
         .await
     }
 
+    /// Forget an invitation with all that came of it: its connections, and its DID with the keys.
+    pub async fn end_invitation(&self, id: &str) -> Result<()> {
+        let invitation = self.storage().load::<Invitation>(id).await?.ok_or_else(|| AgentError::NotFound(format!("invitation {id}")))?;
+        // First the invitation: from then on nobody can connect
+        self.delete_invitation(id).await?;
+        let did = invitation.value.did;
+        for connection in self.connections().await?.iter().filter(|c| c.is_ours(&did)) {
+            self.delete_connection(&connection.id).await?;
+        }
+        self.delete_did(&did).await
+    }
+
     /// Forget a DID of ours and its keys: messages to it can't be read any more. Not one that a connection or an
     /// invitation uses.
     pub async fn delete_did(&self, did: &str) -> Result<()> {
@@ -639,6 +622,11 @@ impl Agent {
         }
     }
 
+    fn route_to(&self, doc: &DidDoc, resolver: &dyn DidResolver, websocket_only: bool) -> Result<Route> {
+        route_to(doc, resolver, |uri| is_websocket(uri) || (!websocket_only && is_http(uri)))
+            .ok_or_else(|| AgentError::Send(format!("{} has no reachable DIDComm v2 endpoint", doc.id)))
+    }
+
     /// Address and authcrypt a message on a connection. Returns it with what to send, and to which transport URI: none
     /// when it can only go on a WebSocket the peer opened.
     async fn pack(&self, connection_id: &str, mut message: Message, reach: Reach) -> Result<(Message, String, Option<String>)> {
@@ -660,7 +648,7 @@ impl Agent {
                 let their_doc = known.resolve(&connection.their_did)?;
                 let route = match reach {
                     Reach::Direct => None,
-                    Reach::Any => match route_to(&their_doc, known, websocket_only) {
+                    Reach::Any => match self.route_to(&their_doc, known, websocket_only) {
                         Ok(route) => Some(route),
                         Err(_) if has_socket => None,
                         Err(error) => return Err(error),
