@@ -4,6 +4,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
+use crate::encoding::b64url_decode;
+use crate::error::{malformed, Result};
+
 pub const PLAINTEXT_MEDIA_TYPE: &str = "application/didcomm-plain+json";
 
 fn empty_body() -> Value {
@@ -147,6 +150,16 @@ impl Attachment {
         attachment.media_type = None;
         attachment.data = serde_json::json!({ "base64": STANDARD.encode(bytes) });
         attachment
+    }
+
+    /// The JSON it holds, as such or in base64 (of either alphabet: both are about).
+    pub fn json_data(&self) -> Result<Value> {
+        if let Some(json) = self.data.get("json") {
+            return Ok(json.clone());
+        }
+        let text = self.data.get("base64").and_then(Value::as_str).ok_or_else(|| malformed("an attachment without json or base64 data"))?;
+        let bytes = STANDARD.decode(text).or_else(|_| b64url_decode(text)).map_err(|_| malformed("an attachment's base64"))?;
+        Ok(serde_json::from_slice(&bytes)?)
     }
 
     pub fn media_type(mut self, media_type: impl Into<String>) -> Self {

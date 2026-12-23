@@ -465,7 +465,7 @@ pub fn ecdh_es_compact(plaintext: &[u8], recipient: &Value, enc: &str, extra: &M
     Ok(format!("{protected}..{}.{}.{}", b64url_encode(iv), b64url_encode(ciphertext), b64url_encode(tag)))
 }
 
-/// Decrypt what [`ecdh_es_compact`] makes, with the recipient's P-256 secret key (for tests and verifiers).
+/// Decrypt what [`ecdh_es_compact`] makes, with the recipient's P-256 secret key (see [`crate::P256KeyPair::decrypt`]).
 pub fn ecdh_es_compact_decrypt(jwe: &str, secret: &p256::SecretKey) -> Result<Vec<u8>> {
     use p256::elliptic_curve::sec1::{EncodedPoint, FromEncodedPoint};
     let parts: Vec<&str> = jwe.split('.').collect();
@@ -474,6 +474,10 @@ pub fn ecdh_es_compact_decrypt(jwe: &str, secret: &p256::SecretKey) -> Result<Ve
         return Err(malformed("ECDH-ES has no encrypted key"));
     }
     let header: Value = serde_json::from_slice(&b64url_decode(protected)?)?;
+    let alg = header.get("alg").and_then(Value::as_str).unwrap_or_default();
+    if alg != "ECDH-ES" {
+        return Err(Error::Unsupported(format!("key agreement {alg}")));
+    }
     let enc = header.get("enc").and_then(Value::as_str).unwrap_or_default();
     let key_bits = match enc {
         "A128GCM" => 128,

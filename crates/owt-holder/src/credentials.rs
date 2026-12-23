@@ -8,8 +8,6 @@
 
 use std::collections::BTreeMap;
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use base64::Engine;
 use owt_didcomm::did::key::did_key_url;
 use owt_didcomm::did::{did_of, same_did};
 use owt_didcomm::encoding::b64url_encode;
@@ -137,20 +135,7 @@ pub struct SharedCredential {
 
 /// The JSON of a format attachment (`data.json`, or base64 of JSON).
 pub(crate) fn attachment_json(attachment: &Attachment) -> Result<Value> {
-    if let Some(json) = attachment.data.get("json") {
-        return Ok(json.clone());
-    }
-    let b64 = attachment
-        .data
-        .get("base64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AgentError::Send("an attachment without json or base64 data".into()))?;
-    let bytes = STANDARD
-        .decode(b64)
-        .or_else(|_| URL_SAFE.decode(b64))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(b64))
-        .map_err(|e| AgentError::Send(format!("attachment base64: {e}")))?;
-    serde_json::from_slice(&bytes).map_err(|e| AgentError::Send(format!("attachment JSON: {e}")))
+    Ok(attachment.json_data()?)
 }
 
 pub(crate) fn format_attachment<'a>(message: &'a Message, format: &str) -> Option<&'a Attachment> {

@@ -166,7 +166,110 @@ fn verified_claims(issued: &C, mso: &C) -> Result<Map<String, Value>> {
     Ok(claims)
 }
 
+/// What a device's signature is bound to over OpenID4VP: the verifier's client id, nonce and response URI, and the key
+/// the response is encrypted to, if it is.
+#[derive(Clone, Copy, Debug)]
+pub struct Handover<'a> {
+    pub client_id: &'a str,
+    pub nonce: &'a str,
+    pub response_uri: &'a str,
+    /// The verifier's P-256 JWK.
+    pub encryption_key: Option<&'a Value>,
+}
+
+impl Handover<'_> {
+    /// The session transcript (OpenID4VP 1.0, B.2.6.1).
+    fn transcript(&self) -> C {
+        let thumbprint = match self.encryption_key {
+            None => C::Null,
+            Some(j) => {
+                let canonical = json!({"crv":j["crv"],"kty":j["kty"],"x":j["x"],"y":j["y"]});
+                C::Bytes(Sha256::digest(canonical.to_string()).to_vec())
+            }
+        };
+        let info = C::Array(vec![self.client_id.into(), self.nonce.into(), thumbprint, self.response_uri.into()]);
+        C::Array(vec![
+            C::Null,
+            C::Null,
+            C::Array(vec!["OpenID4VPHandover".into(), C::Bytes(Sha256::digest(encode(&info)).to_vec())]),
+        ])
+    }
+}
+
+/// What a device signs (COSE Sig_structure), for its signature with this protected header.
+fn device_authentication(protected: Vec<u8>, transcript: C, doc_type: &str, namespaces: &C) -> Vec<u8> {
+    let auth = tagged(C::Array(vec!["DeviceAuthentication".into(), transcript, doc_type.into(), namespaces.clone()]));
+    encode(&C::Array(vec!["Signature1".into(), C::Bytes(protected), C::Bytes(vec![]), C::Bytes(encode(&auth))]))
+}
+
+/// The DeviceResponse a holder presents, with one document, before verification.
+pub struct DeviceResponse {
+    document: C,
+    doc_type: String,
+}
+
+impl DeviceResponse {
+    pub fn parse(compact: &str) -> Result<Self> {
+        if compact.len() > 4_000_000 {
+            return Err(bad());
+        }
+        let response = decode(&b64url_decode(compact).map_err(|_| bad())?)?;
+        if text(get(&response, "version")?)? != "1.0" || uint(get(&response, "status")?)? != 0 || get(&response, "documentErrors").is_ok() {
+            return Err(invalid("not a successful mdoc response"));
+        }
+        let [document] = get(&response, "documents")?.as_array().ok_or_else(bad)?.as_slice() else {
+            return Err(invalid("an mdoc presentation holds one document"));
+        };
+        Ok(Self { doc_type: text(get(document, "docType")?)?.into(), document: document.clone() })
+    }
+
+    pub fn doc_type(&self) -> &str {
+        &self.doc_type
+    }
+
+    /// The document signer's certificate chain, leaf first, as presented.
+    pub fn issuer_chain(&self) -> Result<Vec<Certificate>> {
+        Ok(Sign1::parse(&encode(get(get(&self.document, "issuerSigned")?, "issuerAuth")?))?.x5chain)
+    }
+
+    /// Verify the document as [`VerifiedMdoc::verify`] does, and that the device it was issued to signed this
+    /// `handover`. Returns that device's key too.
+    pub fn verify(&self, handover: &Handover<'_>, anchors: &[Certificate], now: u64) -> Result<(VerifiedMdoc, PublicKey)> {
+        let (verified, device) = VerifiedMdoc::verify_issued(get(&self.document, "issuerSigned")?, &self.doc_type, anchors, now)?;
+        let signed = get(&self.document, "deviceSigned")?;
+        let namespaces = get(signed, "nameSpaces")?;
+        // What the device says itself, its issuer didn't: nothing here asks for that
+        if !map(&inner(namespaces)?)?.is_empty() {
+            return Err(crate::error::Error::Unsupported("elements signed by the device, not the issuer".into()));
+        }
+        let signature = get(get(signed, "deviceAuth")?, "deviceSignature")
+            .map_err(|_| crate::error::Error::Unsupported("an mdoc without a device signature".into()))?;
+        let parts = match signature {
+            C::Tag(18, v) => v.as_array(),
+            v => v.as_array(),
+        }
+        .ok_or_else(bad)?;
+        let [C::Bytes(protected), _, C::Null, C::Bytes(signature)] = parts.as_slice() else {
+            return Err(bad());
+        };
+        let headers = decode(protected)?;
+        if get(&headers, 2).is_ok() {
+            return Err(bad());
+        }
+        let alg = match get(&headers, 1)?.as_integer().map(i128::from) {
+            Some(-7 | -9) => "ES256",
+            Some(-8 | -19) => "EdDSA",
+            other => return Err(crate::error::Error::Unsupported(format!("mdoc device algorithm {other:?}"))),
+        };
+        let message = device_authentication(protected.clone(), handover.transcript(), &self.doc_type, namespaces);
+        device.verify(alg, &message, signature).map_err(|_| invalid("the mdoc's device didn't sign this presentation"))?;
+        Ok((verified, device))
+    }
+}
+
 impl VerifiedMdoc {
+    /// Verify a document as issued (IssuerSigned): of this type, to this device `key`, at `now`, by a document signer
+    /// whose chain leads to one of `anchors`.
     pub fn verify(
         compact: &str,
         expected: &str,
@@ -178,7 +281,16 @@ impl VerifiedMdoc {
             return Err(bad());
         }
         let issued = decode(&b64url_decode(compact).map_err(|_| bad())?)?;
-        let auth = get(&issued, "issuerAuth")?;
+        let (verified, device) = Self::verify_issued(&issued, expected, anchors, now)?;
+        if device != *key {
+            return Err(invalid("mdoc bound to another device"));
+        }
+        Ok(Self { compact: compact.into(), ..verified })
+    }
+
+    /// As [`Self::verify`], for whatever device it was issued to: returns that device's key.
+    fn verify_issued(issued: &C, expected: &str, anchors: &[Certificate], now: u64) -> Result<(Self, PublicKey)> {
+        let auth = get(issued, "issuerAuth")?;
         let parts = match auth {
             C::Tag(18, v) => v.as_array(),
             v => v.as_array(),
@@ -223,11 +335,8 @@ impl VerifiedMdoc {
         if date(get(validity, "signed")?)? > valid_from || now < valid_from || now >= valid_until {
             return Err(invalid("mdoc outside validity period"));
         }
-        let device = get(get(&mso, "deviceKeyInfo")?, "deviceKey")?;
-        if device_key(device)? != *key {
-            return Err(invalid("mdoc bound to another device"));
-        }
-        let claims = verified_claims(&issued, &mso)?;
+        let device = device_key(get(get(&mso, "deviceKeyInfo")?, "deviceKey")?)?;
+        let claims = verified_claims(issued, &mso)?;
         let status = if let Ok(s) = get(&mso, "status") {
             let l = get(s, "status_list")?;
             Some(StatusReference::Token {
@@ -237,8 +346,8 @@ impl VerifiedMdoc {
         } else {
             None
         };
-        Ok(Self {
-            compact: compact.into(),
+        let verified = Self {
+            compact: b64url_encode(encode(issued)),
             doc_type: expected.into(),
             issuer: leaf.subject(),
             issuer_x5c: sign.x5chain.iter().map(Certificate::to_base64).collect(),
@@ -246,7 +355,8 @@ impl VerifiedMdoc {
             status,
             valid_from,
             valid_until,
-        })
+        };
+        Ok((verified, device))
     }
 
     pub fn present(
@@ -279,47 +389,20 @@ impl VerifiedMdoc {
             ("nameSpaces", C::Map(spaces)),
             ("issuerAuth", get(&issued, "issuerAuth")?.clone()),
         ]);
-        // OpenID4VP 1.0 B.2.6.1 binds the response encryption key when present.
-        let thumb = match encryption {
-            None => C::Null,
-            Some(j) => {
-                let canonical = json!({"crv":j["crv"],"kty":j["kty"],"x":j["x"],"y":j["y"]});
-                C::Bytes(Sha256::digest(canonical.to_string()).to_vec())
-            }
-        };
-        let info = C::Array(vec![client.into(), nonce.into(), thumb, uri.into()]);
-        let transcript = C::Array(vec![
-            C::Null,
-            C::Null,
-            C::Array(vec![
-                "OpenID4VPHandover".into(),
-                C::Bytes(Sha256::digest(encode(&info)).to_vec()),
-            ]),
-        ]);
+        let transcript = Handover { client_id: client, nonce, response_uri: uri, encryption_key: encryption }.transcript();
         let empty = tagged(C::Map(vec![]));
-        let auth = tagged(C::Array(vec![
-            "DeviceAuthentication".into(),
-            transcript,
-            self.doc_type.clone().into(),
-            empty.clone(),
-        ]));
         let alg = match key.alg() {
             "ES256" => -7,
             "EdDSA" => -8,
             other => return Err(crate::error::Error::Unsupported(format!("an mdoc device key for {other}"))),
         };
-        let protected = C::Bytes(encode(&C::Map(vec![(1.into(), alg.into())])));
-        let structure = C::Array(vec![
-            "Signature1".into(),
-            protected.clone(),
-            C::Bytes(vec![]),
-            C::Bytes(encode(&auth)),
-        ]);
+        let protected = encode(&C::Map(vec![(1.into(), alg.into())]));
+        let signed = device_authentication(protected.clone(), transcript, &self.doc_type, &empty);
         let signature = C::Array(vec![
-            protected,
+            C::Bytes(protected),
             C::Map(vec![]),
             C::Null,
-            C::Bytes(key.sign(&encode(&structure))),
+            C::Bytes(key.sign(&signed)),
         ]);
         let device = obj([
             ("nameSpaces", empty),
@@ -532,6 +615,40 @@ mod tests {
             assert_eq!(alg, holder.alg());
             let signed = encode(&C::Array(vec!["Signature1".into(), C::Bytes(protected.clone()), C::Bytes(vec![]), C::Bytes(encode(&authentication))]));
             holder.public().verify(alg, &signed, signature).unwrap();
+        }
+    }
+
+    #[test]
+    fn device_responses_verify_for_their_session_only() {
+        let nonce = Handover { client_id: "x509_san_dns:verifier.example", nonce: "n-0S6", response_uri: "https://verifier.example/post", encryption_key: None };
+        let jwk = owt_didcomm::P256KeyPair::generate().public().to_jwk();
+        for holder in [holder_p256(), SigningKey::from(owt_didcomm::Ed25519KeyPair::generate())] {
+            let issue = Issue::default();
+            let doc = VerifiedMdoc::verify(&issue.to(&holder.public()), issue.doc_type, &holder.public(), &[cert("ca")], NOW).unwrap();
+            let chosen = vec![vec![Key(NS.into()), Key("age_over_18".into())]];
+            for session in [nonce, Handover { encryption_key: Some(&jwk), ..nonce }] {
+                let compact = doc.present(&holder, &chosen, session.client_id, session.nonce, session.response_uri, session.encryption_key).unwrap();
+                let response = DeviceResponse::parse(&compact).unwrap();
+                assert_eq!(response.issuer_chain().unwrap(), vec![cert("pid")]);
+                let (shown, device) = response.verify(&session, &[cert("ca")], NOW).unwrap();
+                assert_eq!(device, holder.public());
+                assert_eq!(shown.claims, json!({ NS: { "age_over_18": true } }).as_object().unwrap().clone());
+                // Another session, verifier, address or encryption key; another CA; later than the document lasts
+                let other = owt_didcomm::P256KeyPair::generate().public().to_jwk();
+                for wrong in [
+                    Handover { nonce: "other", ..session },
+                    Handover { client_id: "x509_san_dns:other.example", ..session },
+                    Handover { response_uri: "https://other.example/post", ..session },
+                    Handover { encryption_key: Some(&other), ..session },
+                ] {
+                    assert!(response.verify(&wrong, &[cert("ca")], NOW).unwrap_err().to_string().contains("device"), "{wrong:?}");
+                }
+                assert!(response.verify(&session, &[cert("p384-ca")], NOW).is_err());
+                assert!(response.verify(&session, &[cert("ca")], NOW * 2).is_err());
+            }
+            // Signed by another device than the one it was issued to
+            let thief = doc.present(&holder_p256(), &chosen, nonce.client_id, nonce.nonce, nonce.response_uri, None).unwrap();
+            assert!(DeviceResponse::parse(&thief).unwrap().verify(&nonce, &[cert("ca")], NOW).is_err());
         }
     }
 

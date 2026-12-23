@@ -14,6 +14,7 @@ It is tested for interop against [Credo](https://github.com/openwallet-foundatio
 | `crates/owt-vc` | Credentials without I/O: SD-JWT VC (`dc+sd-jwt`) verification, selective presentation with a Key Binding JWT, DCQL matching; W3C JSON-LD credentials with Linked Data Proofs (Ed25519Signature2018/2020 over our own JSON-LD expansion and RDFC-1.0 canonicalization, in safe mode, with Credo's bundled contexts), signed presentations, DIF Presentation Exchange matching |
 | `crates/owt-agent` | The agent framework, for wallets and services: connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP and WebSocket transports both ways, peers with a did:web, events. A service mounts `Agent::router` in its own server (did-com-o-tron and ca-example-cawg do). Other protocols register as a `Protocol`, records go to any `Storage`, and `Hooks` cover how an agent is reached |
 | `crates/owt-holder` | The wallet agent on that framework: the wallet file (encrypted at rest, key in the OS keychain or behind a passphrase) and its backups, using a mediator, holding and presenting credentials over DIDComm, OpenID4VCI and OpenID4VP, CAWG enrollment and sign-off. Also the `owt` CLI |
+| `crates/owt-verifier` | The verifier's side, for services on that framework: Present Proof 2.0 over DIDComm and OpenID4VP 1.0, and one result for both. See [Verifying presentations](#verifying-presentations) |
 | `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers and proof requests (DIDComm and OpenID4VC links), credentials, backups, wallet-file security |
 | `interop/credo` | A Credo peer (also an issuer, verifier or mediator, over DIDComm and OpenID4VC) with a JSON control API that the interop tests drive |
 
@@ -187,6 +188,45 @@ OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 ca
 
 Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over
 `crates/owt-vc/tests/jsonld_fixtures.json`, including the documents both must refuse.
+
+## Verifying presentations
+
+`owt-verifier` asks a holder for credentials and checks what comes back:
+
+| | Asks with | For |
+| --- | --- | --- |
+| DIDComm, Present Proof 2.0 | DCQL, or DIF Presentation Exchange | SD-JWT VCs, or JSON-LD credentials (`ldp_vp`) |
+| OpenID4VP 1.0, by link or QR code | DCQL, in a signed request object | SD-JWT VCs and mdocs, by `direct_post.jwt` (encrypted, the default) or `direct_post` |
+
+```rust
+let verifier = Verifier::new(&agent, VerifierConfig {
+    trusted_issuers: vec![TrustedIssuer::did("did:web:issuer.example").only_for([VCT])],
+    openid: Some(OpenIdConfig::with_dns_name("https://shop.example/openid", &chain, key)?),
+    ..Default::default()
+})?;
+let app = axum::Router::new().nest("/openid", verifier.openid_router());
+
+let asked = verifier.request_by_openid(dcql_query, OpenIdOptions::default()).await?; // asked.link, for the wallet
+let session = verifier.finished(&asked.session.id).await?;
+let good = session.credentials().is_some_and(|all| all.iter().all(|c| c.is_acceptable()));
+```
+
+- Each request is a session with its own nonce. It expires (10 minutes unless configured) and takes one answer, good or
+  bad. Over DIDComm only the connection that was asked can answer
+- A credential in the result is genuine, was presented by its holder in this session, and is one that was asked for.
+  Whether it was revoked (`status`) and whether its issuer is trusted (`trust`) are reported apart, and the service
+  decides. `is_acceptable` is the strict answer: a status that couldn't be checked is not acceptable
+- To wallets the verifier is a DID, a DNS name or a certificate. Wallets fetch and answer at `openid_router`
+- With OpenID4VP across devices, whoever answers need not be who was shown the link. On one device, give a
+  `redirect_uri` and use `Verifier::returned`
+- Sessions hold what holders disclosed: call `delete_expired` regularly
+- JSON-LD contexts are never fetched: configure those that the bundled ones don't cover. Trust registries (TRQP) are not
+  asked. Constraints that wouldn't be checked (`trusted_authorities`, `limit_disclosure: required`, unknown filter
+  keywords) are refused when asking
+
+`tests/presentations.rs` has the wrong answers: replayed, expired, for another verifier, altered, revoked, by another
+key or connection, and several at once. `tests/credo_interop.rs` has Credo and our own wallet present each format over
+both transports.
 
 ## Trust registries: TRQP
 
@@ -381,7 +421,7 @@ the Credo peer isn't installed.
 - **CAWG Sign-off**: `withdraw` of a cosigned consent (did-com-o-tron doesn't take it yet), choosing among several
   fitting certificates in the app (the CLI can), notices while the wallet is away other than by reconnecting (no
   mediator delivery), and building manifests ourselves: the wallet signs what a requester assembles.
-- **Credential roles**: we are a holder only, not an issuer or a verifier. Proposals for SD-JWT VC.
+- **Credential roles**: the wallet is a holder only; services verify with `owt-verifier`. No issuer. Proposals for SD-JWT VC.
 - **OpenID4VC**: deferred issuance, encrypted credential responses, wallet and key attestations (and so wallet
   authentication at PAR), and batch issuance. Verifiers identified by verifier attestations or OpenID Federation;
   certificate revocation (CRLs, OCSP) for X.509 verifiers and issuers, and trust lists (the wallet trusts only the CAs the user

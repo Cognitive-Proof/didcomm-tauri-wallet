@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "crates/owt-holder", "apps/wallet/src-tauri"]
+members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "crates/owt-holder", "crates/owt-verifier", "apps/wallet/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -28,7 +28,7 @@ aes-gcm = "0.10"
 flate2 = "1"
 ciborium = "0.2"
 x509-cert = { version = "0.2", default-features = false, features = ["std", "pem"] }
-p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "std"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdh", "ecdsa", "pem", "pkcs8", "std"] }
 p384 = { version = "0.13", default-features = false, features = ["ecdsa", "std"] }
 chacha20poly1305 = "0.10"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
