@@ -269,6 +269,7 @@ impl Agent {
 pub(crate) fn issuer_question(credential: &StoredCredential) -> Option<IssuerQuestion> {
     match credential {
         StoredCredential::JsonLd(vc) => trqp::w3c_issuer_question(&vc.credential),
+        StoredCredential::Sd(vc) => trqp::w3c_issuer_question(&vc.base_credential),
         StoredCredential::SdJwt(vc) => trqp::sd_jwt_issuer_question(&vc.iss, &vc.vct, &vc.claims),
         StoredCredential::Mdoc(_) => None,
     }

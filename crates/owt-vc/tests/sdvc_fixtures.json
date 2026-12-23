@@ -1,0 +1,279 @@
+{
+ "about": "Made by interop/utopia/src/fixtures.mjs",
+ "holder": "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw",
+ "contexts": {
+  "https://citizens.utopia-world.dev/contexts/CitizenCard/v1.jsonld": {
+   "@context": {
+    "@protected": true,
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+    "CitizenCardCredential": "https://citizens.utopia-world.dev/vocab/CitizenCardCredential",
+    "citizen_number": "https://citizens.utopia-world.dev/vocab/citizen_number",
+    "given_name": "https://citizens.utopia-world.dev/vocab/given_name",
+    "family_name": "https://citizens.utopia-world.dev/vocab/family_name",
+    "birth_date": {
+     "@id": "https://citizens.utopia-world.dev/vocab/birth_date",
+     "@type": "xsd:date"
+    },
+    "portrait": "https://citizens.utopia-world.dev/vocab/portrait",
+    "issue_date": {
+     "@id": "https://citizens.utopia-world.dev/vocab/issue_date",
+     "@type": "xsd:date"
+    },
+    "expiry_date": {
+     "@id": "https://citizens.utopia-world.dev/vocab/expiry_date",
+     "@type": "xsd:date"
+    },
+    "issuing_authority": "https://citizens.utopia-world.dev/vocab/issuing_authority",
+    "issuing_country": "https://citizens.utopia-world.dev/vocab/issuing_country",
+    "self_declared": {
+     "@id": "https://citizens.utopia-world.dev/vocab/self_declared",
+     "@type": "xsd:boolean"
+    }
+   }
+  },
+  "https://hospital.utopia-world.dev/contexts/LabResult/v1.jsonld": {
+   "@context": {
+    "@protected": true,
+    "xsd": "http://www.w3.org/2001/XMLSchema#",
+    "LabResultCredential": "https://hospital.utopia-world.dev/vocab/LabResultCredential",
+    "test_code": "https://hospital.utopia-world.dev/vocab/test_code",
+    "test_name": "https://hospital.utopia-world.dev/vocab/test_name",
+    "low": {
+     "@id": "https://hospital.utopia-world.dev/vocab/low",
+     "@type": "xsd:double"
+    },
+    "high": {
+     "@id": "https://hospital.utopia-world.dev/vocab/high",
+     "@type": "xsd:double"
+    },
+    "unit": "https://hospital.utopia-world.dev/vocab/unit",
+    "range_kind": "https://hospital.utopia-world.dev/vocab/range_kind",
+    "finding": "https://hospital.utopia-world.dev/vocab/finding",
+    "source_url": {
+     "@id": "https://hospital.utopia-world.dev/vocab/source_url",
+     "@type": "xsd:anyURI"
+    },
+    "collected_at": {
+     "@id": "https://hospital.utopia-world.dev/vocab/collected_at",
+     "@type": "xsd:dateTime"
+    },
+    "test_data": {
+     "@id": "https://hospital.utopia-world.dev/vocab/test_data",
+     "@type": "xsd:boolean"
+    }
+   }
+  }
+ },
+ "didDocument": {
+  "@context": [
+   "https://www.w3.org/ns/did/v1",
+   "https://w3id.org/security/multikey/v1",
+   "https://w3id.org/security/jwk/v1"
+  ],
+  "id": "did:web:citizens.utopia-world.dev",
+  "verificationMethod": [
+   {
+    "id": "did:web:citizens.utopia-world.dev#key-1",
+    "type": "Multikey",
+    "controller": "did:web:citizens.utopia-world.dev",
+    "publicKeyMultibase": "zDnaedSXLWPwbJxjSFgnzJCWY2pLFYXJZZXFdRbnphERpM2sq"
+   },
+   {
+    "id": "did:web:citizens.utopia-world.dev#key-1-x509",
+    "type": "JsonWebKey",
+    "controller": "did:web:citizens.utopia-world.dev",
+    "publicKeyJwk": {
+     "kty": "EC",
+     "crv": "P-256",
+     "x": "wUxxCTBRazx8u-CKjqEK-A7rUU_O4jxSakzLuU4qDvg",
+     "y": "PZ3QI_GXizYKuOAHUkKkZkZJFpCn7xtOTEYhrk7WLFg"
+    }
+   }
+  ],
+  "assertionMethod": [
+   "did:web:citizens.utopia-world.dev#key-1",
+   "did:web:citizens.utopia-world.dev#key-1-x509"
+  ]
+ },
+ "offered": {
+  "@context": [
+   "https://www.w3.org/ns/credentials/v2",
+   "https://citizens.utopia-world.dev/contexts/CitizenCard/v1.jsonld"
+  ],
+  "type": [
+   "VerifiableCredential",
+   "CitizenCardCredential"
+  ],
+  "issuer": "did:web:citizens.utopia-world.dev",
+  "validFrom": "2026-12-22T00:00:00Z",
+  "validUntil": "2031-12-21T23:59:59Z",
+  "credentialStatus": {
+   "id": "https://citizens.utopia-world.dev/status/1#7",
+   "type": "BitstringStatusListEntry",
+   "statusPurpose": "revocation",
+   "statusListIndex": "7",
+   "statusListCredential": "https://citizens.utopia-world.dev/status/1"
+  },
+  "credentialSubject": {
+   "citizen_number": "UT-12345678",
+   "given_name": "Ada",
+   "family_name": "Štarling",
+   "birth_date": "1990-01-31",
+   "portrait": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+   "issue_date": "2026-12-22",
+   "expiry_date": "2031-12-21",
+   "issuing_authority": "Utopia Citizenship Office",
+   "issuing_country": "UT",
+   "self_declared": true
+  }
+ },
+ "card": {
+  "@context": [
+   "https://www.w3.org/ns/credentials/v2",
+   "https://citizens.utopia-world.dev/contexts/CitizenCard/v1.jsonld"
+  ],
+  "type": [
+   "VerifiableCredential",
+   "CitizenCardCredential"
+  ],
+  "issuer": "did:web:citizens.utopia-world.dev",
+  "validFrom": "2026-12-22T00:00:00Z",
+  "validUntil": "2031-12-21T23:59:59Z",
+  "credentialStatus": {
+   "id": "https://citizens.utopia-world.dev/status/1#7",
+   "type": "BitstringStatusListEntry",
+   "statusPurpose": "revocation",
+   "statusListIndex": "7",
+   "statusListCredential": "https://citizens.utopia-world.dev/status/1"
+  },
+  "credentialSubject": {
+   "citizen_number": "UT-12345678",
+   "given_name": "Ada",
+   "family_name": "Štarling",
+   "birth_date": "1990-01-31",
+   "portrait": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+   "issue_date": "2026-12-22",
+   "expiry_date": "2031-12-21",
+   "issuing_authority": "Utopia Citizenship Office",
+   "issuing_country": "UT",
+   "self_declared": true,
+   "id": "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw"
+  },
+  "proof": {
+   "type": "DataIntegrityProof",
+   "created": "2026-12-22T16:18:34Z",
+   "verificationMethod": "did:web:citizens.utopia-world.dev#key-1",
+   "cryptosuite": "ecdsa-sd-2023",
+   "proofPurpose": "assertionMethod",
+   "proofValue": "u2V0AhVhABR_ap_FDBEVJB8JqlEgfmAZ0z9x0FwaNaTNn2GkB4lEo81FuIQEfcX7zC0gaPHACp9Jsduc7aUaiaShNvgAkZlgjgCQCZlCxqPJGcCNgB7_rir7qBIv7aipu3mjF5jsytyf3dSpYIFlf3elfy3YtuyVXloc3pxNkriut8ryQ_LXRd-VeIW1MilhAK02Hfq6cyuFwaJSnBfqXlowf1_C2U_Jz_gzFdPrT2-U4AdESKYk_j8upxTkkUDvNhbGI6P_J7XwzA6u9prwoWlhAoj1sJHg6WhzlmYZlpQVLIVhH8q1-XT5FIzhl3J2Ao0MUhKAib0Lfb-MxmLVe29Z4ml8MOtRV39XryQTneIQgQVhAQ1k8_0v72XTQVRIkh-5bU9JncdhQ70giS2WLtQ6mBjSzxmsmDNk2YtBO676WvVV6tQHoI9sui7DPaGi-1ZJRUlhAy-0noOJ88evTCWx1lgp-Yo3vV8xajLLnQ4svt5f5b5lIpBDfilF_EaJ3Y74M9hMgKnUwVoQGSIMwxWG-KCo8hVhA-eNcFrNlPurAlIYDsLIH12yzjBgOg96AaRbMO5OM8O4UHWeQjDuI-J0xFEaGfAdBku0CEdHS7R2_6K1wma1vxVhAhSnqn_5iNBgw4vkXBqLP-Wy04lR-e6pYrGRbhpgnZPz-Q1tYLjGGCHFkLvir_oUiLKDctDJdIZjSu20b8rzDcVhAfBpGoeJh6dPu5WLm5E-H2TI3rtKuu0CH9o_CEd2cPwFwqDAn67BBMw1tjDccuUYAeYwX3LIjqA1qj7_CLAkiolhA62hsjaNNiVB_apMEHHrwE6W1OP4R_oPx_08UZyWdK75sFkqVtXdlM4S_AgnUpvh3Zw83t4sbUwB510feerUbz1hA566lGVLXdzu5QB7ASj-PCpSM9rAKGlZo94audLUa2oK0mpZTqZa68ZmEwJD2x4rJyfd4dAeu7rLJpgQOmOfPBVhARRr-w_N3OgiC_FT-g61iv42Zi1GDuSxnBrOAXn_uE3MtsViDMKzeGJZxX-wMgnilM4UqlfzJOTHcxAmNZQ3HBoVnL2lzc3VlcmovdmFsaWRGcm9tay92YWxpZFVudGlscS9jcmVkZW50aWFsU3RhdHVzdS9jcmVkZW50aWFsU3ViamVjdC9pZA"
+  }
+ },
+ "lab": {
+  "@context": [
+   "https://www.w3.org/ns/credentials/v2",
+   "https://hospital.utopia-world.dev/contexts/LabResult/v1.jsonld"
+  ],
+  "type": [
+   "VerifiableCredential",
+   "LabResultCredential"
+  ],
+  "issuer": "did:web:citizens.utopia-world.dev",
+  "validFrom": "2026-12-22T00:00:00Z",
+  "validUntil": "2031-12-21T23:59:59Z",
+  "credentialStatus": {
+   "id": "https://citizens.utopia-world.dev/status/1#7",
+   "type": "BitstringStatusListEntry",
+   "statusPurpose": "revocation",
+   "statusListIndex": "7",
+   "statusListCredential": "https://citizens.utopia-world.dev/status/1"
+  },
+  "credentialSubject": {
+   "test_code": "core-temperature",
+   "test_name": "Core body temperature",
+   "low": 11.8,
+   "high": 46.5,
+   "unit": "°C",
+   "range_kind": "survivable extreme",
+   "finding": "Human",
+   "source_url": "https://example.org/source?a=b",
+   "collected_at": "2026-12-22T10:00:00Z",
+   "test_data": true,
+   "id": "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw"
+  },
+  "proof": {
+   "type": "DataIntegrityProof",
+   "created": "2026-12-22T16:18:34Z",
+   "verificationMethod": "did:web:citizens.utopia-world.dev#key-1",
+   "cryptosuite": "ecdsa-sd-2023",
+   "proofPurpose": "assertionMethod",
+   "proofValue": "u2V0AhVhAMUtEMZgVhB4NK3Do1m-RIqy_DH77O7yVwZFVK5hZbItlrB2BAQ0T0w_DzjpVMLvVKseNkLNSheS7lxEHvNa-mVgjgCQC4ai9KsUUHQV3maAi14x4aSedHSyWOp7niA07k_CRGx9YIKlIFw0jfj5y2F20LYAcc5LFtOD-ioyeCaDLvdRjeUSnilhA7PLdbf-HPJjCROwTiH9qU2K0LFAlmeGF1zwi0kaj4OuqSLYMjxJnSLgbvnRwAjLxpkMpJtHqauPFhllQCvRLg1hAH80SVzJFIDRdtjujJ1ukjzrUr8XEV7D5o98fZRC8TcJAefO6tahDOPHNijV4JBBlDJMbVSpOQi1zL9eA8eveclhA8zNayOm_rD0qanrcusNoDgNn9LT0XtPtkZxAaXRamKkk7vHlM2oFi70SOMSu42zuTgU51raSQfgq3hvALiOV4lhA7R8icaWwlqlkdcfwQ88PdBnjtjc6-sq5a1WyQSG0fow6UFnhUMuHLgVtL2dYWC6J9uchv6jj3stt5SsteF8pYlhA-gNm6DBScZMbtEf071ys85wJhSwa3OImyWVHV1xm9msLUt90TFrrnlrCRMEhadqajqRq4I0Tk3jJm3-xEGZBj1hA_gNI6xTZPr5sVL79WrERSD93h4pCHNUpc3Dbk-QYdmcQkU5o67FOBZ6rUwJr20UUG_38wq1HRKcjBF1scD5l0VhA-shEYEXeYJajX3ccI_LjCxOYyHWHzVT5DaE9gFnJwR-5V98LtmUaigtVq01jgDN59wfepDkiKveIxrMP1eH54FhASZa72qHh9nE6SaZjDAJRwH8V_767Lhg3XAEUXXmYQ58nbGQRyaCWSUebHBBnQ_hzeGTlLY1RelaR_DdD1eSL0FhAY-q2_Jlv87EIkTf6iZ_cPetn0erZ4YpqP4nX8A6YMP94NUC4Kn4sloKmb-HBTpCyf59UZtIs6Sb67rZS9h3C7VhAKaUeiz3Q1Gip_E3vqYBb1DYqT580se0T4OEzVUrEMs4vXX1MeBW5SYWsdiWkc9eMsvCHLXALS18iDTcK0PsIgoVnL2lzc3VlcmovdmFsaWRGcm9tay92YWxpZFVudGlscS9jcmVkZW50aWFsU3RhdHVzdS9jcmVkZW50aWFsU3ViamVjdC9pZA"
+  }
+ },
+ "greedy": {
+  "@context": [
+   "https://www.w3.org/ns/credentials/v2",
+   "https://citizens.utopia-world.dev/contexts/CitizenCard/v1.jsonld"
+  ],
+  "type": [
+   "VerifiableCredential",
+   "CitizenCardCredential"
+  ],
+  "issuer": "did:web:citizens.utopia-world.dev",
+  "validFrom": "2026-12-22T00:00:00Z",
+  "validUntil": "2031-12-21T23:59:59Z",
+  "credentialStatus": {
+   "id": "https://citizens.utopia-world.dev/status/1#7",
+   "type": "BitstringStatusListEntry",
+   "statusPurpose": "revocation",
+   "statusListIndex": "7",
+   "statusListCredential": "https://citizens.utopia-world.dev/status/1"
+  },
+  "credentialSubject": {
+   "citizen_number": "UT-12345678",
+   "given_name": "Ada",
+   "family_name": "Štarling",
+   "birth_date": "1990-01-31",
+   "portrait": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+   "issue_date": "2026-12-22",
+   "expiry_date": "2031-12-21",
+   "issuing_authority": "Utopia Citizenship Office",
+   "issuing_country": "UT",
+   "self_declared": true,
+   "id": "did:key:z6MktwupdmLXVVqTzCw4i46r4uGyosGXRnR3XjN4Zq7oMMsw"
+  },
+  "proof": {
+   "type": "DataIntegrityProof",
+   "created": "2026-12-22T16:18:34Z",
+   "verificationMethod": "did:web:citizens.utopia-world.dev#key-1",
+   "cryptosuite": "ecdsa-sd-2023",
+   "proofPurpose": "assertionMethod",
+   "proofValue": "u2V0AhVhAsdR4TzZD6TdwZG-SUxjPn6_4m8gTCEX_ZNOYwWvcruNE0N8IWs8FXjHLsVT4Ecod9-52-AMKXnpoa9e8mel5YVgjgCQCxTGfbPWOfnc_B-pSMFt89CTq0yNC3w-rH_ThnprxJRRYIL7dOvU0HK8ad5CWCNj-sTzGPjrjFaZefKXzTGRJthy7iVhAQMAZEEoHK-oEP3hg_y1IOq_GfnliuvWHv69wsQi6PGsFICcE6-pKNE6X8CDejTsdgEm0tIYHBK8jQ3zhFCai6FhAXVjvkLT2gk9OPImCxSu9qSozkD2YTOJTqZ9mvvf4dGY7soSL3GNm5pcVvvQ-3tEYCUnMqooBWOMTtHiVMP5UYVhAsur24xvMVGsXmPzv-0UP_p_fHaKJFkdeK1nVz6g8Dw3HtfRrq9ec3vvZAqXLU5GVc6B27-IjRGr6rnh0Tx7vr1hAom16IMxMNccxkcQfcxQX9vXrt2iXQFwt_QHMALHS5YSYejweoMBY-RiZx5UyPVJTQOVOguPJAiuIbz7LCDMcIlhASZYOVXiQSvhGCyc7V0QpYqMiSrEwHPqHpoRcG40BZofAyLRcgGHeHmoFAgivr3CE0n3CNeNf2v0HEWrURqkTyFhA_Y0IfQGpIanCKyunQ7mY4K2qBxomUmRtkBm2Vf-DRJioxvl87rfseSAwMOKS5dYOqFQFb0uGinA46iTtSJqpx1hAqD6WAhnyKJbAr-SEk6GOZ23TPbioPUzWNvmffh5lwBBbxwL2eUIUW9SIwpQg4wP1EVLX0p9q8mBUvvcqlr4hQVhApDOVI51ePqoIQcbY9_XevwT_hXTy5OI9GGsmm8NyL7T_SNMSkeHxE-Y5sdizaXBNIC6K3nuGUjRnFxvQq0f9YlhATyMQa4R-SclpiFASybYeTJnYiAwBlLYYfmrRI1Hpl4f6xpFfQOYUw5RrNcHuL7sap38H1moB1yIGZzzTMxbBNIZnL2lzc3VlcmovdmFsaWRGcm9tay92YWxpZFVudGlscS9jcmVkZW50aWFsU3RhdHVzdS9jcmVkZW50aWFsU3ViamVjdC9pZHgeL2NyZWRlbnRpYWxTdWJqZWN0L2ZhbWlseV9uYW1l"
+  }
+ },
+ "list": {
+  "@context": [
+   "https://www.w3.org/ns/credentials/v2"
+  ],
+  "id": "https://citizens.utopia-world.dev/status/1",
+  "type": [
+   "VerifiableCredential",
+   "BitstringStatusListCredential"
+  ],
+  "issuer": "did:web:citizens.utopia-world.dev",
+  "validFrom": "2026-12-22T00:00:00Z",
+  "credentialSubject": {
+   "id": "https://citizens.utopia-world.dev/status/1#list",
+   "type": "BitstringStatusList",
+   "statusPurpose": "revocation",
+   "encodedList": "uH4sIAAAAAAAAA-3BMQEAAADCoPVPbQwfoAAAAAAAAAAAAAAAAAAAAIC3AYbSVKsAQAAA"
+  },
+  "proof": {
+   "type": "DataIntegrityProof",
+   "created": "2026-12-22T16:18:34Z",
+   "verificationMethod": "did:web:citizens.utopia-world.dev#key-1",
+   "cryptosuite": "ecdsa-rdfc-2019",
+   "proofPurpose": "assertionMethod",
+   "proofValue": "z2yHCeptdetHWDDFFzp9TPWUZNDb4SZeKKmWxEgaJJWHEDALk74tE67FGaSqitHA6a5ncUeS6L4sdNmPYBGNEA7MJ"
+  }
+ }
+}

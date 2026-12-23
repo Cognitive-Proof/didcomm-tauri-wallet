@@ -36,11 +36,13 @@ pub struct AgentConfig {
     pub endpoint: Option<String>,
     /// The base of invitation URLs we make (`<base>?_oob=…`).
     pub invitation_base_url: String,
+    /// Published hosts served on this machine instead (local runs).
+    pub hosts: crate::web::Hosts,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into() }
+        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default() }
     }
 }
 
@@ -93,6 +95,8 @@ pub(crate) struct Inner {
     endpoint: RwLock<Option<String>>,
     invitation_base_url: String,
     pub(crate) http: reqwest::Client,
+    /// For what an issuer publishes on its own host.
+    pub(crate) web: crate::web::Web,
     pub(crate) ws: WsPool,
     events: broadcast::Sender<AgentEvent>,
     /// Requests waiting for their reply, by thread id.
@@ -201,6 +205,7 @@ impl Agent {
                 endpoint: RwLock::new(config.endpoint),
                 invitation_base_url: config.invitation_base_url,
                 http,
+                web: crate::web::Web::new(config.hosts)?,
                 ws: WsPool::default(),
                 events,
                 pending: Mutex::new(HashMap::new()),

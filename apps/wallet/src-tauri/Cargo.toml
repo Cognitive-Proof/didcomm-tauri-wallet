@@ -33,3 +33,5 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 tauri = { version = "2", features = ["test"] }
 reqwest = { workspace = true, features = ["blocking"] }
 qrcode = { version = "0.14", default-features = false }
+axum.workspace = true
+tokio-stream = { version = "0.1", features = ["sync"] }

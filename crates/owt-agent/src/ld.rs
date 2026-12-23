@@ -102,7 +102,7 @@ pub(crate) fn ld_loader(store: &Store) -> StaticLoader {
 fn ld_records(store: &Store) -> impl Iterator<Item = (&CredentialRecord, &VerifiedLdCredential)> {
     store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| match &c.credential {
         StoredCredential::JsonLd(vc) => Some((c, vc)),
-        StoredCredential::SdJwt(_) | StoredCredential::Mdoc(_) => None,
+        StoredCredential::SdJwt(_) | StoredCredential::Mdoc(_) | StoredCredential::Sd(_) => None,
     })
 }
 
@@ -137,7 +137,7 @@ impl Agent {
             let response = self
                 .inner
                 .http
-                .get(&url)
+                .get(self.inner.web.hosts.locate(&url)?)
                 .header(reqwest::header::ACCEPT, "application/ld+json, application/json")
                 .send()
                 .await?
@@ -436,6 +436,7 @@ impl Agent {
                         credential_type: record.credential.credential_type(),
                         issuer: record.credential.issuer().to_string(),
                         disclosed,
+                        ..Default::default()
                     },
                 )
             })

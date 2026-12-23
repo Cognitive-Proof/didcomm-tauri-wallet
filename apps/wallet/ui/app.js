@@ -45,7 +45,7 @@ function notify(text, bad = false) {
 const when = (seconds) => (seconds ? new Date(seconds * 1000).toLocaleString() : '')
 const short = (id) => (id ? id.slice(0, 8) : '')
 const shortDid = (did) => (did && did.length > 40 ? `${did.slice(0, 24)}…${did.slice(-8)}` : did ?? '')
-const formatName = { mso_mdoc: 'ISO mdoc', 'sd-jwt-vc': 'SD-JWT VC', 'json-ld': 'W3C JSON-LD', dcql: 'DCQL', 'presentation-exchange': 'Presentation Exchange' }
+const formatName = { mso_mdoc: 'ISO mdoc', 'sd-jwt-vc': 'SD-JWT VC', 'json-ld': 'W3C JSON-LD', 'sd-vc': 'W3C selective disclosure', 'sd-vp': 'W3C selective disclosure', dcql: 'DCQL', 'presentation-exchange': 'Presentation Exchange' }
 
 function scalarClaims(object, format) {
   const dl = el('dl', { cls: 'claims' })
@@ -326,6 +326,7 @@ async function openOfferLink(link) {
     return refreshSignoffs()
   }
   if (opened.kind === 'signed-in') notify('Signed in. Credential received')
+  if (opened.kind === 'connected') notify(`${opened.connection.label || 'Connected'}. Waiting for the service…`)
   showTab('inbox')
   await refreshInbox()
 }
@@ -375,7 +376,7 @@ async function startScan() {
   $('scan-status').textContent = 'Starting the camera…'
   $('scan-video').hidden = false
   try {
-    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false })
+    scanStream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false })
   } catch (e) {
     $('scan-status').textContent = `No camera (${e.message ?? e}). Choose an image of the QR code instead.`
     $('scan-video').hidden = true
@@ -391,7 +392,8 @@ async function startScan() {
     if (busy || !video.videoWidth) return
     busy = true
     try {
-      const scale = Math.min(1, 800 / video.videoWidth)
+      // The invitations of DIDComm services make dense codes (100 modules and more across): keep the pixels
+      const scale = Math.min(1, 1920 / video.videoWidth)
       const width = Math.round(video.videoWidth * scale)
       const height = Math.round(video.videoHeight * scale)
       canvas.width = width
@@ -468,7 +470,7 @@ $('accept-form').addEventListener('submit', async (e) => {
   e.preventDefault()
   const invitation = $('accept-input').value.trim()
   if (!invitation) return
-  if (isOfferLink(invitation) || isRequestLink(invitation) || isEnrollmentInvitation(invitation) || isSignoffInvitation(invitation)) {
+  if (isOfferLink(invitation) || isRequestLink(invitation) || isEnrollmentInvitation(invitation) || isSignoffInvitation(invitation) || isCredentialInvitation(invitation)) {
     try {
       await openOfferLink(invitation)
       $('accept-input').value = ''
@@ -516,6 +518,7 @@ $('copy-invite').addEventListener('click', async () => {
 // ---- Offers and proof requests
 
 function offerCard(exchange) {
+  if (exchange.format === 'sd-vc') return sdOfferCard(exchange)
   const offered = exchange.offer?.credential ?? exchange.offer
   const subject = offered?.credentialSubject ?? offered
   const type = Array.isArray(offered?.type) ? offered.type.filter((t) => t !== 'VerifiableCredential').join(', ') : offered?.vct
@@ -657,6 +660,7 @@ async function openidRequestCard(request) {
 const pathText = (path) => path.map((p) => (typeof p === 'number' ? `[${p}]` : p === null ? '[*]' : p)).join('.').replaceAll('.[', '[')
 
 async function proofCard(exchange, canAnswer) {
+  if (exchange.format === 'sd-vp') return sdRequestCard(exchange)
   const card = el(
     'li',
     { cls: 'card' },
@@ -699,6 +703,103 @@ async function proofCard(exchange, canAnswer) {
     ),
   )
   return card
+}
+
+// ---- Selective disclosure (utopia/sd-…@v1). Every field is shown with its value: none is left out
+
+const didHost = (did) => (did?.startsWith('did:web:') ? did.slice(8).split(':')[0].replace(/%3a/i, ':') : shortDid(did))
+/** 'https://host/credentials/CitizenCard/v1' or 'CitizenCardCredential' as 'Citizen Card' */
+const credentialName = (type) => {
+  const name = /\/credentials\/([^/]+)\/v\d+$/.exec(type)?.[1] ?? String(type).replace(/Credential$/, '')
+  return name.replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+}
+const alwaysNames = { issuer: 'Issuer', validFrom: 'Valid from', validUntil: 'Valid until', credentialStatus: 'Status entry', 'credentialSubject.id': 'Your holder ID (the same wherever you show it)' }
+
+function fieldList(entries, cls = '') {
+  return el('dl', { cls: `claims ${cls}` }, ...entries.flatMap(([name, value]) => [el('dt', { text: name }), el('dd', {}, claimValue(value))]))
+}
+
+function sdOfferCard(exchange) {
+  const { credential, domain } = exchange.offer
+  return el(
+    'li',
+    { cls: 'card wide' },
+    el('span', { cls: 'kind', text: `Credential offer · ${formatName[exchange.format]}` }),
+    el('div', { cls: 'title', text: `${domain} offers you a ${credentialName(credential.type.at(-1))}` }),
+    el('div', { cls: 'muted small', text: `${connectionName(exchange.connection_id)} · ${when(exchange.created_at)}` }),
+    exchange.comment ? el('div', { text: exchange.comment }) : null,
+    fieldList(Object.entries(credential.credentialSubject)),
+    fieldList([['Issuer', didHost(credential.issuer)], ['Valid from', credential.validFrom], ['Valid until', credential.validUntil]], 'muted'),
+    el('div', { cls: 'muted small', text: "The wallet checks the issuer's signature when the credential arrives, and refuses it if it differs from what you see here." }),
+    el(
+      'div',
+      { cls: 'actions' },
+      button('Details', () => showDetail('Offer', exchange.offer)),
+      button('Decline', async () => {
+        await invoke('decline_offer', { id: exchange.id })
+        await refreshInbox()
+      }, 'danger'),
+      button('Accept', async () => {
+        await invoke('accept_offer', { id: exchange.id })
+        await refreshInbox()
+      }, 'primary'),
+    ),
+  )
+}
+
+async function sdRequestCard(exchange) {
+  const { query, domain } = exchange.request
+  let preview = null
+  let problem = null
+  try {
+    preview = await invoke('proof_preview', { id: exchange.id, chosen: null })
+  } catch (e) {
+    problem = String(e)
+  }
+  const answers = preview ? Object.entries(preview).sort(([a], [b]) => (a < b ? -1 : 1)).map(([, shared]) => shared) : []
+  const fieldName = (pointer) => pointer.replace('/credentialSubject/', '').replaceAll('/', '.')
+  const sections = query.map((item, i) => {
+    const shared = answers[i]
+    return el(
+      'section',
+      { cls: 'asked' },
+      el('div', { cls: 'reason', text: item.reason }),
+      el('div', { cls: 'small', text: shared ? `From your ${credentialName(shared.credential_type)}, issued by ${didHost(shared.issuer)}:` : `Asks for your ${credentialName(item.type)}: ${item.reveal.map(fieldName).join(', ') || 'only that you have one'}` }),
+      shared ? fieldList(shared.disclosed.map(([path, value]) => [pathText(path.slice(1)), value])) : null,
+      shared?.missing?.length ? el('div', { cls: 'small', text: `Asked for, but not in it: ${shared.missing.map(fieldName).join(', ')}` }) : null,
+      shared ? el('div', { cls: 'muted small', text: 'Shown whenever you show this credential:' }) : null,
+      shared ? fieldList(shared.always.map(([path, value]) => [alwaysNames[pathText(path)] ?? pathText(path), value]), 'muted small') : null,
+    )
+  })
+  return el(
+    'li',
+    { cls: 'card wide' },
+    el('span', { cls: 'kind', text: `Proof request · ${formatName[exchange.format]}` }),
+    el('div', { cls: 'title', text: `${domain} asks to see ${query.length > 1 ? 'credentials' : 'a credential'}` }),
+    el('div', { cls: 'muted small', text: `${connectionName(exchange.connection_id)} · ${when(exchange.created_at)}` }),
+    el('div', { cls: 'muted small', text: `"${domain}" is the name this service gives itself. Your answer is good only there.` }),
+    exchange.comment ? el('div', { text: exchange.comment }) : null,
+    ...sections,
+    problem ? el('div', { cls: 'warn', text: `You can't answer this: ${problem}` }) : null,
+    el(
+      'div',
+      { cls: 'actions' },
+      button('Request', () => showDetail('Proof request', exchange.request)),
+      button('Decline', async () => {
+        await invoke('decline_proof', { id: exchange.id })
+        notify('Declined. Nothing was shown')
+        await refreshInbox()
+      }, 'danger'),
+      preview
+        ? button('Approve', async () => {
+            // The credentials on this card, even if a newer one has come in since
+            const chosen = Object.fromEntries(Object.entries(preview).map(([id, shared]) => [id, shared.credential_id]))
+            await invoke('present_proof', { id: exchange.id, chosen })
+            await refreshInbox()
+          }, 'primary')
+        : null,
+    ),
+  )
 }
 
 async function refreshInbox() {
@@ -800,7 +901,7 @@ async function refreshCredentials() {
           el('span', { cls: 'kind', text: formatName[c.format] ?? c.format }),
           el('div', { cls: 'title', text: c.credential_type }),
           el('div', { cls: 'muted small mono', text: `Issuer ${shortDid(c.issuer)}` }),
-          scalarClaims(c.claims, c.format),
+          c.format === 'sd-vc' ? fieldList(Object.entries(c.claims)) : scalarClaims(c.claims, c.format),
           el('div', { cls: 'muted small', text: `Received ${when(c.received_at)}` }),
           statusLine(c),
           issuerTrustLine(c.issuer_trust),
@@ -844,6 +945,9 @@ function invitationGoal(text) {
 const isEnrollmentInvitation = (text) => invitationGoal(text) === 'cawg.cert-enroll'
 // A requester's CAWG sign-off or delegation invitation
 const isSignoffInvitation = (text) => ['cawg.signoff', 'cawg.delegate'].includes(invitationGoal(text))
+
+// A service's invitation to receive a credential, or to show one
+const isCredentialInvitation = (text) => ['issue-vc', 'request-proof'].includes(invitationGoal(text))
 
 function startEnrollment(invitation, ca) {
   showTab('certificates')
@@ -1379,6 +1483,13 @@ listen('agent-event', ({ payload: event }) => {
     case 'proof-requested':
       notify(`Proof request from ${connectionName(event.exchange.connection_id)}`)
       break
+    case 'proof-exchange-updated': {
+      const p = event.exchange
+      if (p.format !== 'sd-vp') break
+      if (p.state === 'done') notify(`${p.request.domain} accepted your answer`)
+      if (p.state === 'abandoned') notify(`${p.request.domain}: ${p.error}`, true)
+      break
+    }
     case 'enrollment-updated': {
       const e = event.enrollment
       if (e.state === 'issued' && !e.certificate?.revoked) notify(`Signing certificate issued for ${e.email}`)

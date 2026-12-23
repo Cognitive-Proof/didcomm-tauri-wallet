@@ -170,13 +170,14 @@ impl CredentialRecord {
     }
 }
 
-/// A held credential in either format. Untagged, so records saved before JSON-LD support still read.
+/// A held credential in any format. Untagged, so records saved before JSON-LD support still read.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum StoredCredential {
     Mdoc(owt_vc::mdoc::VerifiedMdoc),
     SdJwt(owt_vc::VerifiedSdJwt),
     JsonLd(owt_vc::VerifiedLdCredential),
+    Sd(owt_vc::sdvc::VerifiedSdCredential),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,6 +190,8 @@ pub enum CredentialFormat {
     SdJwtVc,
     /// W3C JSON-LD with a Linked Data Proof (Aries RFC 0593).
     JsonLd,
+    /// W3C VC 2.0 with selective disclosure (`ecdsa-sd-2023`, Utopia World's `utopia/sd-vc@v1`).
+    SdVc,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -198,6 +201,8 @@ pub enum ProofFormat {
     Dcql,
     /// DIF Presentation Exchange, answered with a JSON-LD presentation.
     PresentationExchange,
+    /// Utopia World's `utopia/sd-vp-request@v1`: claims by JSON pointer, answered with derived credentials.
+    SdVp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -224,7 +229,7 @@ pub struct CredentialExchange {
     pub comment: Option<String>,
     /// The offer. SD-JWT VC: the claims of the credential (`credential`), which of them are selectively
     /// disclosable, binding. JSON-LD: the credential to be signed and the proof `options`; while a proposal of
-    /// ours is out, what we proposed.
+    /// ours is out, what we proposed. Selective disclosure: `credential`, `challenge`, `domain`.
     pub offer: Value,
     pub holder_key_id: Option<String>,
     pub credential_id: Option<String>,
@@ -253,7 +258,7 @@ pub struct ProofExchange {
     pub state: ProofExchangeState,
     pub comment: Option<String>,
     /// The request. DCQL: `dcql_query`, `nonce`, `audience`. Presentation Exchange: `presentation_definition`
-    /// and `options` (`challenge`, `domain`).
+    /// and `options` (`challenge`, `domain`). Selective disclosure: `query`, `challenge`, `domain`.
     pub request: Value,
     /// What we presented: for each Credential Query, the credential and the claims disclosed.
     pub shared: Option<Value>,
@@ -265,6 +270,9 @@ pub struct ProofExchange {
 pub struct WalletData {
     #[serde(default)]
     pub holder_keys: Vec<HolderKey>,
+    /// The one of `holder_keys` that selective-disclosure credentials are all bound to (see [`crate::sdvc`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sd_holder_key_id: Option<String>,
     #[serde(default)]
     pub credentials: Vec<CredentialRecord>,
     #[serde(default)]

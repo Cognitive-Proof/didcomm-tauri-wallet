@@ -53,7 +53,17 @@ pub const FORMAT_LD_CREDENTIAL: &str = "aries/ld-proof-vc@v1.0";
 /// DIF Presentation Exchange (Aries RFC 0510): a definition and options to answer, and a signed presentation.
 pub const FORMAT_PEX_REQUEST: &str = "dif/presentation-exchange/definitions@v1.0";
 pub const FORMAT_PEX_PRESENTATION: &str = "dif/presentation-exchange/submission@v1.0";
+/// Selective-disclosure W3C credentials (Utopia World's formats): an offer, the holder's signed request, the credential
+/// with its base proof; and a request for claims, answered with a signed presentation of derived credentials.
+pub const FORMAT_UTOPIA_OFFER: &str = "utopia/sd-vc-offer@v1";
+pub const FORMAT_UTOPIA_REQUEST: &str = "utopia/sd-vc-request@v1";
+pub const FORMAT_UTOPIA_CREDENTIAL: &str = "utopia/sd-vc@v1";
+pub const FORMAT_UTOPIA_PRESENTATION_REQUEST: &str = "utopia/sd-vp-request@v1";
+pub const FORMAT_UTOPIA_PRESENTATION: &str = "utopia/sd-vp@v1";
 
+/// The goal codes of invitations to receive a credential, and to show one.
+pub const GOAL_CODE_ISSUE: &str = "issue-vc";
+pub const GOAL_CODE_REQUEST_PROOF: &str = "request-proof";
 /// The goal code of a mediator's invitation.
 pub const GOAL_CODE_MEDIATE: &str = "aries.vc.mediate";
 

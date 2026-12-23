@@ -4,7 +4,8 @@
 //! for a wallet that only has one, its passphrase (`open_wallet`). Agent events reach the window as `agent-event`.
 //!
 //! The app doesn't listen for DIDComm messages (a desktop is usually behind NAT): peers reach it through a mediator.
-//! For local testing, `OWT_BIND=127.0.0.1:7070` opens an HTTP endpoint instead.
+//! For local testing, `OWT_BIND=127.0.0.1:7070` opens an HTTP endpoint instead, and `OWT_HOSTS` maps published hosts to
+//! services on this machine ([`owt_agent::Hosts`]).
 
 mod links;
 
@@ -12,7 +13,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use owt_agent::{
-    backup, Agent, AgentConfig, BackupStatus, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Invitation, Mediation,
+    backup, Agent, AgentConfig, BackupStatus, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Hosts, Invitation, Mediation,
     Migration, ProofExchange, SharedCredential, SlotKind, Unlock,
 };
 use serde::Serialize;
@@ -80,7 +81,7 @@ async fn open_wallet<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, p
             Some(p) if !p.is_empty() => Unlock::passphrase(p),
             _ => Unlock::os_keychain(),
         };
-        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), ..Default::default() };
+        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), hosts: Hosts::from_env(), ..Default::default() };
         // Argon2id and the keychain block: off the async workers
         let agent = tokio::task::spawn_blocking(move || Agent::open(config)).await.map_err(err)?.map_err(err)?;
         start(&app, &agent).await;
@@ -113,7 +114,7 @@ async fn restore_backup<R: Runtime>(
     let agent = tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
         backup::restore(&bytes, &recovery_key, &path, &unlock).map_err(err)?;
-        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), ..Default::default() }).map_err(err)
+        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), hosts: Hosts::from_env(), ..Default::default() }).map_err(err)
     })
     .await
     .map_err(err)??;

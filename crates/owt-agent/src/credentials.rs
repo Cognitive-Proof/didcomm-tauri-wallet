@@ -60,6 +60,7 @@ impl StoredCredential {
             StoredCredential::Mdoc(_) => CredentialFormat::Mdoc,
             StoredCredential::SdJwt(_) => CredentialFormat::SdJwtVc,
             StoredCredential::JsonLd(_) => CredentialFormat::JsonLd,
+            StoredCredential::Sd(_) => CredentialFormat::SdVc,
         }
     }
 
@@ -70,6 +71,7 @@ impl StoredCredential {
             StoredCredential::JsonLd(vc) => {
                 vc.types.iter().rev().find(|t| *t != "VerifiableCredential").cloned().unwrap_or_else(|| "VerifiableCredential".into())
             }
+            StoredCredential::Sd(vc) => vc.name().to_string(),
         }
     }
 
@@ -78,6 +80,7 @@ impl StoredCredential {
             StoredCredential::Mdoc(doc) => &doc.issuer,
             StoredCredential::SdJwt(vc) => &vc.iss,
             StoredCredential::JsonLd(vc) => &vc.issuer,
+            StoredCredential::Sd(vc) => &vc.issuer,
         }
     }
 
@@ -90,6 +93,7 @@ impl StoredCredential {
                 Some(other) => Map::from_iter([("credentialSubject".to_string(), other.clone())]),
                 None => Map::new(),
             },
+            StoredCredential::Sd(vc) => vc.claims(),
         }
     }
 }
@@ -112,7 +116,7 @@ impl From<&CredentialRecord> for CredentialSummary {
 }
 
 /// What a presentation would share, for one Credential Query (DCQL) or input descriptor (Presentation Exchange).
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 pub struct SharedCredential {
     pub credential_id: String,
     pub credential_type: String,
@@ -120,8 +124,16 @@ pub struct SharedCredential {
     /// The claims revealed, by path, with their values: for SD-JWT VC the selectively disclosable claims
     /// disclosed; a JSON-LD credential is shared whole, so all of its subject's claims.
     pub disclosed: Vec<(ClaimPath, Value)>,
+    /// Why the verifier asks, in its words, when the request says it for each credential.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// Shown with any presentation of this credential, asked for or not (issuer, dates, status, holder).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub always: Vec<(ClaimPath, Value)>,
+    /// Asked for, but not in the credential.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<String>,
 }
-
 
 /// The JSON of a format attachment (`data.json`, or base64 of JSON).
 pub(crate) fn attachment_json(attachment: &Attachment) -> Result<Value> {
@@ -236,6 +248,7 @@ impl Agent {
                 StoredCredential::Mdoc(doc) => Value::String(doc.compact.clone()),
                 StoredCredential::SdJwt(vc) => Value::String(vc.compact.clone()),
                 StoredCredential::JsonLd(vc) => vc.credential.clone(),
+                StoredCredential::Sd(vc) => vc.base_credential.clone(),
             })
             .ok_or_else(|| AgentError::NotFound(format!("credential {id}")))
     }
@@ -249,7 +262,8 @@ impl Agent {
             .position(|c| c.id == id)
             .ok_or_else(|| AgentError::NotFound(format!("credential {id}")))?;
         let record = store.data.credentials.remove(index);
-        if let Some(key_id) = record.holder_key_id {
+        // The key of selective-disclosure credentials outlives them: others, now or later, are bound to it
+        if let Some(key_id) = record.holder_key_id.filter(|id| store.data.sd_holder_key_id.as_ref() != Some(id)) {
             store.data.holder_keys.retain(|k| k.id != key_id);
         }
         store.save()
@@ -345,6 +359,9 @@ impl Agent {
 
     async fn receive_credential_offer(&self, connection_id: &str, message: &Message) -> Result<()> {
         if format_attachment(message, FORMAT_SD_JWT_OFFER).is_none() {
+            if let Some(attachment) = format_attachment(message, FORMAT_UTOPIA_OFFER) {
+                return self.receive_sd_offer(connection_id, message, attachment).await;
+            }
             if let Some(attachment) = format_attachment(message, FORMAT_LD_DETAIL) {
                 return self.receive_ld_offer(connection_id, message, attachment).await;
             }
@@ -361,7 +378,7 @@ impl Agent {
                 }
                 Ok(offer)
             }),
-            None => Err(problem("no dc+sd-jwt or JSON-LD offer: the credential formats this wallet takes")),
+            None => Err(problem("no dc+sd-jwt, JSON-LD or selective-disclosure offer: the credential formats this wallet takes")),
         };
         let offer = match offer {
             Ok(offer) => offer,
@@ -401,6 +418,9 @@ impl Agent {
         }
         if exchange.format == CredentialFormat::JsonLd {
             return self.accept_ld_offer(exchange).await;
+        }
+        if exchange.format == CredentialFormat::SdVc {
+            return self.accept_sd_offer(exchange).await;
         }
         let required = exchange.offer.get("binding_required").and_then(Value::as_bool).unwrap_or(false);
         let method = exchange.offer.pointer("/binding_method/didcomm_signed_attachment");
@@ -477,6 +497,9 @@ impl Agent {
         }
         if exchange.format == CredentialFormat::JsonLd {
             return self.receive_ld_credential(connection_id, message, exchange).await;
+        }
+        if exchange.format == CredentialFormat::SdVc {
+            return self.receive_sd_credential(connection_id, message, exchange).await;
         }
         let checked = (|| {
             let attachment = format_attachment(message, FORMAT_SD_JWT_CREDENTIAL).ok_or_else(|| problem("no dc+sd-jwt credential"))?;
@@ -571,6 +594,9 @@ impl Agent {
 
     async fn receive_proof_request(&self, connection_id: &str, message: &Message) -> Result<()> {
         if format_attachment(message, FORMAT_DCQL_REQUEST).is_none() {
+            if let Some(attachment) = format_attachment(message, FORMAT_UTOPIA_PRESENTATION_REQUEST) {
+                return self.receive_sd_request(connection_id, message, attachment).await;
+            }
             if let Some(attachment) = format_attachment(message, FORMAT_PEX_REQUEST) {
                 return self.receive_pex_request(connection_id, message, attachment).await;
             }
@@ -578,7 +604,7 @@ impl Agent {
         let thid = message.thread_id().to_string();
         let request = (|| {
             let attachment = format_attachment(message, FORMAT_DCQL_REQUEST)
-                .ok_or_else(|| problem("no DCQL or Presentation Exchange request: the proof formats this wallet answers"))?;
+                .ok_or_else(|| problem("no DCQL, Presentation Exchange or selective-disclosure request: the proof formats this wallet answers"))?;
             let request = attachment_json(attachment)?;
             let nonce = request.get("nonce").and_then(Value::as_str).ok_or_else(|| problem("the DCQL request has no nonce"))?;
             if nonce.is_empty() || !nonce.chars().all(|c| c.is_ascii_alphanumeric() || "-._~".contains(c)) {
@@ -632,6 +658,9 @@ impl Agent {
         if exchange.format == ProofFormat::PresentationExchange {
             return self.pex_preview(&exchange, chosen);
         }
+        if exchange.format == ProofFormat::SdVp {
+            return self.sd_preview(&exchange, chosen);
+        }
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         self.dcql_preview(&query, chosen, false)
     }
@@ -672,7 +701,7 @@ impl Agent {
                     .collect();
                 (
                     query_id,
-                    SharedCredential { credential_id: m.credential_id, credential_type: vc.credential_type(), issuer: vc.issuer().into(), disclosed },
+                    SharedCredential { credential_id: m.credential_id, credential_type: vc.credential_type(), issuer: vc.issuer().into(), disclosed, ..Default::default() },
                 )
             })
             .collect())
@@ -687,6 +716,9 @@ impl Agent {
         }
         if exchange.format == ProofFormat::PresentationExchange {
             return self.accept_pex_request(exchange, chosen).await;
+        }
+        if exchange.format == ProofFormat::SdVp {
+            return self.accept_sd_request(exchange, chosen).await;
         }
         let preview = self.proof_request_preview(exchange_id, chosen)?;
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
