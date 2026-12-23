@@ -684,8 +684,7 @@ async function openidRequestCard(request) {
       }, 'danger'),
       preview
         ? button('Share', async () => {
-            const chosen = Object.fromEntries(Object.entries(preview).map(([id, shared]) => [id, shared.credential_id]))
-            const sent = await invoke('present_openid_request', { id: request.id, chosen })
+            const sent = await invoke('present_openid_request', { id: request.id, chosen: shownCredentials(preview) })
             notify(sent.redirect_uri ? `Presentation sent. The verifier continues at ${sent.redirect_uri}` : 'Presentation sent')
             await refreshInbox()
           }, 'primary')
@@ -696,6 +695,9 @@ async function openidRequestCard(request) {
 }
 
 const pathText = (path) => path.map((p) => (typeof p === 'number' ? `[${p}]` : p === null ? '[*]' : p)).join('.').replaceAll('.[', '[')
+
+/// The credentials on a card, by query: what the person agrees to share, even if the wallet would pick others by now.
+const shownCredentials = (preview) => Object.fromEntries(Object.entries(preview).map(([query, shared]) => [query, shared.credential_id]))
 
 async function proofCard(exchange, canAnswer) {
   if (exchange.format === 'sd-vp') return sdRequestCard(exchange)
@@ -733,7 +735,7 @@ async function proofCard(exchange, canAnswer) {
       }, 'danger'),
       preview && canAnswer !== false
         ? button('Share', async () => {
-            await invoke('present_proof', { id: exchange.id, chosen: null })
+            await invoke('present_proof', { id: exchange.id, chosen: shownCredentials(preview) })
             notify('Presentation sent')
             await refreshInbox()
           }, 'primary')
@@ -830,9 +832,7 @@ async function sdRequestCard(exchange) {
       }, 'danger'),
       preview
         ? button('Approve', async () => {
-            // The credentials on this card, even if a newer one has come in since
-            const chosen = Object.fromEntries(Object.entries(preview).map(([id, shared]) => [id, shared.credential_id]))
-            await invoke('present_proof', { id: exchange.id, chosen })
+            await invoke('present_proof', { id: exchange.id, chosen: shownCredentials(preview) })
             await refreshInbox()
           }, 'primary')
         : null,

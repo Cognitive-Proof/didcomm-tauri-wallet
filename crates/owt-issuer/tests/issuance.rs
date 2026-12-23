@@ -1,6 +1,6 @@
 //! Issuing to our own wallet, and to wallets that do as the test says: right, and wrong in one thing at a time.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -453,6 +453,59 @@ async fn our_wallet_signs_in_for_credentials() {
             let _ = wallet.agent.complete_openid_sign_in(&back).await;
             assert_eq!(wallet.agent.credentials().len(), 2);
         }
+    }
+}
+
+/// A request that takes one of two answers: when the one that was previewed can't be given any more, the other isn't given
+/// in its place.
+#[tokio::test]
+async fn our_wallet_shares_what_was_previewed_or_nothing() {
+    let world = World::new().await;
+    let mut wallet = Wallet::new(&world).await;
+    let (_, connection) = wallet.connect(&world).await;
+    let agent = Agent::new(AgentConfig { hosts: world.hosts.clone(), ..Default::default() }).unwrap();
+    agent.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
+    let trusted_issuers = vec![TrustedIssuer::did(&world.p256), TrustedIssuer::did(&world.ed)];
+    let verifier = Verifier::new(&agent, VerifierConfig { trusted_issuers, ..Default::default() }).unwrap();
+    let invitation = agent.create_invitation(None, None, false).await.unwrap();
+    wallet.agent.accept_invitation(&invitation.url).await.unwrap();
+    let to_verifier = agent.connections().await.unwrap().remove(0).id;
+
+    let query = |id: &str| json!({ "id": id, "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] }, "claims": [{ "path": ["age_over_18"] }] });
+    let dcql = json!({ "credentials": [query("a"), query("b")], "credential_sets": [{ "options": [["a"], ["b"]] }] });
+    // Not in the order of their ids
+    let descriptor = |id: &str| json!({ "id": id, "group": ["any"], "constraints": { "fields": [
+        { "path": ["$.type"], "filter": { "type": "array", "contains": { "const": "Diploma" } } }
+    ] } });
+    let pex = json!({ "id": "d", "input_descriptors": [descriptor("b"), descriptor("a")], "submission_requirements": [{ "rule": "pick", "count": 1, "from": "any" }] });
+    for (order, question) in [(identity(), Question::Dcql(dcql)), (diploma(None), Question::PresentationExchange(pex))] {
+        for _ in 0..2 {
+            let session = world.issuer.offer_by_didcomm(&connection, order.clone(), None).await.unwrap();
+            let offer = wallet.offered().await;
+            wallet.agent.accept_credential_offer(&offer).await.unwrap();
+            world.becomes(&session.id, SessionState::Accepted).await;
+        }
+        let asked = verifier.request_by_didcomm(&to_verifier, question, None).await.unwrap();
+        let request = wallet.next(|e| match e {
+            AgentEvent::ProofRequested { exchange, .. } => Some(exchange.id.clone()),
+            _ => None,
+        });
+        let request = request.await;
+        let preview = || -> BTreeMap<String, String> {
+            let preview = wallet.agent.proof_request_preview(&request, &Default::default()).unwrap();
+            preview.into_iter().map(|(query, shared)| (query, shared.credential_id)).collect()
+        };
+        let first = preview();
+        assert_eq!(first.len(), 1);
+        wallet.agent.delete_credential(first.values().next().unwrap()).unwrap();
+        let error = wallet.agent.accept_proof_request(&request, &first).await.unwrap_err().to_string();
+        assert_eq!(verifier.session(&asked.id).await.unwrap().state, owt_verifier::SessionState::Requested, "{error}");
+        // What is there now is another credential, to be looked at anew
+        let second = preview();
+        assert_ne!(first, second);
+        wallet.agent.accept_proof_request(&request, &second).await.unwrap();
+        let answered = tokio::time::timeout(TIMEOUT, verifier.finished(&asked.id)).await.unwrap().unwrap();
+        assert!(answered.credentials().is_some(), "{answered:?}");
     }
 }
 

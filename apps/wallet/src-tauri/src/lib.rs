@@ -396,9 +396,10 @@ async fn openid_request_preview(wallet: State<'_, Wallet>, id: String) -> CmdRes
     Ok(serde_json::to_value(preview).unwrap_or_default())
 }
 
+/// `chosen` is what the window showed: the credential for each query.
 #[tauri::command]
-async fn present_openid_request(wallet: State<'_, Wallet>, id: String, chosen: Option<std::collections::BTreeMap<String, String>>) -> CmdResult<Value> {
-    agent(&wallet).await?.accept_openid_request(&id, &chosen.unwrap_or_default()).await.map(|r| r.public()).map_err(err)
+async fn present_openid_request(wallet: State<'_, Wallet>, id: String, chosen: BTreeMap<String, String>) -> CmdResult<Value> {
+    agent(&wallet).await?.accept_openid_request(&id, &chosen).await.map(|r| r.public()).map_err(err)
 }
 
 #[tauri::command]
@@ -546,13 +547,14 @@ async fn proof_preview(
     agent(&wallet).await?.proof_request_preview(&id, &chosen.unwrap_or_default()).map_err(err)
 }
 
+/// `chosen` is what the window showed: the credential for each query.
 #[tauri::command]
 async fn present_proof(
     wallet: State<'_, Wallet>,
     id: String,
-    chosen: Option<BTreeMap<String, String>>,
+    chosen: BTreeMap<String, String>,
 ) -> CmdResult<ProofExchange> {
-    agent(&wallet).await?.accept_proof_request(&id, &chosen.unwrap_or_default()).await.map_err(err)
+    agent(&wallet).await?.accept_proof_request(&id, &chosen).await.map_err(err)
 }
 
 #[tauri::command]

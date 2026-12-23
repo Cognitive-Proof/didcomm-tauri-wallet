@@ -21,7 +21,7 @@ use owt_vc::status::{self, Status, StatusReference};
 use serde_json::{json, Value};
 
 use crate::agent::{Agent, AgentEvent};
-use crate::credentials::{attachment_json, format_attachment, format_json, problem, SharedCredential};
+use crate::credentials::{as_chosen, attachment_json, format_attachment, format_json, problem, SharedCredential};
 use crate::error::{AgentError, Result};
 use crate::ld::ld_loader;
 use crate::protocols::*;
@@ -295,10 +295,10 @@ impl Agent {
     pub(crate) async fn accept_sd_request(&self, exchange: ProofExchange, chosen: &BTreeMap<String, String>) -> Result<ProofExchange> {
         let query = query_of(&exchange.request)?;
         let preview = self.sd_preview(&exchange, chosen)?;
+        // Those of the preview, even if a newer one has come in since
+        let shown = as_chosen(&preview, chosen)?;
         let (kid, key, credentials, loader) = {
             let store = self.store();
-            // Those of the preview, even if a newer one has come in since
-            let shown: BTreeMap<String, String> = preview.iter().map(|(name, s)| (name.clone(), s.credential_id.clone())).collect();
             let credentials: Vec<VerifiedSdCredential> = select(&store, &query, &shown)?.into_iter().map(|(_, vc)| vc.clone()).collect();
             let holder = &credentials[0].holder;
             if credentials.iter().any(|c| c.holder != *holder) {

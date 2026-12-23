@@ -139,6 +139,24 @@ pub struct SharedCredential {
     pub missing: Vec<String>,
 }
 
+/// That an answer uses the credentials `chosen` for its queries, and no other: a request with alternatives may be
+/// answered another way once a chosen credential can't be used, which the person has not agreed to.
+pub(crate) fn only_chosen<'a>(answer: impl Iterator<Item = (&'a String, &'a String)>, chosen: &'a BTreeMap<String, String>) -> Result<()> {
+    if answer.eq(chosen) {
+        return Ok(());
+    }
+    Err(problem("the credentials chosen are not what would be shared now: look at the request again"))
+}
+
+/// The credentials of a preview by query, which are those `chosen` unless the wallet was to pick (`chosen` is empty).
+pub(crate) fn as_chosen(preview: &BTreeMap<String, SharedCredential>, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let shown = preview.iter().map(|(query, shared)| (query.clone(), shared.credential_id.clone())).collect();
+    if !chosen.is_empty() {
+        only_chosen(BTreeMap::iter(&shown), chosen)?;
+    }
+    Ok(shown)
+}
+
 /// The JSON of a format attachment (`data.json`, or base64 of JSON).
 pub(crate) fn attachment_json(attachment: &Attachment) -> Result<Value> {
     Ok(attachment.json_data()?)
@@ -730,6 +748,9 @@ impl Agent {
 
     /// Present the credentials that answer the request (as [`Self::proof_request_preview`] says), each with only
     /// the claims asked for and a Key Binding JWT for this verifier and nonce.
+    ///
+    /// With `chosen` empty, the wallet picks. Otherwise it names all that may be shared (see [`SharedCredential`]'s
+    /// `credential_id`): if the answer now needs anything else, nothing is sent.
     pub async fn accept_proof_request(&self, exchange_id: &str, chosen: &BTreeMap<String, String>) -> Result<ProofExchange> {
         let exchange = self.proof_exchange(exchange_id)?;
         if exchange.state != ProofExchangeState::RequestReceived {
@@ -742,23 +763,25 @@ impl Agent {
             return self.accept_sd_request(exchange, chosen).await;
         }
         let preview = self.proof_request_preview(exchange_id, chosen)?;
+        let shown = as_chosen(&preview, chosen)?;
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
         let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
-        let vp_token = self.dcql_vp_token(&query, chosen, &audience, &nonce, None)?;
+        let vp_token = self.dcql_vp_token(&query, &shown, &audience, &nonce, None)?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
         self.send_presentation(&exchange, message, &preview).await
     }
 
-    /// A DCQL `vp_token`: for each Credential Query, the chosen credential with only the claims asked for, and a
+    /// A DCQL `vp_token`: for each Credential Query, the chosen credential (`chosen` names them all) with only the claims asked for, and a
     /// Key Binding JWT for this audience and nonce when it is bound to a key of ours.
     pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, audience: &str, nonce: &str,
         response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
         let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
         let mut store = self.store();
         let selection = Self::dcql_selection(&store, query, chosen, response.is_some())?;
+        only_chosen(selection.iter().map(|(id, m)| (id, &m.credential_id)), chosen)?;
         let mut vp_token = Map::new();
         let mut presented = BTreeSet::new();
         for (query_id, m) in selection {

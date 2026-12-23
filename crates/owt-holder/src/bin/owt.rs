@@ -610,14 +610,16 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             let [id, picks @ ..] = rest.as_slice() else { bail!("{command} <id> [query=credential …]") };
             let id = find_id("request", agent.openid_requests().into_iter().map(|r| r.id), id)?;
             let chosen = choices(agent, picks)?;
-            for (query, shared) in agent.openid_request_preview(&id, &chosen)? {
+            let preview = agent.openid_request_preview(&id, &chosen)?;
+            let shown = preview.iter().map(|(query, shared)| (query.clone(), shared.credential_id.clone())).collect();
+            for (query, shared) in preview {
                 println!("{query}: credential {} ({})", &shared.credential_id[..8], shared.credential_type);
                 for (path, value) in shared.disclosed {
                     println!("    {} = {value}", serde_json::to_string(&path)?);
                 }
             }
             if command == "present" {
-                let sent = agent.accept_openid_request(&id, &chosen).await?;
+                let sent = agent.accept_openid_request(&id, &shown).await?;
                 println!("presentation sent{}", sent.redirect_uri.map(|u| format!("; the verifier continues at {u}")).unwrap_or_default());
             }
         }
@@ -630,7 +632,9 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             let [id, picks @ ..] = rest.as_slice() else { bail!("{command} <id> [query=credential …]") };
             let id = find_id("proof request", agent.proof_exchanges().into_iter().map(|e| e.id), id)?;
             let chosen = choices(agent, picks)?;
-            for (query, shared) in agent.proof_request_preview(&id, &chosen)? {
+            let preview = agent.proof_request_preview(&id, &chosen)?;
+            let shown = preview.iter().map(|(query, shared)| (query.clone(), shared.credential_id.clone())).collect();
+            for (query, shared) in preview {
                 println!("{query}: credential {} ({})", &shared.credential_id[..8], shared.credential_type);
                 if let Some(reason) = &shared.reason {
                     println!("  why: {reason}");
@@ -646,7 +650,7 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
                 }
             }
             if command == "present" {
-                agent.accept_proof_request(&id, &chosen).await?;
+                agent.accept_proof_request(&id, &shown).await?;
                 println!("presentation sent");
             }
         }

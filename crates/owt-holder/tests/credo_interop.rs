@@ -1304,6 +1304,9 @@ async fn openid4vp_direct_post_and_decline() {
     let (agent, _events) = openid_holder(&credo).await;
     let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "responseMode": "direct_post" })).await;
     let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    // Only what was chosen, for what it was chosen for: nothing more goes out with it
+    let other = [("another".to_string(), agent.credentials()[0].id.clone())].into();
+    assert!(agent.accept_openid_request(&request.id, &other).await.is_err());
     agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
     let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
     assert_eq!(session["state"], "ResponseVerified", "{session}");

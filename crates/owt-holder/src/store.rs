@@ -309,6 +309,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let new = bytes.is_none();
         let (vault, data, migrated) = match bytes {
             Some(bytes) if is_encrypted(&bytes) => {
                 let (vault, json) = Vault::open(&bytes, unlock)?;
@@ -326,8 +327,11 @@ impl Store {
             backup_state: Default::default(),
             data,
         };
-        if migrated {
+        // A new wallet too: one that was made is there the next time
+        if new || migrated {
             store.save()?;
+        }
+        if migrated {
             tracing::warn!(path = %path.display(), "encrypted a plaintext wallet; copies of the old file (backups) still hold its keys");
         }
         Ok(store)
