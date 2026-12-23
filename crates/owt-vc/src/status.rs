@@ -179,6 +179,19 @@ pub fn verify_token_status_list(
 pub fn verify_list_for(
     body: &[u8], uri: &str, issuer: &str, certs: &[String], resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64,
 ) -> Result<TokenStatusList> {
+    verify_list(body, uri, issuer, certs, resolver, issuer_anchors, now, false)
+}
+
+/// Verify a list for an mdoc whose document signer has these certificates. As for other credentials, but a certificate that
+/// says nothing of what it is for may sign it too, if the same CA issued it: ISO/IEC 18013-5 (table B.9) leaves that open.
+pub fn verify_mdoc_list(body: &[u8], uri: &str, certs: &[String], issuer_anchors: &[Certificate], now: u64) -> Result<TokenStatusList> {
+    verify_list(body, uri, "", certs, &owt_didcomm::LocalResolver, issuer_anchors, now, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn verify_list(
+    body: &[u8], uri: &str, issuer: &str, certs: &[String], resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64, mdoc: bool,
+) -> Result<TokenStatusList> {
     let text = std::str::from_utf8(body).ok().map(str::trim).filter(|t| t.starts_with("ey"));
     let claims = match text {
         Some(jwt) => {
@@ -193,7 +206,7 @@ pub fn verify_list_for(
                 let kid = jwt.kid().ok_or_else(|| invalid("the status list names no key (kid)"))?;
                 ListSigner::Kid(if kid.starts_with('#') { format!("{}{kid}", jwt.claim("iss").unwrap_or(issuer)) } else { kid.to_string() })
             };
-            jwt.verify(&signer_key(signer, issuer, certs, resolver, issuer_anchors, now)?)?;
+            jwt.verify(&signer_key(signer, issuer, certs, resolver, issuer_anchors, now, mdoc)?)?;
             let list = jwt.claims.get("status_list").ok_or_else(|| malformed("no status_list in the status list"))?;
             let lst = list.get("lst").and_then(Value::as_str).ok_or_else(|| malformed("status_list without lst"))?;
             ListClaims {
@@ -215,7 +228,7 @@ pub fn verify_list_for(
             if cose.x5chain.is_empty() {
                 return Err(Error::Unsupported("CWT status lists signed without an X.509 certificate (x5chain)".into()));
             }
-            let key = signer_key(ListSigner::X509(cose.x5chain.clone()), issuer, certs, resolver, issuer_anchors, now)?;
+            let key = signer_key(ListSigner::X509(cose.x5chain.clone()), issuer, certs, resolver, issuer_anchors, now, mdoc)?;
             cose.verify(&key)?;
             cose::status_list_claims(&cose.payload)?
         }
@@ -235,7 +248,10 @@ pub fn verify_list_for(
 }
 
 /// The key a list's signer signs with, if it may sign the list of `credential`.
-fn signer_key(signer: ListSigner, issuer: &str, certs: &[String], resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64) -> Result<PublicKey> {
+#[allow(clippy::too_many_arguments)]
+fn signer_key(
+    signer: ListSigner, issuer: &str, certs: &[String], resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64, mdoc: bool,
+) -> Result<PublicKey> {
     match signer {
         ListSigner::Kid(kid) => {
             if !certs.is_empty() {
@@ -259,7 +275,8 @@ fn signer_key(signer: ListSigner, issuer: &str, certs: &[String], resolver: &dyn
             }
             let signer = &chain[0];
             let key = signer.public_key()?;
-            if key != issuer_leaf.public_key()? && !signer.signs_status_lists() {
+            let delegated = signer.signs_status_lists() || mdoc && !signer.has_extended_key_usage();
+            if key != issuer_leaf.public_key()? && !delegated {
                 return Err(invalid(format!("{} is not the issuer's certificate, nor delegated to sign its status lists", signer.subject())));
             }
             if !signer.may_sign() {
@@ -531,7 +548,8 @@ mod tests {
     }
 
     fn signer(name: &str) -> p256::ecdsa::SigningKey {
-        let keys = std::fs::read_to_string(format!("{}/tests/x509/status/keys.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let (folder, name) = name.rsplit_once('/').unwrap_or((".", name));
+        let keys = std::fs::read_to_string(format!("{}/tests/x509/status/{folder}/keys.txt", env!("CARGO_MANIFEST_DIR"))).unwrap();
         let hex = keys.lines().find_map(|l| l.strip_prefix(&format!("{name} "))).unwrap();
         let hex = &hex[hex.len() - 64..];
         let bytes: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap()).collect();
@@ -607,6 +625,16 @@ mod tests {
         let refused = read(&cwt("plain", URI, 1, &statuses), &anchors).unwrap_err();
         assert!(refused.to_string().contains("delegated"), "{refused}");
         assert!(read(x5c_jwt("plain", STATUS_LIST_JWT_TYP, &["plain"], &claims).as_bytes(), &anchors).is_err());
+        // Of an mdoc it may be, if its certificate says of nothing else that it is for that, and is by the same CA
+        let of_mdoc = |signer: &str, anchors: &[Certificate]| verify_mdoc_list(&cwt(signer, URI, 1, &statuses), URI, &credential.issuer_x5c, anchors, NOW);
+        for signer in ["issuer", "delegate", "plain"] {
+            assert_eq!(of_mdoc(signer, &anchors).unwrap().status(1).unwrap(), Status::Revoked, "{signer}");
+        }
+        assert!(of_mdoc("plain", &[pem("other-ca")]).is_err());
+        // A document signer's certificate says it is for documents
+        let (signer, ca) = ("../mdoc/mdl", [pem("../mdoc/ca")]);
+        let refused = verify_mdoc_list(&cwt(signer, URI, 1, &statuses), URI, &[pem("../mdoc/pid").to_base64()], &ca, NOW).unwrap_err();
+        assert!(refused.to_string().contains("delegated"), "{refused}");
         assert!(read(&cwt("delegate", URI, 1, &statuses), &[pem("other-ca")]).is_err());
         assert!(read(&cwt("delegate", "https://issuer.example/status/2", 1, &statuses), &anchors).is_err());
         let mut tampered = cwt("delegate", URI, 1, &statuses);

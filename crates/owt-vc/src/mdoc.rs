@@ -136,7 +136,9 @@ fn obj<const N: usize>(items: [(&str, C); N]) -> C {
 // Validate the encoded IssuerSignedItemBytes before using any element in a preview.
 fn verified_claims(issued: &C, mso: &C) -> Result<Map<String, Value>> {
     let mut claims = Map::new();
-    for (namespace, items) in map(get(issued, "nameSpaces")?)? {
+    // A document may be shown without any of its elements
+    let Ok(namespaces) = get(issued, "nameSpaces") else { return Ok(claims) };
+    for (namespace, items) in map(namespaces)? {
         let hashes = map(get(get(mso, "valueDigests")?, namespace.clone())?)?
             .iter()
             .map(|(id, digest)| Ok((uint(id)?, digest.as_bytes().ok_or_else(bad)?)))
@@ -480,7 +482,7 @@ impl VerifiedMdoc {
         let device = device_key(get(get(&mso, "deviceKeyInfo")?, "deviceKey")?)?;
         let claims = verified_claims(issued, &mso)?;
         let status = if let Ok(s) = get(&mso, "status") {
-            let l = get(s, "status_list")?;
+            let l = get(s, "status_list").map_err(|_| crate::error::Error::Unsupported("an mdoc with a status that isn't in a status list".into()))?;
             Some(StatusReference::Token {
                 uri: text(get(l, "uri")?)?.into(),
                 index: uint(get(l, "idx")?)?,
@@ -527,10 +529,9 @@ impl VerifiedMdoc {
                 spaces.push((ns.clone(), C::Array(selected)))
             }
         }
-        let issuer = obj([
-            ("nameSpaces", C::Map(spaces)),
-            ("issuerAuth", get(&issued, "issuerAuth")?.clone()),
-        ]);
+        let auth = ("issuerAuth", get(&issued, "issuerAuth")?.clone());
+        // ISO/IEC 18013-5 has it with something in it, or not at all
+        let issuer = if spaces.is_empty() { obj([auth]) } else { obj([("nameSpaces", C::Map(spaces)), auth]) };
         let transcript = Handover { client_id: client, nonce, response_uri: uri, encryption_key: encryption }.transcript();
         let empty = tagged(C::Map(vec![]));
         let alg = match key.alg() {
@@ -779,6 +780,19 @@ mod tests {
             let signed = encode(&C::Array(vec!["Signature1".into(), C::Bytes(protected.clone()), C::Bytes(vec![]), C::Bytes(encode(&authentication))]));
             holder.public().verify(alg, &signed, signature).unwrap();
         }
+    }
+
+    #[test]
+    fn a_document_can_be_shown_without_its_elements() {
+        let (holder, issue) = (holder_p256(), Issue::default());
+        let handover = Handover { client_id: "x509_san_dns:verifier.example", nonce: "n-0S6", response_uri: "https://verifier.example/post", encryption_key: None };
+        let doc = VerifiedMdoc::verify(&issue.to(&holder.public()), issue.doc_type, &holder.public(), &[cert("ca")], NOW).unwrap();
+        let response = doc.present(&holder, &[], handover.client_id, handover.nonce, handover.response_uri, None).unwrap();
+        let shown = DeviceResponse::parse(&response).unwrap();
+        assert!(get(get(&shown.document, "issuerSigned").unwrap(), "nameSpaces").is_err());
+        let (verified, device) = shown.verify(&handover, &[cert("ca")], NOW).unwrap();
+        assert!(verified.claims.is_empty());
+        assert_eq!(device, holder.public());
     }
 
     #[test]

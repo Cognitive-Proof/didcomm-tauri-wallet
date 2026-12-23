@@ -39,6 +39,7 @@ use crate::oid4vci::checked_url;
 pub const SCHEMES: &[&str] = &["openid4vp", "haip-vp", "eudi-openid4vp", "mdoc-openid4vp"];
 const DID_PREFIX: &str = "decentralized_identifier:";
 const REDIRECT_URI_PREFIX: &str = "redirect_uri:";
+const REQUEST_OBJECT_TYP: &str = "oauth-authz-req+jwt";
 const X509_SAN_DNS_PREFIX: &str = "x509_san_dns:";
 const X509_HASH_PREFIX: &str = "x509_hash:";
 const CLOCK_SKEW: u64 = 60;
@@ -187,6 +188,12 @@ impl Agent {
             Some(compact) => {
                 let jwt = Jwt::parse(compact).map_err(|e| problem(format!("the request object: {e}")))?;
                 let alg = jwt.header.get("alg").and_then(Value::as_str).unwrap_or("none");
+                // Else something the verifier signed for another purpose could pass for a request (OpenID4VP, 5). Unsigned
+                // ones tend to come without
+                let typ = jwt.header.get("typ").and_then(Value::as_str);
+                if typ != Some(REQUEST_OBJECT_TYP) && (alg != "none" || typ.is_some()) {
+                    return Err(problem(format!("the request object's typ is not {REQUEST_OBJECT_TYP}, but {}", typ.unwrap_or("missing"))));
+                }
                 let signer = if alg == "none" { None } else { Some(self.verify_request_object(&jwt, &outer_client_id)?) };
                 (jwt.claims, signer)
             }
@@ -218,7 +225,18 @@ impl Agent {
         if !matches!(response_mode.as_str(), "direct_post" | "direct_post.jwt") {
             return Err(problem(format!("response mode {response_mode}: this wallet answers by direct_post or direct_post.jwt only")));
         }
-        let response_uri = text("response_uri").ok_or_else(|| problem("the request has no response_uri"))?.to_string();
+        if params.contains_key("redirect_uri") {
+            return Err(problem(format!("the request has a redirect_uri, which {response_mode} does not go with")));
+        }
+        // What the user would agree to with it isn't something we know how to show, or to sign
+        if params.contains_key("transaction_data") {
+            return Err(problem("the request has transaction data to agree to, which this wallet can't show"));
+        }
+        // A verifier known by the address it is answered at need not say it twice (5.9.3)
+        let response_uri = text("response_uri")
+            .or_else(|| client_id.strip_prefix(REDIRECT_URI_PREFIX))
+            .ok_or_else(|| problem("the request has no response_uri"))?
+            .to_string();
         checked_url(&response_uri, "response URI")?;
         if params.contains_key("presentation_definition") && !params.contains_key("dcql_query") {
             return Err(problem("the request uses Presentation Exchange, which this wallet answers over DIDComm only; OpenID4VP needs DCQL"));
@@ -544,5 +562,57 @@ mod tests {
         assert!(is_request_link("https://wallet.example/authorize?client_id=x&request_uri=https%3A%2F%2Fv.example%2Fr"));
         assert!(!is_request_link("https://example.org/?oob=abc"));
         assert!(!is_request_link("openid-credential-offer://?credential_offer_uri=x"));
+    }
+
+    /// A request object by value, signed by a verifier known by its DID.
+    fn signed_request(typ: Option<&str>, more: Value) -> String {
+        let key = owt_didcomm::Ed25519KeyPair::generate();
+        let public = key.public();
+        let client_id = format!("decentralized_identifier:{}", owt_didcomm::did::key::did_key(&public));
+        let mut header = Map::from_iter([("kid".to_string(), json!(owt_didcomm::did::key::did_key_url(&public)))]);
+        header.extend(typ.map(|typ| ("typ".to_string(), json!(typ))));
+        let mut claims = json!({
+            "client_id": client_id, "response_type": "vp_token", "response_mode": "direct_post", "response_uri": "https://verifier.example/post", "nonce": "n-0S6",
+            "dcql_query": { "credentials": [{ "id": "id", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/id"] } }] },
+        });
+        claims.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let jwt = owt_didcomm::jws::sign_jwt_with(&header, &claims, &key.into()).unwrap();
+        let mut link = Url::parse("openid4vp://").unwrap();
+        link.query_pairs_mut().append_pair("client_id", &client_id).append_pair("request", &jwt);
+        link.to_string()
+    }
+
+    #[tokio::test]
+    async fn requests_we_must_not_answer_are_refused() {
+        let wallet = Agent::open(Default::default()).unwrap();
+        wallet.receive_openid_request(&signed_request(Some(REQUEST_OBJECT_TYP), json!({}))).await.unwrap();
+        let refused = [
+            (signed_request(None, json!({})), "missing"),
+            (signed_request(Some("JWT"), json!({})), "typ"),
+            (signed_request(Some(REQUEST_OBJECT_TYP), json!({ "transaction_data": ["eyJ0eXBlIjoicGF5bWVudCJ9"] })), "transaction data"),
+            (signed_request(Some(REQUEST_OBJECT_TYP), json!({ "redirect_uri": "https://verifier.example/back" })), "redirect_uri"),
+        ];
+        for (link, why) in refused {
+            let error = wallet.receive_openid_request(&link).await.unwrap_err().to_string();
+            assert!(error.contains(why), "{error}");
+        }
+        assert_eq!(wallet.openid_requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_verifier_named_by_its_address_need_not_repeat_it() {
+        let wallet = Agent::open(Default::default()).unwrap();
+        let mut link = Url::parse("openid4vp://").unwrap();
+        let query = json!({ "credentials": [{ "id": "id", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/id"] } }] });
+        link.query_pairs_mut()
+            .append_pair("client_id", "redirect_uri:https://verifier.example/post")
+            .append_pair("response_type", "vp_token")
+            .append_pair("response_mode", "direct_post")
+            .append_pair("nonce", "n-0S6")
+            .append_pair("dcql_query", &query.to_string());
+        let request = wallet.receive_openid_request(link.as_str()).await.unwrap();
+        assert_eq!((request.response_uri.as_str(), request.verifier.as_str()), ("https://verifier.example/post", "verifier.example"));
+        link.query_pairs_mut().append_pair("response_uri", "https://elsewhere.example/post");
+        assert!(wallet.receive_openid_request(link.as_str()).await.is_err());
     }
 }

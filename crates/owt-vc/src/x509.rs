@@ -184,6 +184,11 @@ impl Certificate {
             .unwrap_or_default()
     }
 
+    /// Whether it says what it is for (extended key usage), be it something we can't read.
+    pub fn has_extended_key_usage(&self) -> bool {
+        self.extension(EXTENDED_KEY_USAGE).is_some()
+    }
+
     /// Whether its key may make signatures (keyUsage digitalSignature, or no keyUsage at all).
     pub fn may_sign(&self) -> bool {
         match self.extension(KEY_USAGE) {

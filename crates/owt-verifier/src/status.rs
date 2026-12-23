@@ -133,13 +133,15 @@ impl Inner {
                 (status, status::bitstring_ttl(&list))
             }
             (Genuine::SdJwt(_) | Genuine::Mdoc(_), StatusReference::Token { index, .. }) => {
-                let (issuer, chain) = match credential {
-                    Genuine::SdJwt(vc) => (&vc.iss, &vc.issuer_x5c),
-                    Genuine::Mdoc(doc) => (&doc.issuer, &doc.issuer_x5c),
+                let list = match credential {
+                    Genuine::SdJwt(vc) => {
+                        let dids = Dids::fetch(agent, [vc.iss.clone()]).await;
+                        status::verify_list_for(&body, url, &vc.iss, &vc.issuer_x5c, &dids, anchors, now)
+                    }
+                    Genuine::Mdoc(doc) => status::verify_mdoc_list(&body, url, &doc.issuer_x5c, anchors, now),
                     Genuine::JsonLd(_) => unreachable!(),
                 };
-                let dids = Dids::fetch(agent, [issuer.clone()]).await;
-                let list = status::verify_list_for(&body, url, issuer, chain, &dids, anchors, now).map_err(invalid)?;
+                let list = list.map_err(invalid)?;
                 let status = list.status(*index).map_err(invalid)?;
                 (status, list.ttl.or(list.expires_at.map(|at| at.saturating_sub(now))))
             }

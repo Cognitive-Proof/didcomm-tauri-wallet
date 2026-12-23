@@ -327,7 +327,9 @@ async fn our_wallet_takes_credentials_over_openid4vci() {
 fn next_key(wallet: &Wallet, credential: &str) -> String {
     let document = wallet.agent.credential_document(credential).unwrap();
     let vc = SdJwt::parse(document.as_str().unwrap()).unwrap().verify_with(&LocalResolver, &[ca()], now_seconds()).unwrap();
-    vc.claims["cnf"]["kid"].as_str().unwrap().to_string()
+    // The key itself, as HAIP wants it, though the issuer takes a did:key too
+    assert!(vc.claims["cnf"]["jwk"].is_object(), "{}", vc.claims["cnf"]);
+    vc.claims["cnf"]["jwk"].to_string()
 }
 
 #[tokio::test]

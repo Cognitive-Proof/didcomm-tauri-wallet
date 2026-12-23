@@ -727,8 +727,8 @@ impl Agent {
         let offered = offer.credentials[index].clone();
         let methods = offer.binding_methods.get(index).map(Vec::as_slice).unwrap_or_default();
         let algs = offer.proof_algs.get(index).map(Vec::as_slice).unwrap_or_default();
-        // The proofs of possession: fresh keys (Ed25519 if the issuer takes it, else P-256), named by did:key when
-        // the issuer takes it, else as JWKs
+        // The proofs of possession: fresh keys (Ed25519 if the issuer takes it, else P-256), as JWKs when the issuer
+        // takes them, which verifiers expect in a credential (HAIP), else named by did:key
         let mdoc = offered.format == "mso_mdoc";
         // An mdoc's device key: P-256 (HAIP) if the issuer takes it, else Ed25519
         let alg = if mdoc {
@@ -736,7 +736,8 @@ impl Agent {
         } else {
             pick_alg(algs).unwrap_or("EdDSA")
         };
-        let by_did = !mdoc && (methods.is_empty() || methods.iter().any(|m| m == "did:key"));
+        let takes = |method: &str| methods.iter().any(|m| m == method);
+        let by_did = !mdoc && (methods.is_empty() || takes("did:key") && !takes("jwk"));
         let mut claims = json!({ "aud": offer.credential_issuer, "iat": now_seconds() });
         // The client the token was issued to; a pre-authorized code is anonymous, so it names none
         if offer.sign_in {
