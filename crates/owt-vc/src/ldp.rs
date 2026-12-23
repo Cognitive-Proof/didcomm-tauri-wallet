@@ -1,7 +1,7 @@
 //! Linked Data Proofs with Ed25519: `Ed25519Signature2018` (a detached JWS) and `Ed25519Signature2020`
 //! (a multibase `proofValue`), signed over
 //! `sha256(canonical proof options) ‖ sha256(canonical document)` as jsonld-signatures does. Also the Data Integrity
-//! cryptosuites that sign the same bytes: `eddsa-rdfc-2022` (Ed25519) and, to verify, `ecdsa-rdfc-2019` with P-256.
+//! cryptosuites that sign the same bytes: `eddsa-rdfc-2022` (Ed25519) and `ecdsa-rdfc-2019` with P-256.
 
 use owt_didcomm::did::{did_of, DidResolver};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode, base58_decode, base58_encode};
@@ -11,6 +11,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{invalid, malformed, Error, Result};
 use crate::jsonld::{canonize, DocumentLoader};
+use crate::signing::Unsigned;
 
 pub const ED25519_SIGNATURE_2018: &str = "Ed25519Signature2018";
 pub const ED25519_SIGNATURE_2020: &str = "Ed25519Signature2020";
@@ -94,14 +95,38 @@ fn verify_data(document: &Value, proof: &Map<String, Value>, loader: &dyn Docume
 
 /// Signs a document (any `proof` it has is replaced).
 pub fn sign(document: &Value, options: &ProofOptions, key: &Ed25519KeyPair, loader: &dyn DocumentLoader) -> Result<Value> {
-    if !supported_proof_type(&options.proof_type) {
+    if signing_alg(&options.proof_type) != Some("EdDSA") {
+        return Err(Error::Unsupported(format!("proof type {} with an Ed25519 key", options.proof_type)));
+    }
+    Ok(prepare(document, options, loader)?.sign(&key.clone().into()))
+}
+
+/// The algorithm of the keys that sign proofs of this type (or cryptosuite), if we sign those.
+pub fn signing_alg(proof_type: &str) -> Option<&'static str> {
+    match proof_type {
+        ED25519_SIGNATURE_2018 | ED25519_SIGNATURE_2020 | EDDSA_RDFC_2022 => Some("EdDSA"),
+        ECDSA_RDFC_2019 => Some("ES256"),
+        _ => None,
+    }
+}
+
+/// As [`sign`], for a key that may be elsewhere (see [`signing_alg`]). A proof type may also be a Data Integrity
+/// cryptosuite, [`EDDSA_RDFC_2022`] or [`ECDSA_RDFC_2019`]: then the document's own contexts must define the terms of the
+/// proof, as `https://www.w3.org/ns/credentials/v2` does.
+pub fn prepare(document: &Value, options: &ProofOptions, loader: &dyn DocumentLoader) -> Result<Unsigned<Value>> {
+    if signing_alg(&options.proof_type).is_none() {
         return Err(Error::Unsupported(format!("proof type {}", options.proof_type)));
     }
     let mut document = with_suite_context(document, &options.proof_type);
     let map = document.as_object_mut().ok_or_else(|| malformed("not a JSON-LD object"))?;
     map.remove("proof");
     let mut proof = Map::new();
-    proof.insert("type".into(), json!(options.proof_type));
+    if supported_proof_type(&options.proof_type) {
+        proof.insert("type".into(), json!(options.proof_type));
+    } else {
+        proof.insert("type".into(), json!(DATA_INTEGRITY_PROOF));
+        proof.insert("cryptosuite".into(), json!(options.proof_type));
+    }
     proof.insert("created".into(), json!(options.created));
     proof.insert("verificationMethod".into(), json!(options.verification_method));
     proof.insert("proofPurpose".into(), json!(options.proof_purpose));
@@ -112,17 +137,19 @@ pub fn sign(document: &Value, options: &ProofOptions, key: &Ed25519KeyPair, load
         proof.insert("domain".into(), json!(d));
     }
     let data = verify_data(&document, &proof, loader)?;
-    if options.proof_type == ED25519_SIGNATURE_2018 {
+    let mut signed = move |name: &str, value: String| {
+        proof.insert(name.into(), json!(value));
+        document["proof"] = Value::Object(std::mem::take(&mut proof));
+        document.take()
+    };
+    Ok(if options.proof_type == ED25519_SIGNATURE_2018 {
         let header = b64url_encode(JWS_HEADER);
         let mut input = format!("{header}.").into_bytes();
         input.extend_from_slice(&data);
-        let signature = key.sign(&input);
-        proof.insert("jws".into(), json!(format!("{header}..{}", b64url_encode(signature))));
+        Unsigned::new(input, move |signature| signed("jws", format!("{header}..{}", b64url_encode(signature))))
     } else {
-        proof.insert("proofValue".into(), json!(format!("z{}", base58_encode(key.sign(&data)))));
-    }
-    document["proof"] = Value::Object(proof);
-    Ok(document)
+        Unsigned::new(data, move |signature| signed("proofValue", format!("z{}", base58_encode(signature))))
+    })
 }
 
 /// Signs a document with a `DataIntegrityProof` of cryptosuite `eddsa-rdfc-2022`, for authentication over a
@@ -137,22 +164,15 @@ pub fn sign_eddsa_rdfc_2022(
     key: &Ed25519KeyPair,
     loader: &dyn DocumentLoader,
 ) -> Result<Value> {
-    let mut document = document.clone();
-    document.as_object_mut().ok_or_else(|| malformed("not a JSON-LD object"))?.remove("proof");
-    let proof = json!({
-        "type": DATA_INTEGRITY_PROOF,
-        "cryptosuite": EDDSA_RDFC_2022,
-        "created": created,
-        "verificationMethod": verification_method,
-        "proofPurpose": AUTHENTICATION,
-        "challenge": challenge,
-        "domain": domain,
-    });
-    let Value::Object(mut proof) = proof else { unreachable!() };
-    let signature = key.sign(&verify_data(&document, &proof, loader)?);
-    proof.insert("proofValue".into(), json!(format!("z{}", base58_encode(signature))));
-    document["proof"] = Value::Object(proof);
-    Ok(document)
+    let options = ProofOptions {
+        proof_type: EDDSA_RDFC_2022.into(),
+        verification_method: verification_method.into(),
+        proof_purpose: AUTHENTICATION.into(),
+        created: created.into(),
+        challenge: Some(challenge.into()),
+        domain: Some(domain.into()),
+    };
+    sign(document, &options, key, loader)
 }
 
 /// Verifies a document's proof: its signature, by a key of the DID that the verification method belongs to and

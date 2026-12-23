@@ -1,14 +1,16 @@
 //! W3C Verifiable Credentials in JSON-LD with Linked Data Proofs (`ldp_vc`), and presentations of them
-//! (`ldp_vp`).
+//! (`ldp_vp`). Also credentials secured as a JWT (`vc+jwt`, VC-JOSE-COSE).
 
-use owt_didcomm::did::{same_did, DidResolver};
+use owt_didcomm::did::{did_of, same_did, DidResolver};
+use owt_didcomm::jws::Jwt;
 use owt_didcomm::Ed25519KeyPair;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::error::{invalid, malformed, Error, Result};
 use crate::jsonld::DocumentLoader;
 use crate::ldp::{self, ProofOptions, VerifiedProof, ASSERTION_METHOD, AUTHENTICATION, ED25519_SIGNATURE_2018};
+use crate::signing::{self, Unsigned};
 use crate::time::{format_datetime, parse_datetime};
 
 pub const CREDENTIALS_V1_CONTEXT: &str = "https://www.w3.org/2018/credentials/v1";
@@ -74,6 +76,78 @@ pub fn verify_credential(
     loader: &dyn DocumentLoader,
     now: u64,
 ) -> Result<VerifiedLdCredential> {
+    let shape = check_shape(credential, now)?;
+    let proof = ldp::verify(credential, ASSERTION_METHOD, None, None, resolver, loader)?;
+    if !same_did(&proof.controller, &shape.issuer) {
+        return Err(invalid("credential is not signed by its issuer"));
+    }
+    Ok(shape.verified(credential, proof.proof_type, proof.verification_method))
+}
+
+/// The `typ` of a credential as a JWT, and what [`VerifiedLdCredential::proof_type`] says of one.
+pub const VC_JWT_TYP: &str = "vc+jwt";
+
+/// A credential as a JWT (VC-JOSE-COSE: a VC 2.0 credential is the claims as it is), to be signed by the key `kid`.
+pub fn prepare_jwt(credential: &Value, kid: &str, alg: &str) -> Result<Unsigned<String>> {
+    if first_context(credential) != Some(CREDENTIALS_V2_CONTEXT) {
+        return Err(malformed(format!("a {VC_JWT_TYP} credential is of VC 2.0: its first @context is {CREDENTIALS_V2_CONTEXT}")));
+    }
+    let header = json!({ "typ": VC_JWT_TYP, "cty": "vc", "kid": kid });
+    signing::jwt(header.as_object().unwrap_or(&Map::new()), credential, alg)
+}
+
+/// As [`verify_credential`], for one secured as a JWT ([`VC_JWT_TYP`]) by a key of the issuer's DID.
+pub fn verify_jwt_credential(compact: &str, resolver: &dyn DidResolver, now: u64) -> Result<VerifiedLdCredential> {
+    let jwt = Jwt::parse(compact)?;
+    let typ = jwt.header.get("typ").and_then(Value::as_str);
+    if typ != Some(VC_JWT_TYP) && typ != Some("application/vc+jwt") {
+        return Err(invalid(format!("credential typ {typ:?}, expected '{VC_JWT_TYP}'")));
+    }
+    let credential = Value::Object(jwt.claims.clone());
+    if first_context(&credential) != Some(CREDENTIALS_V2_CONTEXT) {
+        return Err(malformed(format!("a {VC_JWT_TYP} credential is of VC 2.0")));
+    }
+    let shape = check_shape(&credential, now)?;
+    let kid = jwt.kid().ok_or_else(|| invalid("no 'kid' in the header"))?;
+    let kid = if kid.starts_with('#') { format!("{}{kid}", shape.issuer) } else { kid.to_string() };
+    if !same_did(did_of(&kid), &shape.issuer) || jwt.claim("iss").is_some_and(|iss| !same_did(iss, &shape.issuer)) {
+        return Err(invalid("credential is not signed by its issuer"));
+    }
+    let doc = resolver.resolve(&shape.issuer)?;
+    let key = doc.assertion_key(&kid).ok_or_else(|| invalid(format!("{kid} is not a key the issuer signs credentials with")))?;
+    jwt.verify(&key.key)?;
+    let time = |name: &str| jwt.claims.get(name).and_then(Value::as_i64);
+    if time("exp").is_some_and(|exp| exp < now as i64 - SKEW) || time("nbf").is_some_and(|nbf| nbf > now as i64 + SKEW) {
+        return Err(invalid("credential is outside the validity period of its JWT"));
+    }
+    Ok(shape.verified(&credential, VC_JWT_TYP.into(), kid))
+}
+
+/// What a credential says of itself, before any signature is checked.
+struct Shape {
+    issuer: String,
+    types: Vec<String>,
+    issued: Option<String>,
+    expires: Option<String>,
+}
+
+impl Shape {
+    fn verified(self, credential: &Value, proof_type: String, verification_method: String) -> VerifiedLdCredential {
+        VerifiedLdCredential {
+            credential: credential.clone(),
+            issuer: self.issuer,
+            types: self.types,
+            subject_ids: subject_ids(credential),
+            proof_type,
+            verification_method,
+            issued: self.issued,
+            expires: self.expires,
+        }
+    }
+}
+
+/// A credential's shape, and its validity period at `now` (seconds).
+fn check_shape(credential: &Value, now: u64) -> Result<Shape> {
     let version = match first_context(credential) {
         Some(CREDENTIALS_V1_CONTEXT) => 1,
         Some(CREDENTIALS_V2_CONTEXT) => 2,
@@ -106,41 +180,31 @@ pub fn verify_credential(
             return Err(invalid("credential has expired"));
         }
     }
-    let proof = ldp::verify(credential, ASSERTION_METHOD, None, None, resolver, loader)?;
-    if !same_did(&proof.controller, &issuer) {
-        return Err(invalid("credential is not signed by its issuer"));
-    }
-    Ok(VerifiedLdCredential {
-        credential: credential.clone(),
-        issuer,
-        types,
-        subject_ids: subject_ids(credential),
-        proof_type: proof.proof_type,
-        verification_method: proof.verification_method,
-        issued,
-        expires,
-    })
+    Ok(Shape { issuer, types, issued, expires })
 }
 
 /// An unsigned presentation of `credentials` by `holder`, with a Presentation Exchange submission embedded if
-/// given (as Credo expects).
+/// given (as Credo expects). With a VC 2.0 credential in it, it is one of VC 2.0: that context lets credentials of either
+/// version in.
 pub fn presentation(credentials: Vec<Value>, holder: &str, submission: Option<Value>) -> Value {
+    let v2 = credentials.iter().any(|c| first_context(c) == Some(CREDENTIALS_V2_CONTEXT));
+    let context = if v2 { CREDENTIALS_V2_CONTEXT } else { CREDENTIALS_V1_CONTEXT };
     let mut vp = json!({
-        "@context": [CREDENTIALS_V1_CONTEXT],
+        "@context": [context],
         "type": ["VerifiablePresentation"],
         "holder": holder,
         "verifiableCredential": credentials,
     });
     if let Some(submission) = submission {
-        vp["@context"] = json!([CREDENTIALS_V1_CONTEXT, SUBMISSION_CONTEXT]);
+        vp["@context"] = json!([context, SUBMISSION_CONTEXT]);
         vp["type"] = json!(["VerifiablePresentation", "PresentationSubmission"]);
         vp["presentation_submission"] = submission;
     }
     vp
 }
 
-/// Signs a presentation for authentication with `Ed25519Signature2018`, bound to the verifier's challenge (and
-/// domain).
+/// Signs a presentation for authentication, bound to the verifier's challenge (and domain): with `Ed25519Signature2018`,
+/// or one of VC 2.0, whose context doesn't know that, with the `eddsa-rdfc-2022` cryptosuite.
 pub fn sign_presentation(
     presentation: &Value,
     verification_method: &str,
@@ -150,8 +214,9 @@ pub fn sign_presentation(
     now: u64,
     loader: &dyn DocumentLoader,
 ) -> Result<Value> {
+    let v2 = first_context(presentation) == Some(CREDENTIALS_V2_CONTEXT);
     let options = ProofOptions {
-        proof_type: ED25519_SIGNATURE_2018.into(),
+        proof_type: if v2 { ldp::EDDSA_RDFC_2022 } else { ED25519_SIGNATURE_2018 }.into(),
         verification_method: verification_method.into(),
         proof_purpose: AUTHENTICATION.into(),
         created: format_datetime(now as i64),
@@ -262,6 +327,28 @@ mod tests {
         let (proof, creds) = verify_presentation(&signed, "nonce", Some("verifier"), &LocalResolver, &loader, NOW).unwrap();
         assert_eq!(proof.controller, holder_did);
         assert_eq!(creds.len(), 1);
+        assert!(verify_presentation(&signed, "other", Some("verifier"), &LocalResolver, &loader, NOW).is_err());
+
+        // With a VC 2.0 credential beside it
+        let v2 = json!({
+            "@context": [CREDENTIALS_V2_CONTEXT, { "@vocab": "https://example.org/vocab#" }],
+            "type": ["VerifiableCredential"],
+            "issuer": did_key(&issuer.public()),
+            "credentialSubject": { "id": holder_did, "level": 3 },
+        });
+        let options = ProofOptions {
+            proof_type: ED25519_SIGNATURE_2020.into(),
+            verification_method: did_key_url(&issuer.public()),
+            proof_purpose: ASSERTION_METHOD.into(),
+            created: format_datetime(NOW as i64),
+            challenge: None,
+            domain: None,
+        };
+        let v2 = ldp::sign(&v2, &options, &issuer, &loader).unwrap();
+        let submission = json!({"id": "s", "definition_id": "d", "descriptor_map": [{"id": "i", "format": "ldp_vc", "path": "$.verifiableCredential[1]"}]});
+        let vp = presentation(vec![vc.clone(), v2], &holder_did, Some(submission));
+        let signed = sign_presentation(&vp, &did_key_url(&holder.public()), &holder, "nonce", Some("verifier"), NOW, &loader).unwrap();
+        assert_eq!(verify_presentation(&signed, "nonce", Some("verifier"), &LocalResolver, &loader, NOW).unwrap().1.len(), 2);
         assert!(verify_presentation(&signed, "other", Some("verifier"), &LocalResolver, &loader, NOW).is_err());
 
         // Someone else presenting the holder's credential.

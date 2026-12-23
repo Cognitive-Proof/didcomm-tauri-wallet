@@ -362,7 +362,7 @@ fn read_msb_first(bits: &[u8], index: u64, size: u32) -> Result<u8> {
     Ok(value)
 }
 
-fn inflate(reader: impl Read) -> Result<Vec<u8>> {
+pub(crate) fn inflate(reader: impl Read) -> Result<Vec<u8>> {
     let mut out = Vec::new();
     reader.take(MAX_LIST_BYTES + 1).read_to_end(&mut out).map_err(|e| malformed(format!("the status list doesn't decompress: {e}")))?;
     if out.len() as u64 > MAX_LIST_BYTES {

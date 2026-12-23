@@ -1,7 +1,8 @@
-//! ES256 holder profile for ISO mdoc over OpenID4VC.
+//! ISO mdocs over OpenID4VC: verifying, presenting, and issuing them ([`prepare`]).
 use crate::{
     error::{invalid, malformed, Result},
     path::{ClaimPath, PathElement::Key},
+    signing::Unsigned,
     status::{cose::Sign1, StatusReference},
     x509::{verify_chain, Certificate},
 };
@@ -164,6 +165,147 @@ fn verified_claims(issued: &C, mso: &C) -> Result<Map<String, Value>> {
         claims.insert(text(namespace)?.into(), Value::Object(fields));
     }
     Ok(claims)
+}
+
+/// A device key as a COSE_Key.
+fn cose_key(key: &PublicKey) -> Result<C> {
+    let int = |i: i64| C::from(i);
+    Ok(match key {
+        PublicKey::P256(compressed) => {
+            use p256::elliptic_curve::sec1::ToEncodedPoint;
+            let point = p256::PublicKey::from_sec1_bytes(compressed).map_err(|_| invalid("not a P-256 key"))?.to_encoded_point(false);
+            let (x, y) = (point.x().ok_or_else(bad)?, point.y().ok_or_else(bad)?);
+            C::Map(vec![(int(1), int(2)), (int(-1), int(1)), (int(-2), C::Bytes(x.to_vec())), (int(-3), C::Bytes(y.to_vec()))])
+        }
+        PublicKey::Ed25519(x) => C::Map(vec![(int(1), int(1)), (int(-1), int(6)), (int(-2), C::Bytes(x.to_vec()))]),
+        other => return Err(crate::error::Error::Unsupported(format!("a {} device key", other.crv()))),
+    })
+}
+
+fn tdate(s: &str) -> C {
+    C::Tag(0, Box::new(s.into()))
+}
+
+/// How the elements of a document that JSON has no type for are written: by name, at any depth.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ElementTypes {
+    /// Dates (`2001-02-03`), as `full-date`.
+    pub full_dates: Vec<String>,
+    /// Bytes, given in base64url.
+    pub byte_strings: Vec<String>,
+}
+
+impl Default for ElementTypes {
+    /// Those of the mobile driving licence and of the EU's person identification data.
+    fn default() -> Self {
+        let names = |names: &[&str]| names.iter().map(|n| n.to_string()).collect();
+        Self {
+            full_dates: names(&["birth_date", "issue_date", "expiry_date", "issuance_date", "portrait_capture_date"]),
+            byte_strings: names(&["portrait", "signature_usual_mark"]),
+        }
+    }
+}
+
+impl ElementTypes {
+    fn element(&self, name: &str, value: &Value) -> Result<C> {
+        let wrong = |what: &str| invalid(format!("{name} is not {what}"));
+        Ok(match value {
+            Value::String(date) if self.full_dates.iter().any(|n| n == name) => {
+                crate::time::parse_datetime(&format!("{date}T00:00:00Z")).filter(|_| date.len() == 10).ok_or_else(|| wrong("a date"))?;
+                C::Tag(1004, Box::new(date.as_str().into()))
+            }
+            Value::String(bytes) if self.byte_strings.iter().any(|n| n == name) => C::Bytes(b64url_decode(bytes).map_err(|_| wrong("in base64url"))?),
+            Value::String(text) => text.as_str().into(),
+            Value::Bool(value) => C::Bool(*value),
+            Value::Number(number) => number.as_i64().ok_or_else(|| wrong("a whole number"))?.into(),
+            Value::Array(items) => C::Array(items.iter().map(|item| self.element(name, item)).collect::<Result<_>>()?),
+            Value::Object(fields) => C::Map(fields.iter().map(|(k, v)| Ok((k.as_str().into(), self.element(k, v)?))).collect::<Result<_>>()?),
+            Value::Null => return Err(wrong("given")),
+        })
+    }
+}
+
+/// A document to issue.
+#[derive(Clone, Copy, Debug)]
+pub struct Document<'a> {
+    pub doc_type: &'a str,
+    /// Elements by namespace and name.
+    pub claims: &'a Map<String, Value>,
+    pub types: &'a ElementTypes,
+    /// The holder's key: P-256 or Ed25519.
+    pub device: &'a PublicKey,
+    pub valid_from: u64,
+    pub valid_until: u64,
+    /// The URI of a Token Status List, and the document's index in it.
+    pub status: Option<(&'a str, u32)>,
+}
+
+/// The document (IssuerSigned, in base64url), to be signed with `alg` by the document signer whose certificate `chain`
+/// begins with.
+pub fn prepare(document: &Document<'_>, chain: &[Certificate], alg: &str) -> Result<Unsigned<String>> {
+    use rand_core::RngCore;
+    let mut namespaces = vec![];
+    let mut digests = vec![];
+    for (namespace, elements) in document.claims {
+        let elements = elements.as_object().filter(|e| !e.is_empty()).ok_or_else(|| invalid(format!("the namespace {namespace} has no elements")))?;
+        // In no telling order: what is not disclosed keeps its digest, and that its id
+        let mut ids: Vec<u64> = (0..elements.len() as u64).collect();
+        for i in (1..ids.len()).rev() {
+            ids.swap(i, (rand_core::OsRng.next_u64() % (i as u64 + 1)) as usize);
+        }
+        let mut items = vec![];
+        let mut hashes = vec![];
+        for ((name, value), id) in elements.iter().zip(ids) {
+            let mut random = vec![0; 32];
+            rand_core::OsRng.fill_bytes(&mut random);
+            let item = tagged(obj([
+                ("digestID", id.into()),
+                ("random", C::Bytes(random)),
+                ("elementIdentifier", name.as_str().into()),
+                ("elementValue", document.types.element(name, value)?),
+            ]));
+            hashes.push((id, C::Bytes(Sha256::digest(encode(&item)).to_vec())));
+            items.push(item);
+        }
+        hashes.sort_by_key(|(id, _)| *id);
+        digests.push((namespace.as_str().into(), C::Map(hashes.into_iter().map(|(id, hash)| (id.into(), hash)).collect())));
+        namespaces.push((namespace.as_str().into(), C::Array(items)));
+    }
+    if namespaces.is_empty() {
+        return Err(invalid("a document without elements"));
+    }
+    let time = |seconds: u64| tdate(&crate::time::format_datetime(seconds as i64));
+    let mut mso = vec![
+        ("version".into(), "1.0".into()),
+        ("digestAlgorithm".into(), "SHA-256".into()),
+        ("valueDigests".into(), C::Map(digests)),
+        ("deviceKeyInfo".into(), obj([("deviceKey", cose_key(document.device)?)])),
+        ("docType".into(), document.doc_type.into()),
+        (
+            "validityInfo".into(),
+            obj([("signed", time(document.valid_from)), ("validFrom", time(document.valid_from)), ("validUntil", time(document.valid_until))]),
+        ),
+    ];
+    if let Some((uri, index)) = document.status {
+        mso.push(("status".into(), obj([("status_list", obj([("idx", index.into()), ("uri", uri.into())]))])));
+    }
+    let payload = encode(&tagged(C::Map(mso)));
+    let alg: i64 = match alg {
+        "ES256" => -7,
+        "EdDSA" => -8,
+        other => return Err(crate::error::Error::Unsupported(format!("an mdoc signed with {other}"))),
+    };
+    let protected = encode(&C::Map(vec![(1.into(), alg.into())]));
+    let x5chain = match chain {
+        [] => return Err(invalid("a document signer without a certificate")),
+        [one] => C::Bytes(one.der().to_vec()),
+        many => C::Array(many.iter().map(|c| C::Bytes(c.der().to_vec())).collect()),
+    };
+    let to_sign = encode(&C::Array(vec!["Signature1".into(), C::Bytes(protected.clone()), C::Bytes(vec![]), C::Bytes(payload.clone())]));
+    Ok(Unsigned::new(to_sign, move |signature| {
+        let auth = C::Array(vec![C::Bytes(protected), C::Map(vec![(33.into(), x5chain)]), C::Bytes(payload), C::Bytes(signature.to_vec())]);
+        b64url_encode(encode(&obj([("nameSpaces", C::Map(namespaces)), ("issuerAuth", auth)])))
+    }))
 }
 
 /// What a device's signature is bound to over OpenID4VP: the verifier's client id, nonce and response URI, and the key
@@ -466,22 +608,6 @@ mod tests {
             }
         }
     }
-    fn cose_key(key: &PublicKey) -> C {
-        let int = |i: i64| C::from(i);
-        match key {
-            PublicKey::P256(compressed) => {
-                use p256::elliptic_curve::sec1::ToEncodedPoint;
-                let point = p256::PublicKey::from_sec1_bytes(compressed).unwrap().to_encoded_point(false);
-                C::Map(vec![(int(1), int(2)), (int(-1), int(1)), (int(-2), C::Bytes(point.x().unwrap().to_vec())), (int(-3), C::Bytes(point.y().unwrap().to_vec()))])
-            }
-            PublicKey::Ed25519(x) => C::Map(vec![(int(1), int(1)), (int(-1), int(6)), (int(-2), C::Bytes(x.to_vec()))]),
-            _ => unreachable!(),
-        }
-    }
-    fn tdate(s: &str) -> C {
-        C::Tag(0, Box::new(s.into()))
-    }
-
     struct Issue<'a> {
         signer: &'a str,
         chain: &'a [&'a str],
@@ -509,7 +635,7 @@ mod tests {
                 ("version", "1.0".into()),
                 ("digestAlgorithm", "SHA-256".into()),
                 ("valueDigests", obj([(NS, C::Map(digests))])),
-                ("deviceKeyInfo", obj([("deviceKey", cose_key(device))])),
+                ("deviceKeyInfo", obj([("deviceKey", cose_key(device).unwrap())])),
                 ("docType", self.doc_type.into()),
                 ("validityInfo", obj([("signed", tdate("2026-12-31T00:00:00Z")), ("validFrom", tdate("2026-12-31T00:00:00Z")), ("validUntil", tdate(self.until))])),
             ]);
@@ -533,6 +659,43 @@ mod tests {
 
     fn holder_p256() -> SigningKey {
         owt_didcomm::P256KeyPair::generate().into()
+    }
+
+    #[test]
+    fn issues_what_verifies() {
+        let holder = holder_p256();
+        let claims = json!({ (NS): {
+            "given_name": "Ann", "birth_date": "1990-02-03", "portrait": "AQID", "age_over_18": true, "height": 170,
+            "driving_privileges": [{ "vehicle_category_code": "B", "issue_date": "2020-01-01" }],
+        } });
+        let claims = claims.as_object().unwrap();
+        let types = ElementTypes::default();
+        let device = holder.public();
+        let document = Document {
+            doc_type: MDL_DOCTYPE,
+            claims,
+            types: &types,
+            device: &device,
+            valid_from: NOW - 10,
+            valid_until: NOW + 1000,
+            status: Some(("https://status.example/1", 77)),
+        };
+        let unsigned = prepare(&document, &[cert("mdl")], "ES256").unwrap();
+        let (_, signature) = issuer_sign("mdl", unsigned.bytes());
+        let doc = unsigned.finish(&signature);
+        let verified = VerifiedMdoc::verify(&doc, MDL_DOCTYPE, &device, &[cert("ca")], NOW).unwrap();
+        assert_eq!(&verified.claims, claims);
+        assert_eq!(verified.status, Some(StatusReference::Token { uri: "https://status.example/1".into(), index: 77 }));
+        assert_eq!((verified.valid_from, verified.valid_until), (NOW - 10, NOW + 1000));
+        // As CBOR says it: a full-date, and bytes
+        let raw = b64url_decode(&doc).unwrap();
+        let has = |bytes: &[u8]| raw.windows(bytes.len()).any(|w| w == bytes);
+        assert!(has(b"\xd9\x03\xec\x6a1990-02-03") && has(b"\xd9\x03\xec\x6a2020-01-01") && has(b"\x43\x01\x02\x03"));
+
+        for wrong in [json!({ (NS): { "birth_date": "Tuesday" } }), json!({ (NS): { "height": 1.5 } }), json!({ (NS): {} }), json!({})] {
+            assert!(prepare(&Document { claims: wrong.as_object().unwrap(), ..document }, &[cert("mdl")], "ES256").is_err(), "{wrong}");
+        }
+        assert!(prepare(&document, &[], "ES256").is_err());
     }
 
     #[test]
