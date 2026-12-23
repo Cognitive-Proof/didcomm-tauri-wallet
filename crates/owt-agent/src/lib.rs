@@ -1,39 +1,29 @@
-//! A DIDComm v2 wallet agent in pure Rust.
+//! A DIDComm v2 agent framework in pure Rust, for wallets (see `owt-holder`) and for services.
 //!
-//! - Connections over out-of-band 2.0 (as invitee and as inviter), with did:peer:4 per connection
-//! - Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports
-//! - DID rotation of the peer (`from_prior`), forward wrapping for a peer's mediator
-//! - A mediator: Coordinate Mediation 2.0, Message Pickup 4.0 (polling and live delivery), sending to DIDs
-//!   whose endpoint is a mediator's routing DID
-//! - Credentials as holder: Issue Credential 2.0 with SD-JWT VC, Present Proof 2.0 with DCQL (see `owt-vc`)
-//! - HTTP and WebSocket transports (inbound HTTP for an agent with an endpoint)
+//! - Connections over out-of-band 2.0 (as invitee and as inviter), with a did:peer:4 or did:peer:2 per connection
+//! - Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports; others plug in as a [`Protocol`]
+//! - DID rotation (`from_prior`), forward wrapping for a peer's mediator
+//! - HTTP and WebSocket transports, both ways, with `return_route`; a service mounts [`Agent::router`]
+//! - Peers with a did:web
+//! - Records in any [`Storage`], and [`Hooks`] for what depends on where the agent runs
 //!
-//! No AnonCreds. Built to sit behind a Tauri app: [`Agent`] is `Clone + Send + Sync`, events are a broadcast
-//! channel, errors serialize as strings.
+//! [`Agent`] is `Clone + Send + Sync`, events are a broadcast channel, errors serialize as strings.
 
 pub mod agent;
-pub mod backup;
-pub mod oid4vci;
-pub mod oid4vp;
-pub mod credentials;
+mod dids;
 pub mod error;
-pub mod ld;
-pub mod mediation;
+pub mod hooks;
+pub mod protocol;
 pub mod protocols;
-pub mod status;
-pub mod store;
+pub mod records;
+pub mod storage;
 pub mod transport;
-pub mod vault;
+pub mod web;
 
-pub use backup::{BackupStatus, RecoveryKey};
-pub use oid4vci::{OpenIdOffer, OpenIdOfferState};
-pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
-pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};
+pub use agent::{Agent, AgentConfig, AgentEvent, Channel, OutOfBandInvitation};
 pub use error::{AgentError, Result};
-pub use mediation::Migration;
-pub use vault::{KeyStore, MemoryKeyStore, OsKeychain, SlotKind, Unlock};
-pub use credentials::{CredentialSummary, SharedCredential};
-pub use store::{
-    BasicMessageRecord, Connection, ConnectionRole, ConnectionState, CredentialExchange, CredentialExchangeState, CredentialFormat,
-    Invitation, Mediation, ProofExchange, ProofExchangeState, ProofFormat, StoredCredential,
-};
+pub use hooks::Hooks;
+pub use protocol::{Inbound, Outcome, Protocol};
+pub use records::{BasicMessageRecord, Connection, ConnectionRole, ConnectionState, Invitation, OwnDid, PeerMethod};
+pub use storage::{MemoryStorage, Storage};
+pub use web::Hosts;

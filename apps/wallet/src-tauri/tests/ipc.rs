@@ -401,3 +401,136 @@ fn credential_status() {
     assert_eq!(ok(&w, "check_credential_statuses", json!({})), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A CAWG signing certificate from a running ca-example-cawg (OWT_CAWG_CA, e.g. http://localhost:4011), as the
+/// window gets one: the CA's invitation opened as a link, the emailed code, and the certificate kept after reopening.
+#[test]
+fn signing_certificate_from_a_cawg_ca() {
+    let Ok(ca) = std::env::var("OWT_CAWG_CA") else {
+        eprintln!("SKIPPED: set OWT_CAWG_CA to a running ca-example-cawg");
+        return;
+    };
+    let ca = ca.trim_end_matches('/').to_string();
+    let http = reqwest::blocking::Client::new();
+    let invitation = || http.post(format!("{ca}/api/invitations")).send().unwrap().json::<Value>().unwrap()["url"].as_str().unwrap().to_string();
+    let dir = std::env::temp_dir().join(format!("owt-app-cawg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let email = format!("app-{}@example.com", std::process::id());
+    let id = {
+        let (_app, w) = app(&dir.join("wallet.owt"));
+        ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
+        let link = invitation();
+        let opened = ok(&w, "open_link", json!({ "link": link }));
+        assert_eq!(opened["kind"], "enrollment");
+        assert!(invoke(&w, "accept_invitation", json!({ "invitation": link })).unwrap_err().contains("enrollment"));
+        let refused = invoke(&w, "enroll_certificate", json!({ "invitation": link, "email": email, "renews": null })).unwrap_err();
+        assert!(refused.contains("Trusted certificates"), "{refused}");
+
+        let root = http.get(format!("{ca}/ca.pem")).send().unwrap().text().unwrap();
+        let trusted = ok(&w, "trust_certificate", json!({ "certificate": root, "path": null, "uses": ["signing"] }));
+        assert_eq!(trusted["uses"], json!(["signing"]));
+        let e = ok(&w, "enroll_certificate", json!({ "invitation": link, "email": email, "renews": null }));
+        let id = e["id"].as_str().unwrap().to_string();
+        poll("the code request", || (ok(&w, "enrollments", json!({}))[0]["state"] == "code-needed").then_some(()));
+        let code = poll("the emailed code", || {
+            let outbox: Vec<Value> = http.get(format!("{ca}/api/outbox")).send().unwrap().json().unwrap();
+            outbox.iter().filter(|m| m["to"] == email.as_str()).find_map(|m| {
+                m["body"].as_str()?.replace(&email, "").split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6).map(str::to_string)
+            })
+        });
+        ok(&w, "submit_enrollment_code", json!({ "id": id, "code": code }));
+        let issued = poll("the certificate", || {
+            let e = ok(&w, "enrollments", json!({}))[0].clone();
+            assert_ne!(e["state"], "failed", "{e}");
+            (e["state"] == "issued").then_some(e)
+        });
+        assert_eq!(issued["certificate"]["email"], email.as_str());
+        assert!(!issued.to_string().contains("secret"));
+        id
+    };
+    let (_app, w) = app(&dir.join("wallet.owt"));
+    ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
+    let kept = ok(&w, "enrollments", json!({}));
+    assert_eq!(kept[0]["id"], id.as_str());
+    assert_eq!(kept[0]["state"], "issued");
+
+    // With did-com-o-tron running (and the CA issuing under its CAWG root), sign a content credential with it
+    if let Ok(requester) = std::env::var("OWT_SIGNOFF_REQUESTER") {
+        let requester = requester.trim_end_matches('/');
+        let asset = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../../did-com-o-tron/fixtures/sample.jpg")).unwrap();
+        let boundary = "owt-app-boundary";
+        let mut body = format!("--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n").into_bytes();
+        body.extend(asset);
+        body.extend(format!("\r\n--{boundary}--\r\n").into_bytes());
+        let upload: Value = http
+            .post(format!("{requester}/api/sessions"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send()
+            .unwrap()
+            .json()
+            .unwrap();
+        let session = upload["session_id"].as_str().unwrap();
+        let asked: Value = http.post(format!("{requester}/api/sessions/{session}/signoff")).json(&json!({})).send().unwrap().json().unwrap();
+        let link = asked["invitation_url"].as_str().unwrap();
+        assert!(invoke(&w, "accept_invitation", json!({ "invitation": link })).unwrap_err().contains("sign-off"));
+        let opened = ok(&w, "open_link", json!({ "link": link }));
+        assert_eq!(opened["kind"], "signoff");
+        let signoff = opened["signoff"]["id"].as_str().unwrap().to_string();
+        poll("the sign-off request", || (ok(&w, "signoffs", json!({}))[0]["state"] == "request-received").then_some(()));
+        ok(&w, "approve_signoff", json!({ "id": signoff, "enrollment": null }));
+        poll("the signed manifest", || {
+            let s = ok(&w, "signoffs", json!({}))[0].clone();
+            assert!(s["state"] != "failed" && s["state"] != "unconfirmed", "{s}");
+            (s["state"] == "signed").then_some(())
+        });
+        let view: Value = http.get(format!("{requester}/api/sessions/{session}")).send().unwrap().json().unwrap();
+        assert_eq!(view["signoff"]["status"], "signed", "{view}");
+    }
+
+    let revoked = ok(&w, "revoke_certificate", json!({ "id": id, "invitation": invitation(), "reason": null }));
+    assert_eq!(revoked["certificate"]["revoked"], "keyCompromise");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Trust registries (TRQP) from the window: a framework found from its did:web authority, a direct query, removal.
+#[test]
+fn trust_registries() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../interop/trqp");
+    if !dir.join("node_modules/@cognitiveproof/cawg-trqp").exists() {
+        assert_ne!(std::env::var("OWT_REQUIRE_INTEROP").as_deref(), Ok("1"), "interop/trqp is not installed: run npm install there");
+        eprintln!("SKIPPED: run `npm install` in interop/trqp");
+        return;
+    }
+    /// Stops the registry however the test ends.
+    struct Stop(std::process::Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut registry = Stop(std::process::Command::new("node").arg("registry.mjs").current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(registry.0.stdout.take().unwrap()), &mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let (url, authority) = (ready["url"].as_str().unwrap(), ready["authority"].as_str().unwrap());
+
+    let dir = std::env::temp_dir().join(format!("owt-app-trqp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, w) = app(&dir.join("wallet.owt"));
+    ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
+    let added = ok(&w, "add_trust_framework", json!({ "authorityId": authority, "endpoint": null, "label": "Guild" }));
+    assert_eq!(added["endpoint"], url);
+    assert_eq!(ok(&w, "trust_frameworks", json!({}))[0]["label"], "Guild");
+    let query = json!({ "entity_id": "did:web:peer.example", "authority_id": authority, "action": "govern", "resource": "consent" });
+    let answer = ok(&w, "trqp_query", json!({ "kind": "recognition", "query": query, "endpoint": null }));
+    assert_eq!(answer["yes"], true);
+    assert_eq!(ok(&w, "check_credential_issuers", json!({})), 0);
+    ok(&w, "remove_trust_framework", json!({ "authorityId": authority }));
+    assert_eq!(ok(&w, "trust_frameworks", json!({})), json!([]));
+    drop(registry);
+    let _ = std::fs::remove_dir_all(&dir);
+}

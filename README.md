@@ -10,15 +10,16 @@ It is tested for interop against [Credo](https://github.com/openwallet-foundatio
 
 | Path | What |
 | --- | --- |
-| `crates/owt-didcomm` | DIDComm v2 without I/O: messages, JWE authcrypt (`ECDH-1PU+A256KW`, `A256CBC-HS512`) and anoncrypt (`ECDH-ES+A256KW`; `A256CBC-HS512`, `A256GCM`, `XC20P`), JWS (EdDSA), forward wrapping, `from_prior`, did:peer:4, did:peer:2, did:key; also the compact `ECDH-ES` JWE to a P-256 key (`A128GCM`, `A256GCM`) that OpenID4VP responses use |
+| `crates/owt-didcomm` | DIDComm v2 without I/O: messages, JWE authcrypt (`ECDH-1PU+A256KW`, `A256CBC-HS512`) and anoncrypt (`ECDH-ES+A256KW`; `A256CBC-HS512`, `A256GCM`, `XC20P`), JWS (EdDSA), forward wrapping and routing, `from_prior`, did:peer:4, did:peer:2, did:key; also the compact `ECDH-ES` JWE to a P-256 key (`A128GCM`, `A256GCM`) that OpenID4VP responses use |
 | `crates/owt-vc` | Credentials without I/O: SD-JWT VC (`dc+sd-jwt`) verification, selective presentation with a Key Binding JWT, DCQL matching; W3C JSON-LD credentials with Linked Data Proofs (Ed25519Signature2018/2020 over our own JSON-LD expansion and RDFC-1.0 canonicalization, in safe mode, with Credo's bundled contexts), signed presentations, DIF Presentation Exchange matching |
-| `crates/owt-agent` | The agent: wallet store (encrypted at rest, key in the OS keychain or behind a passphrase), connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP transport, events; OpenID4VCI and OpenID4VP as wallet. Also the `owt` CLI |
+| `crates/owt-agent` | The agent framework, for wallets and services: connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP and WebSocket transports both ways, peers with a did:web, events. A service mounts `Agent::router` in its own server (did-com-o-tron and ca-example-cawg do). Other protocols register as a `Protocol`, records go to any `Storage`, and `Hooks` cover how an agent is reached |
+| `crates/owt-holder` | The wallet agent on that framework: the wallet file (encrypted at rest, key in the OS keychain or behind a passphrase) and its backups, using a mediator, holding and presenting credentials over DIDComm, OpenID4VCI and OpenID4VP, CAWG enrollment and sign-off. Also the `owt` CLI |
 | `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers and proof requests (DIDComm and OpenID4VC links), credentials, backups, wallet-file security |
 | `interop/credo` | A Credo peer (also an issuer, verifier or mediator, over DIDComm and OpenID4VC) with a JSON control API that the interop tests drive |
 
 ## What works with Credo
 
-The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these against a live Credo agent:
+The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these against a live Credo agent:
 
 - Rust accepts a Credo out-of-band 2.0 invitation; its first message (a trust ping with the invitation as `pthid`)
   makes the connection on Credo's side
@@ -64,7 +65,7 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
     key and item digests. DCQL requests need a matching `doctype_value` and explicit
     namespace and element paths. The device signs the OpenID4VP transcript for direct_post or direct_post.jwt.
     A referenced token status list must confirm valid status before sharing, subject to the list cache.
-    Run `OWT_REQUIRE_INTEROP=1 cargo test -p owt-agent --test credo_interop mdoc_openid` with the Credo peer installed.
+    Run `OWT_REQUIRE_INTEROP=1 cargo test -p owt-holder --test credo_interop mdoc_openid` with the Credo peer installed.
   - OpenID4VCI: a credential offer link (`openid-credential-offer://` or `haip-vci://`, by value or
     `credential_offer_uri`) is read, with the issuer's and authorization server's metadata, and kept until the user
     accepts. The pre-authorized code flow, with a transaction code when the issuer sends one (a wrong code may be
@@ -107,15 +108,120 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
     OpenID4VP). A list that can't be fetched keeps the last known status and records why. Lists are cached as long as
     the issuer says (`ttl`, `exp`), else five minutes
 
+## Signing certificates from a CAWG CA
+
+The wallet does the applicant's side of CAWG Certificate Enrollment 1.0 (`crates/owt-holder/src/cawg.rs`), as
+[ca-example-cawg](https://github.com/Cognitive-Proof/ca-example-cawg) runs it: it gets an X.509 certificate for an
+Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509.cose`) in C2PA manifests.
+
+- Out-of-band invitations with goal code `cawg.cert-enroll`, from a link, a QR code or the app's Certificates tab
+  (Connections refuses them, since connecting would use up the single-use invitation). Each exchange gets a DID
+  without an endpoint and stays on the CA's WebSocket, where the CA sends `status` and `issue`
+- `request` with a PKCS#10 CSR, `challenge`, `response` with a detached EdDSA JWS by the key (`proof`, JCS of the
+  message statement), then `status` / `issue` and `ack`
+- Proofing: web enrollment (the wallet shows the key's fingerprint to confirm on the CA's site) and email codes
+  (with retries after a wrong code)
+- The chain must lead to a CA trusted for signing certificates (Settings, or `owt trust <file> signing`), certify the
+  wallet's key, carry digitalSignature and documentSigning, not be a CA, and name the email. Otherwise the wallet
+  sends `chain-mismatch` and the CA revokes the certificate
+- Renewal (new key; `prior-proof` by the old key; the old certificate is superseded) and revocation (`revoke` signed by
+  the certificate's key), each with a fresh invitation
+- Keys and certificates are kept in the encrypted wallet file. An exchange left open when the app quits fails, and
+  starts again with a new invitation
+
+Test against a running CA (`cargo run` in its checkout):
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-holder --test cawg_interop
+```
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc signing_certificate
+```
+
+## Signing content credentials: CAWG Sign-off
+
+With such a certificate the wallet signs CAWG identity assertions for a requester's C2PA manifests, as the wallet in
+CAWG Sign-off 1.0 ([did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron) `docs/protocols`;
+`crates/owt-holder/src/signoff.rs`, with the credential and COSE checks in `crates/owt-vc/src/cawg.rs`):
+
+- Invitations with goal code `cawg.signoff` or `cawg.delegate`, from a link, a QR code or the Certificates tab. The
+  wallet connects on the requester's WebSocket, pings, and shows the `request`: the asset (thumbnail, hash), the
+  purpose, the assertions it will sign over, the roles, any consent credential and private terms, any delegation
+- `direct`: approving sends `consent` (the certificate chain, a proof by its key, the consent credential cosigned
+  with `eddsa-jcs-2022`). The `sign-request` that follows is signed only if its COSE `Sig_structure` is
+  `cawg.x509.cose` with EdDSA, references exactly the announced assertions plus a hard binding, has the requested
+  roles and no other fields, and names our certificate. The `ack`'s identity assertion is checked against what was
+  signed (same `signer_payload`, our signature, detached payload, zero padding)
+- `delegate`: approving issues a `CawgDelegationCredential` (scope, at most 31 days, the requester's status list
+  entry) signed by the certificate's key; the requester returns it countersigned. Notices of what an agent signed
+  under it arrive on the requester's socket (`owt check-grant` or "Check for notices" reconnects for ones kept while
+  the wallet was away), and either side can revoke it
+- `delegated`: the wallet as the remote agent: it checks the relayed delegation (to its key, from the principal,
+  signed by the issuer, valid now, covering the requested scope), countersigns it once, and signs as in `direct`.
+  A consent under a delegation must be for the principal, name the delegation as evidence, and stay within its uses
+- Requests are refused with the protocol's problem codes when expired, not tied to the invitation, without Ed25519,
+  without a root the wallet's certificate chains to, or with a consent that was tampered with or is for someone else
+
+Test against did-com-o-tron and a CA that issues under its CAWG test root. In ca-example-cawg:
+
+```bash
+PORT=4011 CA_CERT=../did-com-o-tron/pki/cawg-root.pem CA_KEY=../did-com-o-tron/pki/cawg-root.key cargo run
+```
+
+In did-com-o-tron:
+
+```bash
+PORT=8080 STUB_WALLET=0 cargo run -p api --bin did-com-o-tron
+```
+
+Then:
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 cargo test -p owt-holder --test signoff_interop
+```
+
+```bash
+OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 cargo test -p owt-wallet --test ipc signing_certificate
+```
+
 Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over
 `crates/owt-vc/tests/jsonld_fixtures.json`, including the documents both must refuse.
+
+## Trust registries: TRQP
+
+The wallet asks trust registries about issuers with the ToIP Trust Registry Query Protocol 2.0 over HTTPS
+(`crates/owt-vc/src/trqp.rs` for the queries and answers, `crates/owt-holder/src/trqp.rs` for the client):
+
+- You trust governance frameworks by their `authority_id` (Settings → Trust registries, or `owt framework`). For a
+  did:web authority the wallet finds the registry in its DID document (a `TrustRegistryQueryProtocol` service, as
+  consent-a-tron's registry publishes it, plus any `GovernanceFramework`); otherwise you give the registry's URL
+- When a credential arrives, and on "Check issuers now" / `owt issuers` (and at every start), the wallet asks
+  `POST /authorization`: may the issuer `issue` this type (the most specific `type`, or the `vct`) as of when it was
+  issued (`context.time`)? A credential that names its `governanceFramework` is judged by that framework's
+  registry alone, and only if you trust it; otherwise each trusted framework is asked and one yes is enough. So
+  revoking an issuer doesn't undo what it issued while authorized. Consent credentials in sign-off requests get the
+  same check
+- The verdict (authorized, not authorized, untrusted framework, registry unavailable) shows with the credential and
+  the consent. It is advice: it doesn't stop a credential from being kept or presented
+- `owt trqp authorization|recognition …` asks a registry directly. Answers must echo the query; problem details
+  (RFC 7807) are shown as the registry gives them. mdocs are left to their X.509 issuer trust
+
+The tests run against `interop/trqp`, a registry built from the same packages as consent-a-tron's
+(`@cognitiveproof/cawg-trqp` and its admin plugin, in memory):
+
+```bash
+(cd interop/trqp && npm install)             # once
+cargo test -p owt-holder --test trqp_interop
+```
 
 ## Run
 
 ```bash
-cargo test                                   # unit tests (incl. RFC 7518 vectors) + Credo interop
+cargo test                                   # unit tests, saved wallets (incl. RFC 7518 vectors) + Credo interop
 (cd interop/credo && npm install)            # once, for the interop tests (Node 22+)
-OWT_REQUIRE_INTEROP=1 cargo test             # fail instead of skip when Credo isn't installed
+(cd interop/trqp && npm install)             # once, for the trust registry tests
+OWT_REQUIRE_INTEROP=1 cargo test             # fail instead of skip when Credo or the registry isn't installed
 CREDO_LOG=Debug cargo test --test credo_interop -- --nocapture   # with Credo's logs
 ```
 
@@ -268,6 +374,13 @@ the Credo peer isn't installed.
   Schema filters beyond the common keywords; `limit_disclosure: required` (LDP credentials can't disclose
   selectively) and frames. One presentation per request, so credentials bound to different keys can't be shared
   together.
+- **CAWG enrollment**: the `agent` profile (a service's did:web key), the `presentation` proofing method, P-256 keys,
+  delivery through our mediator when the socket drops, and exporting the certificate and key.
+- **TRQP**: the DIDComm and TSP bindings (not specified yet), registries named by a credential but not trusted,
+  bearer-token authentication, and acting on a verdict beyond showing it.
+- **CAWG Sign-off**: `withdraw` of a cosigned consent (did-com-o-tron doesn't take it yet), choosing among several
+  fitting certificates in the app (the CLI can), notices while the wallet is away other than by reconnecting (no
+  mediator delivery), and building manifests ourselves: the wallet signs what a requester assembles.
 - **Credential roles**: we are a holder only, not an issuer or a verifier. Proposals for SD-JWT VC.
 - **OpenID4VC**: deferred issuance, encrypted credential responses, wallet and key attestations (and so wallet
   authentication at PAR), and batch issuance. Verifiers identified by verifier attestations or OpenID Federation;
@@ -280,7 +393,8 @@ the Credo peer isn't installed.
   use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
-- **DID methods**: did:peer:2/4 and did:key only, no did:web or did:webvh.
+- **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of `ecdsa-sd-2023` credentials and trust
+  registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - Mobile builds (Tauri iOS/Android) of the app.
 

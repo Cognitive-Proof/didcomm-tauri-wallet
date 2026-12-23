@@ -45,6 +45,7 @@
       <button class="tab" data-tab="connections">Connections</button>
       <button class="tab" data-tab="inbox">Requests <span id="inbox-count" class="badge" hidden></span></button>
       <button class="tab" data-tab="credentials">Credentials</button>
+      <button class="tab" data-tab="certificates">Certificates <span id="signoff-count" class="badge" hidden></span></button>
       <button class="tab" data-tab="settings">Settings</button>
       <div id="reach" class="reach muted small"></div>
     </nav>
@@ -116,8 +117,8 @@
           </div>
         </div>
         <form id="link-form" class="panel" hidden>
-          <label for="link-input">Credential offer or presentation request link</label>
-          <textarea id="link-input" rows="3" placeholder="openid-credential-offer://… or openid4vp://… (or paste a QR code image)"></textarea>
+          <label for="link-input">Credential offer or presentation request link, or a service's invitation</label>
+          <textarea id="link-input" rows="3" placeholder="https://…?_oob=…, openid-credential-offer://… or openid4vp://… (or paste a QR code image)"></textarea>
           <div class="actions"><button type="submit" class="primary">Open</button></div>
         </form>
         <ul id="inbox-list" class="cards"></ul>
@@ -131,6 +132,35 @@
         <header class="page-head"><h2>Credentials</h2></header>
         <ul id="credential-list" class="cards"></ul>
         <p id="credentials-empty" class="empty muted">No credentials yet.</p>
+      </section>
+
+      <!-- Signing certificates (CAWG Certificate Enrollment) -->
+      <section id="tab-certificates" class="tab-page" hidden>
+        <header class="page-head"><h2>Signing certificates</h2></header>
+        <form id="enroll-form" class="panel">
+          <p class="muted">Get an X.509 certificate for a signing key this wallet makes and keeps, to sign content credentials (CAWG identity assertions) with. The CA's root must be trusted for signing certificates (Settings).</p>
+          <label for="enroll-invitation">CA invitation</label>
+          <textarea id="enroll-invitation" rows="2" placeholder="https://…/oob?_oob=…"></textarea>
+          <label for="enroll-email">Your email (for a web enrollment, the one you verified on the CA's site)</label>
+          <input id="enroll-email" type="email" autocomplete="email" placeholder="you@example.com">
+          <div class="actions"><button type="submit" class="primary">Get a certificate</button></div>
+        </form>
+        <ul id="enrollment-list" class="cards"></ul>
+        <p id="enrollments-empty" class="empty muted">No signing certificates yet.</p>
+
+        <!-- CAWG Sign-off -->
+        <header class="page-head"><h2>Sign-off requests</h2></header>
+        <form id="signoff-form" class="panel">
+          <p class="muted">Sign a content credential (a CAWG identity assertion in a C2PA manifest) with your signing certificate, or let an agent sign for you within limits. Paste the requester's invitation, or scan its QR code.</p>
+          <label for="signoff-invitation">Sign-off invitation</label>
+          <textarea id="signoff-invitation" rows="2" placeholder="https://…/oob?_oob=…"></textarea>
+          <div class="actions"><button type="submit" class="primary">Open request</button></div>
+        </form>
+        <ul id="signoff-list" class="cards"></ul>
+        <p id="signoffs-empty" class="empty muted">No sign-off requests yet.</p>
+        <header class="page-head"><h2>Delegations you granted</h2></header>
+        <ul id="grant-list" class="cards"></ul>
+        <p id="grants-empty" class="empty muted">No delegations.</p>
       </section>
 
       <!-- Settings -->
@@ -151,16 +181,34 @@
           </form>
         </div>
         <div class="panel">
-          <h3>Trusted verifiers and issuers</h3>
-          <p class="muted">Verifiers identified by an X.509 certificate are answered, and credentials from issuers identified by one are accepted, only when the certificate comes from a CA you trust here for them. Add the CA certificate a verifier, an issuer, or its trust scheme publishes.</p>
+          <h3>Trusted certificates</h3>
+          <p class="muted">Verifiers identified by an X.509 certificate are answered, and credentials from issuers identified by one are accepted, only when the certificate comes from a CA you trust here for them. Add the CA certificate a verifier, an issuer, or its trust scheme publishes. A signing certificate is taken only from a CA trusted here for signing certificates.</p>
           <ul id="trusted-list" class="list compact"></ul>
           <form id="trust-form">
             <label for="trust-input">CA certificate (PEM)</label>
             <textarea id="trust-input" rows="3" class="mono" placeholder="-----BEGIN CERTIFICATE-----"></textarea>
             <label class="check"><input type="checkbox" id="trust-verifiers" checked /> Trust it for verifiers</label>
             <label class="check"><input type="checkbox" id="trust-issuers" /> Trust it for issuers</label>
+            <label class="check"><input type="checkbox" id="trust-signing" /> Trust it for my signing certificates (CAWG)</label>
             <div class="actions">
               <button type="button" id="trust-file">Choose file…</button>
+              <button type="submit" class="primary">Trust</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
+          <h3>Trust registries</h3>
+          <p class="muted">Governance frameworks whose trust registries you trust (ToIP TRQP). The wallet asks them whether a credential's issuer was authorized to issue it, and shows the answer with the credential and with consents you are asked to cosign. A credential that names its framework is judged only by that framework's registry.</p>
+          <ul id="framework-list" class="list compact"></ul>
+          <form id="framework-form">
+            <label for="framework-authority">Framework (authority DID or URI)</label>
+            <input id="framework-authority" class="mono" placeholder="did:web:registry.example">
+            <label for="framework-endpoint">Registry URL (optional for a did:web whose DID document names it)</label>
+            <input id="framework-endpoint" class="mono" placeholder="https://registry.example">
+            <label for="framework-label">Name (optional)</label>
+            <input id="framework-label" placeholder="The Guild">
+            <div class="actions">
+              <button type="button" id="check-issuers">Check issuers now</button>
               <button type="submit" class="primary">Trust</button>
             </div>
           </form>

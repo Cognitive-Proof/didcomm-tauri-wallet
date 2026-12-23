@@ -9,6 +9,7 @@ pub const TRUST_PING_RESPONSE: &str = "https://didcomm.org/trust-ping/2.0/ping-r
 pub const BASIC_MESSAGE: &str = "https://didcomm.org/basicmessage/2.0/message";
 pub const DISCOVER_FEATURES_QUERIES: &str = "https://didcomm.org/discover-features/2.0/queries";
 pub const DISCOVER_FEATURES_DISCLOSE: &str = "https://didcomm.org/discover-features/2.0/disclose";
+pub const REPORT_PROBLEM_PROTOCOL: &str = "https://didcomm.org/report-problem/2.0";
 pub const PROBLEM_REPORT: &str = "https://didcomm.org/report-problem/2.0/problem-report";
 pub const FORWARD: &str = owt_didcomm::envelope::FORWARD_TYPE;
 
@@ -53,22 +54,19 @@ pub const FORMAT_LD_CREDENTIAL: &str = "aries/ld-proof-vc@v1.0";
 /// DIF Presentation Exchange (Aries RFC 0510): a definition and options to answer, and a signed presentation.
 pub const FORMAT_PEX_REQUEST: &str = "dif/presentation-exchange/definitions@v1.0";
 pub const FORMAT_PEX_PRESENTATION: &str = "dif/presentation-exchange/submission@v1.0";
+/// Selective-disclosure W3C credentials (Utopia World's formats): an offer, the holder's signed request, the credential
+/// with its base proof; and a request for claims, answered with a signed presentation of derived credentials.
+pub const FORMAT_UTOPIA_OFFER: &str = "utopia/sd-vc-offer@v1";
+pub const FORMAT_UTOPIA_REQUEST: &str = "utopia/sd-vc-request@v1";
+pub const FORMAT_UTOPIA_CREDENTIAL: &str = "utopia/sd-vc@v1";
+pub const FORMAT_UTOPIA_PRESENTATION_REQUEST: &str = "utopia/sd-vp-request@v1";
+pub const FORMAT_UTOPIA_PRESENTATION: &str = "utopia/sd-vp@v1";
 
+/// The goal codes of invitations to receive a credential, and to show one.
+pub const GOAL_CODE_ISSUE: &str = "issue-vc";
+pub const GOAL_CODE_REQUEST_PROOF: &str = "request-proof";
 /// The goal code of a mediator's invitation.
 pub const GOAL_CODE_MEDIATE: &str = "aries.vc.mediate";
-
-/// The protocols we disclose in Discover Features 2.0.
-pub const SUPPORTED_PROTOCOLS: &[&str] = &[
-    "https://didcomm.org/out-of-band/2.0",
-    "https://didcomm.org/trust-ping/2.0",
-    "https://didcomm.org/basicmessage/2.0",
-    "https://didcomm.org/discover-features/2.0",
-    "https://didcomm.org/report-problem/2.0",
-    "https://didcomm.org/coordinate-mediation/2.0",
-    "https://didcomm.org/message-pickup/4.0",
-    "https://didcomm.org/issue-credential/2.0",
-    "https://didcomm.org/present-proof/2.0",
-];
 
 pub fn mediate_request() -> Message {
     Message::new(MEDIATE_REQUEST, json!({}))
@@ -97,6 +95,11 @@ pub fn pickup_messages_received(ids: &[String]) -> Message {
 
 pub fn pickup_live_delivery_change(live: bool) -> Message {
     Message::new(PICKUP_LIVE_DELIVERY_CHANGE, json!({ "live_delivery": live }))
+}
+
+/// A problem report that ends the thread of `message`.
+pub fn problem_report(message: &Message, code: &str, comment: &str) -> Message {
+    Message::new(PROBLEM_REPORT, json!({ "code": code, "comment": comment })).pthid(message.thread_id())
 }
 
 pub fn trust_ping(response_requested: bool) -> Message {
@@ -140,14 +143,15 @@ fn glob_match(pattern: &str, value: &str) -> bool {
     true
 }
 
-pub fn features_disclose(queries: &Message) -> Message {
+/// The answer to a features query, from the `supported` protocols.
+pub fn features_disclose(queries: &Message, supported: &[String]) -> Message {
     let mut disclosures = Vec::new();
     for query in queries.body.get("queries").and_then(Value::as_array).into_iter().flatten() {
         if query.get("feature-type").and_then(Value::as_str) != Some("protocol") {
             continue;
         }
         let pattern = query.get("match").and_then(Value::as_str).unwrap_or_default();
-        for protocol in SUPPORTED_PROTOCOLS.iter().filter(|p| glob_match(pattern, p)) {
+        for protocol in supported.iter().filter(|p| glob_match(pattern, p)) {
             if !disclosures.iter().any(|d: &Value| d["id"] == *protocol) {
                 disclosures.push(json!({ "feature-type": "protocol", "id": protocol }));
             }
@@ -176,7 +180,10 @@ mod tests {
 
     #[test]
     fn discloses_matching_protocols() {
-        let reply = features_disclose(&features_query("https://didcomm.org/trust-ping/*"));
+        let reply = features_disclose(
+            &features_query("https://didcomm.org/trust-ping/*"),
+            &["https://didcomm.org/trust-ping/2.0".into(), "https://didcomm.org/basicmessage/2.0".into()],
+        );
         assert_eq!(reply.body["disclosures"].as_array().unwrap().len(), 1);
     }
 }

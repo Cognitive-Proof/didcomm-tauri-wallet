@@ -8,8 +8,9 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use owt_agent::oid4vci::{self, LoopbackRedirect};
-use owt_agent::{oid4vp, Agent};
+use owt_holder::oid4vci::{self, LoopbackRedirect};
+use owt_holder::protocols::{GOAL_CODE_ISSUE, GOAL_CODE_REQUEST_PROOF};
+use owt_holder::{oid4vp, Agent, OutOfBandInvitation};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::ipc::{InvokeBody, Request};
@@ -51,6 +52,13 @@ pub enum Opened {
     Offer { offer: Value },
     Request { request: Value },
     SignedIn { offer: Value },
+    /// A CA's CAWG certificate enrollment invitation: the window asks for the email, then enrolls.
+    Enrollment { invitation: String, ca: Option<String> },
+    /// A CAWG sign-off (or delegation) request: the wallet connected, and the request follows as an event.
+    Signoff { signoff: Value },
+    /// A service's invitation to receive a credential, or to show one: the wallet connected, and the offer or request
+    /// follows as an event.
+    Connected { connection: owt_holder::Connection },
 }
 
 /// Open any link the wallet takes: a credential offer, a presentation request, or a sign-in answer.
@@ -70,8 +78,23 @@ async fn open(agent: &Agent, link: &str) -> CmdResult<Opened> {
     } else if oid4vci::is_offer_link(link) {
         let offer = agent.receive_openid_offer(link).await.map_err(err)?;
         Ok(Opened::Offer { offer: offer.public() })
+    } else if let Some(invitation) = OutOfBandInvitation::parse(link).ok().filter(|i| i.goal_code.as_deref() == Some(owt_holder::cawg::GOAL_CODE)) {
+        Ok(Opened::Enrollment { invitation: link.to_string(), ca: invitation.goal })
+    } else if OutOfBandInvitation::parse(link)
+        .ok()
+        .is_some_and(|i| matches!(i.goal_code.as_deref(), Some(owt_holder::signoff::GOAL_SIGNOFF | owt_holder::signoff::GOAL_DELEGATE)))
+    {
+        let signoff = agent.accept_signoff_invitation(link).await.map_err(err)?;
+        Ok(Opened::Signoff { signoff: signoff.public() })
+    } else if OutOfBandInvitation::parse(link).ok().is_some_and(|i| matches!(i.goal_code.as_deref(), Some(GOAL_CODE_ISSUE | GOAL_CODE_REQUEST_PROOF))) {
+        // Connecting uses the invitation up, and the service's answer would have nowhere to go
+        if agent.mediation().is_none() && agent.endpoint().is_none() {
+            return Err("services can't reach this wallet yet: connect it to a mediator first (Settings)".into());
+        }
+        let connection = agent.accept_invitation(link).await.map_err(err)?;
+        Ok(Opened::Connected { connection })
     } else {
-        Err("this isn't a credential offer or a presentation request".into())
+        Err("this isn't a credential offer, a presentation request, a service's invitation, a certificate enrollment invitation or a sign-off request".into())
     }
 }
 
@@ -148,7 +171,21 @@ pub fn scan_frame(request: Request<'_>) -> CmdResult<Option<String>> {
     Ok(decode(width, height, luma))
 }
 
+/// The widest picture that is tried again at twice its size.
+const MAX_ENLARGED_WIDTH: usize = 1920;
+
 fn decode(width: usize, height: usize, luma: &[u8]) -> Option<String> {
-    let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| luma[y * width + x]);
-    image.detect_grids().into_iter().find_map(|grid| grid.decode().ok().map(|(_, content)| content))
+    let read = |width: usize, height: usize, luma: &[u8]| {
+        let mut image = rqrr::PreparedImage::prepare_from_greyscale(width, height, |x, y| luma[y * width + x]);
+        image.detect_grids().into_iter().find_map(|grid| grid.decode().ok().map(|(_, content)| content))
+    };
+    read(width, height, luma).or_else(|| {
+        // A dense code in a small picture has only 3 or 4 pixels to a module: smoothly enlarged, it often reads
+        if width > MAX_ENLARGED_WIDTH || height > MAX_ENLARGED_WIDTH {
+            return None;
+        }
+        let small = image::GrayImage::from_raw(width as u32, height as u32, luma.to_vec())?;
+        let large = image::imageops::resize(&small, 2 * width as u32, 2 * height as u32, image::imageops::FilterType::CatmullRom);
+        read(2 * width, 2 * height, large.as_raw())
+    })
 }

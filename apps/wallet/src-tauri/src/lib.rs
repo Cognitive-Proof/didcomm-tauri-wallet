@@ -1,18 +1,19 @@
-//! Open Wallet: a Tauri window over [`owt_agent::Agent`].
+//! Open Wallet: a Tauri window over [`owt_holder::Agent`].
 //!
 //! The wallet file is `wallet.owt` in the app's data folder, encrypted; the window opens it with the OS keychain or,
 //! for a wallet that only has one, its passphrase (`open_wallet`). Agent events reach the window as `agent-event`.
 //!
 //! The app doesn't listen for DIDComm messages (a desktop is usually behind NAT): peers reach it through a mediator.
-//! For local testing, `OWT_BIND=127.0.0.1:7070` opens an HTTP endpoint instead.
+//! For local testing, `OWT_BIND=127.0.0.1:7070` opens an HTTP endpoint instead, and `OWT_HOSTS` maps published hosts to
+//! services on this machine ([`owt_holder::Hosts`]).
 
 mod links;
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use owt_agent::{
-    backup, Agent, AgentConfig, BackupStatus, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Invitation, Mediation,
+use owt_holder::{
+    backup, Agent, AgentConfig, BackupStatus, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Hosts, Invitation, Mediation,
     Migration, ProofExchange, SharedCredential, SlotKind, Unlock,
 };
 use serde::Serialize;
@@ -59,7 +60,7 @@ async fn status_of(wallet: &Wallet) -> Status {
         path: wallet.path.display().to_string(),
         unlock_methods: agent.as_ref().map(Agent::unlock_methods).unwrap_or_default(),
         mediation: agent.as_ref().and_then(Agent::mediation),
-        endpoint: agent.as_ref().and_then(Agent::endpoint),
+        endpoint: agent.as_ref().and_then(|agent| agent.endpoint()),
         migrated: agent.as_ref().is_some_and(Agent::migrated_from_plaintext),
         backup: agent.as_ref().and_then(Agent::backup_status),
     }
@@ -80,7 +81,7 @@ async fn open_wallet<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, p
             Some(p) if !p.is_empty() => Unlock::passphrase(p),
             _ => Unlock::os_keychain(),
         };
-        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), ..Default::default() };
+        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), hosts: Hosts::from_env(), ..Default::default() };
         // Argon2id and the keychain block: off the async workers
         let agent = tokio::task::spawn_blocking(move || Agent::open(config)).await.map_err(err)?.map_err(err)?;
         start(&app, &agent).await;
@@ -113,7 +114,7 @@ async fn restore_backup<R: Runtime>(
     let agent = tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
         backup::restore(&bytes, &recovery_key, &path, &unlock).map_err(err)?;
-        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), ..Default::default() }).map_err(err)
+        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), hosts: Hosts::from_env(), ..Default::default() }).map_err(err)
     })
     .await
     .map_err(err)??;
@@ -182,7 +183,7 @@ async fn set_passphrase(wallet: State<'_, Wallet>, passphrase: String) -> CmdRes
     })
     .await
     .map_err(err)?
-    .map_err(|e: owt_agent::AgentError| e.to_string())
+    .map_err(|e: owt_holder::AgentError| e.to_string())
 }
 
 #[tauri::command]
@@ -198,7 +199,7 @@ async fn use_keychain(wallet: State<'_, Wallet>, on: bool) -> CmdResult<Vec<Slot
     })
     .await
     .map_err(err)?
-    .map_err(|e: owt_agent::AgentError| e.to_string())
+    .map_err(|e: owt_holder::AgentError| e.to_string())
 }
 
 #[tauri::command]
@@ -317,7 +318,7 @@ async fn delete_credential(wallet: State<'_, Wallet>, id: String) -> CmdResult<(
 
 /// Check a credential's status with its issuer now (`null` if it has none).
 #[tauri::command]
-async fn check_credential_status(wallet: State<'_, Wallet>, id: String) -> CmdResult<Option<owt_agent::status::CredentialStatus>> {
+async fn check_credential_status(wallet: State<'_, Wallet>, id: String) -> CmdResult<Option<owt_holder::status::CredentialStatus>> {
     let agent = agent(&wallet).await?;
     // Asked for by the user: fetch the list again rather than trust the cached one
     agent.forget_status_lists();
@@ -395,7 +396,7 @@ async fn decline_openid_request(wallet: State<'_, Wallet>, id: String) -> CmdRes
 
 /// The certificates verifiers and issuers are trusted through (their CAs, or their own).
 #[tauri::command]
-async fn trusted_certificates(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_agent::oid4vp::TrustedCertificate>> {
+async fn trusted_certificates(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_holder::oid4vp::TrustedCertificate>> {
     Ok(agent(&wallet).await?.trusted_certificates())
 }
 
@@ -406,8 +407,8 @@ async fn trust_certificate(
     wallet: State<'_, Wallet>,
     certificate: Option<String>,
     path: Option<PathBuf>,
-    uses: Option<Vec<owt_agent::oid4vp::TrustUse>>,
-) -> CmdResult<owt_agent::oid4vp::TrustedCertificate> {
+    uses: Option<Vec<owt_holder::oid4vp::TrustUse>>,
+) -> CmdResult<owt_holder::oid4vp::TrustedCertificate> {
     let text = match (certificate, path) {
         (Some(text), _) => text,
         (None, Some(path)) => {
@@ -416,13 +417,101 @@ async fn trust_certificate(
                 Ok(pem) if pem.contains("-----BEGIN") => pem,
                 Ok(text) => text,
                 // DER: the agent reads base64
-                Err(e) => owt_agent::oid4vp::der_to_base64(e.as_bytes()),
+                Err(e) => owt_holder::oid4vp::der_to_base64(e.as_bytes()),
             }
         }
         (None, None) => return Err("give a certificate".into()),
     };
-    let uses = uses.unwrap_or_else(|| vec![owt_agent::oid4vp::TrustUse::Verifiers]);
+    let uses = uses.unwrap_or_else(|| vec![owt_holder::oid4vp::TrustUse::Verifiers]);
     agent(&wallet).await?.trust_certificate_for(&text, &uses).map_err(err)
+}
+
+/// CAWG certificate enrollments and the signing certificates they got.
+#[tauri::command]
+async fn enrollments(wallet: State<'_, Wallet>) -> CmdResult<Vec<Value>> {
+    Ok(agent(&wallet).await?.enrollments().iter().map(owt_holder::Enrollment::public).collect())
+}
+
+/// Ask a CA (its invitation) for a signing certificate for a new key, for `email`; with `renews`, renewing that
+/// enrollment's certificate.
+#[tauri::command]
+async fn enroll_certificate(wallet: State<'_, Wallet>, invitation: String, email: String, renews: Option<String>) -> CmdResult<Value> {
+    agent(&wallet).await?.enroll_certificate(&invitation, &email, renews.as_deref()).await.map(|e| e.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn submit_enrollment_code(wallet: State<'_, Wallet>, id: String, code: String) -> CmdResult<Value> {
+    agent(&wallet).await?.submit_enrollment_code(&id, &code).await.map(|e| e.public()).map_err(err)
+}
+
+/// Revoke an enrollment's certificate, with a fresh invitation of its CA.
+#[tauri::command]
+async fn revoke_certificate(wallet: State<'_, Wallet>, id: String, invitation: String, reason: Option<String>) -> CmdResult<Value> {
+    let reason = reason.unwrap_or_else(|| "keyCompromise".into());
+    agent(&wallet).await?.revoke_certificate(&id, &invitation, &reason).await.map(|e| e.public()).map_err(err)
+}
+
+/// Governance frameworks whose trust registries (TRQP) the user trusts.
+#[tauri::command]
+async fn trust_frameworks(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_holder::TrustFramework>> {
+    Ok(agent(&wallet).await?.trust_frameworks())
+}
+
+/// Trust a framework's registry; without `endpoint`, a did:web authority's DID document must name it.
+#[tauri::command]
+async fn add_trust_framework(wallet: State<'_, Wallet>, authority_id: String, endpoint: Option<String>, label: Option<String>) -> CmdResult<owt_holder::TrustFramework> {
+    agent(&wallet).await?.add_trust_framework(&authority_id, endpoint.as_deref(), label.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remove_trust_framework(wallet: State<'_, Wallet>, authority_id: String) -> CmdResult<()> {
+    agent(&wallet).await?.remove_trust_framework(&authority_id).map_err(err)
+}
+
+/// Ask the trusted registries about every held credential's issuer; returns how many are authorized.
+#[tauri::command]
+async fn check_credential_issuers(wallet: State<'_, Wallet>) -> CmdResult<usize> {
+    agent(&wallet).await?.check_credential_issuers().await.map_err(err)
+}
+
+/// Ask a trust registry directly (`kind`: authorization or recognition).
+#[tauri::command]
+async fn trqp_query(wallet: State<'_, Wallet>, kind: owt_holder::trqp::QueryKind, query: owt_holder::trqp::Query, endpoint: Option<String>) -> CmdResult<owt_holder::trqp::Answer> {
+    agent(&wallet).await?.trqp_query(kind, &query, endpoint.as_deref()).await.map_err(err)
+}
+
+/// CAWG sign-off requests, newest last.
+#[tauri::command]
+async fn signoffs(wallet: State<'_, Wallet>) -> CmdResult<Vec<Value>> {
+    Ok(agent(&wallet).await?.signoffs().iter().map(owt_holder::Signoff::public).collect())
+}
+
+/// Sign (or grant a delegation) for a sign-off request, with an enrollment's certificate (default: the newest that
+/// fits).
+#[tauri::command]
+async fn approve_signoff(wallet: State<'_, Wallet>, id: String, enrollment: Option<String>) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_signoff(&id, enrollment.as_deref()).await.map(|s| s.public()).map_err(err)
+}
+
+#[tauri::command]
+async fn decline_signoff(wallet: State<'_, Wallet>, id: String, reason: Option<String>) -> CmdResult<Value> {
+    agent(&wallet).await?.decline_signoff(&id, reason.as_deref()).await.map(|s| s.public()).map_err(err)
+}
+
+/// Delegations granted through sign-off, with the notices of what was signed under them.
+#[tauri::command]
+async fn grants(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_holder::Grant>> {
+    Ok(agent(&wallet).await?.grants())
+}
+
+#[tauri::command]
+async fn revoke_grant(wallet: State<'_, Wallet>, id: String, reason: Option<String>) -> CmdResult<owt_holder::Grant> {
+    agent(&wallet).await?.revoke_grant(&id, reason.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn check_grant_notices(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.check_grant_notices(&id).await.map_err(err)
 }
 
 #[tauri::command]
@@ -497,6 +586,21 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             trusted_certificates,
             trust_certificate,
             untrust_certificate,
+            enrollments,
+            enroll_certificate,
+            submit_enrollment_code,
+            trust_frameworks,
+            add_trust_framework,
+            remove_trust_framework,
+            check_credential_issuers,
+            trqp_query,
+            signoffs,
+            approve_signoff,
+            decline_signoff,
+            grants,
+            revoke_grant,
+            check_grant_notices,
+            revoke_certificate,
             links::take_links,
             links::open_link,
             links::sign_in_openid_offer,

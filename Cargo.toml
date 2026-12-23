@@ -1,17 +1,19 @@
 [workspace]
 resolver = "2"
-members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "apps/wallet/src-tauri"]
+members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "crates/owt-holder", "apps/wallet/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-rust-version = "1.85"
+rust-version = "1.89"
 
 [workspace.dependencies]
 owt-didcomm = { path = "crates/owt-didcomm" }
 owt-vc = { path = "crates/owt-vc" }
 owt-agent = { path = "crates/owt-agent" }
+owt-holder = { path = "crates/owt-holder" }
+serde_json_canonicalizer = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"
@@ -38,14 +40,25 @@ uuid = { version = "1", features = ["v4"] }
 url = "2"
 regex = "1"
 tokio = { version = "1", features = ["full"] }
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 anyhow = "1"
+async-trait = "0.1"
 argon2 = { version = "0.5", features = ["zeroize"] }
 keyring = "3"
 rpassword = "7"
+# ecdsa-sd-2023 (selective disclosure). Pinned to a commit, not a release: up to ssi-di-sd-primitives 0.3.0 on
+# crates.io, a derived proof is usually wrong when a credential has both blank nodes and IRIs as subjects (fixed in
+# spruceid/ssi#709). Go back to crates.io with the first release that has the fix; `utopia_interop` tells.
+ssi-data-integrity = { git = "https://github.com/spruceid/ssi", rev = "b97f88d", default-features = false, features = ["w3c", "secp256r1"] }
+ssi-verification-methods = { git = "https://github.com/spruceid/ssi", rev = "b97f88d", default-features = false, features = ["secp256r1"] }
+ssi-json-ld = { git = "https://github.com/spruceid/ssi", rev = "b97f88d" }
+ssi-claims-core = { git = "https://github.com/spruceid/ssi", rev = "b97f88d" }
+json-syntax = { version = "0.12", features = ["serde"] }
+iref = "3"
+futures-executor = "0.3"
 
 # Unlocking a passphrase-protected wallet runs Argon2id over 64 MiB: keep it quick in debug builds too
 [profile.dev.package.argon2]

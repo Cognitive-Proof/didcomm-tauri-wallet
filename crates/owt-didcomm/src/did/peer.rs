@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 
 use super::{DidDoc, VerificationMethod};
 use crate::encoding::{
-    b64url_decode, base58_encode, multibase_decode, multibase_encode, multicodec_decode, multicodec_encode,
+    b64url_decode, b64url_encode, base58_encode, multibase_decode, multibase_encode, multicodec_decode, multicodec_encode,
     multihash_sha256_multibase, MULTICODEC_JSON,
 };
 use crate::error::{Error, Result};
@@ -37,8 +37,8 @@ pub fn create_peer4(input_doc: &Value) -> Result<(String, String)> {
 }
 
 /// The input document of a did:peer:4 with an Ed25519 authentication key (`#key-1`), an X25519 key agreement
-/// key (`#key-2`) and, optionally, a DIDComm v2 service. This is the shape Credo uses.
-pub fn peer4_input_doc(auth: &PublicKey, agreement: &PublicKey, endpoint: Option<&str>, routing_keys: &[String]) -> Value {
+/// key (`#key-2`) and a DIDComm v2 service for each endpoint, by preference. This is the shape Credo uses.
+pub fn peer4_input_doc(auth: &PublicKey, agreement: &PublicKey, endpoints: &[&str], routing_keys: &[String]) -> Value {
     let mut doc = json!({
         "@context": ["https://www.w3.org/ns/did/v1"],
         "authentication": [{
@@ -52,14 +52,30 @@ pub fn peer4_input_doc(auth: &PublicKey, agreement: &PublicKey, endpoint: Option
             "publicKeyBase58": base58_encode(agreement.bytes()),
         }],
     });
-    if let Some(uri) = endpoint {
+    let service = |(n, uri): (usize, &&str)| {
         let mut service_endpoint = json!({ "uri": uri, "accept": ["didcomm/v2"] });
         if !routing_keys.is_empty() {
             service_endpoint["routingKeys"] = json!(routing_keys);
         }
-        doc["service"] = json!([{ "id": "#didcommmessaging-0", "type": "DIDCommMessaging", "serviceEndpoint": service_endpoint }]);
+        json!({ "id": format!("#didcommmessaging-{n}"), "type": "DIDCommMessaging", "serviceEndpoint": service_endpoint })
+    };
+    if !endpoints.is_empty() {
+        doc["service"] = endpoints.iter().enumerate().map(service).collect();
     }
     doc
+}
+
+/// The did:peer:2 with an X25519 key agreement key (`#key-1`), an Ed25519 authentication key (`#key-2`) and a DIDComm
+/// v2 service for each endpoint, by preference.
+pub fn create_peer2(auth: &PublicKey, agreement: &PublicKey, endpoints: &[&str]) -> String {
+    let mut did = format!("did:peer:2.E{}.V{}", agreement.to_multibase(), auth.to_multibase());
+    for uri in endpoints {
+        // Written out: the order of the members is part of the DID, and that of `json!` depends on how serde_json is built
+        let service = format!(r#"{{"t":"dm","s":{{"uri":{},"a":["didcomm/v2"]}}}}"#, json!(uri));
+        did.push_str(".S");
+        did.push_str(&b64url_encode(service));
+    }
+    did
 }
 
 /// Resolve a long form did:peer:4. The short form can't be resolved without having seen the long form.
@@ -156,7 +172,7 @@ mod tests {
     fn peer4_roundtrip() {
         let auth = Ed25519KeyPair::generate().public();
         let ka = X25519KeyPair::generate().public();
-        let input = peer4_input_doc(&auth, &ka, Some("http://localhost:1234"), &[]);
+        let input = peer4_input_doc(&auth, &ka, &["http://localhost:1234"], &[]);
         let (long, short) = create_peer4(&input).unwrap();
         assert!(is_peer4_long_form(&long));
         assert_eq!(peer4_short_form(&long).as_deref(), Some(short.as_str()));
@@ -170,6 +186,16 @@ mod tests {
     }
 
     /// A did:peer:4 that Credo 0.8 made for an out-of-band 2.0 invitation.
+    #[test]
+    fn refuses_a_tampered_peer4() {
+        let (auth, agreement) = (Ed25519KeyPair::generate().public(), X25519KeyPair::generate().public());
+        let (long, _) = create_peer4(&peer4_input_doc(&auth, &agreement, &[], &[])).unwrap();
+        let (other, _) = create_peer4(&peer4_input_doc(&auth, &agreement, &["https://evil.example"], &[])).unwrap();
+        let (hash, _) = long.rsplit_once(':').unwrap();
+        let (_, document) = other.rsplit_once(':').unwrap();
+        assert!(resolve_peer4(&format!("{hash}:{document}")).is_err());
+    }
+
     #[test]
     fn resolves_credo_peer4() {
         let did = "did:peer:4zQmRsuEEFjsfmdfvUVtx8aeS1cYt5k7jG7TZ9ottBmx2ExJ:z4PjCzQxge47VyZmqcgcWLZNmWVg3UgE3QvtpqnXFfakjK8gFTUZoeTxed3QSvzEpEtHFa3FcmrHSBqwYCvyNmXSLz5aJc3G4whnMDAKsv7qhRhD97pX8A4QzBggxpUaJwkD9hLZdxgSrc4zWh2UJqN6syAiuUp7hiTadTc58LbaihuScGwGuVM7NBjEoDJMeotbmksANr2ENU4RyXjY4yJ8tVboLa2HL7Dy7Y2GihCtMF2V8TcpHN3zCSSjauAiP2RxHjuTrwN7ZGdity14FgpqR6Dn6tgVcEB5TYTQcMePfv1wByKHA2jtT5VLc5vuU6J2YhKz4D43k97Z9bQjzfC7wTnesJ6r8n89ZUsE2wy4xfX4nnMhQwnfkiAGhhaqSZDAVJVN5fgcFgxri6kYeFYiPMZwz21CxKA27QUN2JoMd9YpeUuRpoaygSQcffvsM6dqcjW9dNxJYgBuxWdpwpeVDSLRAyKGHdLSV4NFUsfBDRFh6Xx6WPn4rAiNRgwdEsVKTFXN2cRjEEGEsePbGDmCq7aMSQUj551TVJCgYb6jmMQn7jgjio86anzYJxucLDdCNsbxJBZb9FkQVcL4BdJdJkhQQkvF8xgvQNxV8eWr3KjsdMv";
@@ -194,5 +220,23 @@ mod tests {
         let s = &doc.didcomm_v2_services()[0];
         assert_eq!(s.uri, "https://example.com/didcomm");
         assert_eq!(s.routing_keys, vec!["did:example:mediator#key-1".to_string()]);
+    }
+
+    #[test]
+    fn peer2_that_we_create_resolves() {
+        let (auth, agreement) = (Ed25519KeyPair::generate().public(), X25519KeyPair::generate().public());
+        let did = create_peer2(&auth, &agreement, &["https://a.example/didcomm", "wss://a.example/didcomm/ws"]);
+        let doc = resolve_peer2(&did).unwrap();
+        assert_eq!(doc.key_agreement_key(&format!("{did}#key-1")).unwrap().key, agreement);
+        assert_eq!(doc.authentication_key(&format!("{did}#key-2")).unwrap().key, auth);
+        let services: Vec<_> = doc.didcomm_v2_services().iter().map(|s| (s.id.clone(), s.uri.clone())).collect();
+        assert_eq!(
+            services,
+            [
+                (format!("{did}#service"), "https://a.example/didcomm".to_string()),
+                (format!("{did}#service-1"), "wss://a.example/didcomm/ws".to_string())
+            ]
+        );
+        assert!(resolve_peer2(&create_peer2(&auth, &agreement, &[])).unwrap().services.is_empty());
     }
 }

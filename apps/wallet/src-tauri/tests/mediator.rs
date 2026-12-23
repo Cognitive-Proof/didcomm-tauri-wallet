@@ -8,7 +8,7 @@
 
 use std::time::{Duration, Instant};
 
-use owt_agent::{Agent, AgentConfig};
+use owt_holder::{Agent, AgentConfig};
 use serde_json::{json, Value};
 use tauri::ipc::{CallbackFn, InvokeBody};
 use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, MockRuntime, INVOKE_KEY};
