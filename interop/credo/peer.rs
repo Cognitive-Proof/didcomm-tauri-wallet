@@ -29,6 +29,11 @@ impl Credo {
         Self::start_with(&["--mediator"]).await
     }
 
+    /// Credo as holder: it takes offers when told to.
+    pub async fn start_holder() -> Option<Self> {
+        Self::start_with(&["--holder"]).await
+    }
+
     async fn start_with(args: &[&str]) -> Option<Self> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../interop/credo");
         let tsx = dir.join("node_modules/.bin/tsx");

@@ -1,0 +1,29 @@
+[package]
+name = "owt-issuer"
+description = "Issuing credentials over DIDComm (Issue Credential 2.0) and OpenID4VCI, and revoking them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+owt-agent.workspace = true
+owt-didcomm.workspace = true
+owt-vc.workspace = true
+async-trait.workspace = true
+axum.workspace = true
+base64.workspace = true
+hmac.workspace = true
+rand_core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+owt-holder.workspace = true
+owt-verifier = { path = "../owt-verifier" }
+reqwest.workspace = true

@@ -14,6 +14,10 @@
 // As issuer and verifier it offers SD-JWT VC credentials (Issue Credential 2.0, signed with a did:key) and asks for
 // DCQL presentations (Present Proof 2.0), issuing and verifying automatically.
 //
+// With `--holder` it leaves credential offers to the test (/accept-offer), and takes them from OpenID4VCI links too
+// (/oid4vci/accept, /oid4vci/sign-in). /verify checks what it got, as a verifier would; /trust and /map-host say whose
+// certificates it trusts, and where hosts of the test's are.
+//
 // With `--mediator` it is a mediator instead: WebSocket inbound, Coordinate Mediation 2.0 granted automatically, and
 // forwarded messages queued for Message Pickup 4.0 (and pushed at once to a wallet in live delivery mode).
 //
@@ -77,6 +81,7 @@ async function freePort(): Promise<number> {
 }
 
 const isMediator = process.argv.includes('--mediator')
+const isHolder = process.argv.includes('--holder')
 const didcommPort = await freePort()
 const didcommEndpoint = `${isMediator ? 'ws' : 'http'}://127.0.0.1:${didcommPort}`
 // OpenID4VCI issuer (and OpenID4VP verifier) endpoints, served by Express
@@ -171,12 +176,20 @@ openidApp.post('/idp/token', express.urlencoded({ extended: false }), (_req, res
   res.json({ access_token: crypto.randomUUID(), token_type: 'Bearer', expires_in: 600, scope: 'profile' })
 })
 
+// Published https addresses that the test serves elsewhere: `https://status.example` at `http://localhost:1234`, say
+const mappedHosts = new Map<string, string>()
+const mappedFetch: typeof fetch = (input, init) => {
+  const url = new URL(input instanceof Request ? input.url : String(input))
+  const to = mappedHosts.get(url.origin)
+  return agentDependencies.fetch((to ? `${to}${url.pathname}${url.search}` : input) as never, init as never) as never
+}
+
 const logLevel = process.env.CREDO_LOG ? LogLevel[process.env.CREDO_LOG as keyof typeof LogLevel] : LogLevel.Off
 
 const agent = new Agent({
   // allowInsecureHttpUrls: the OpenID issuer runs on plain http on 127.0.0.1 (real issuers must use https)
   config: { logger: new ConsoleLogger(logLevel), allowInsecureHttpUrls: true },
-  dependencies: agentDependencies,
+  dependencies: { ...agentDependencies, fetch: mappedFetch as never },
   modules: {
     askar: new AskarModule({
       askar: askarNodeJS,
@@ -253,7 +266,7 @@ const agent = new Agent({
       // Issuer and verifier: SD-JWT VC and W3C JSON-LD credentials (Issue Credential 2.0), DCQL and DIF
       // Presentation Exchange presentations (Present Proof 2.0)
       credentials: {
-        autoAcceptCredentials: DidCommAutoAcceptCredential.Always,
+        autoAcceptCredentials: isHolder ? DidCommAutoAcceptCredential.ContentApproved : DidCommAutoAcceptCredential.Always,
         credentialProtocols: [
           new DidCommCredentialV2Protocol({
             credentialFormats: [new DidCommSdJwtVcCredentialFormatService(), new DidCommJsonLdCredentialFormatService()],
@@ -718,10 +731,153 @@ const routes: Record<string, Handler> = {
     return { id: session.id, state: session.state, errorMessage: session.errorMessage ?? null, dcql }
   },
 
+  'POST /map-host': async (body) => {
+    mappedHosts.set(String(body.origin), String(body.to))
+    return {}
+  },
+  // Trust credentials by certificates under this CA (PEM)
+  'POST /trust': async (body) => {
+    agent.x509.config.addTrustedCertificate(String(body.certificate))
+    return {}
+  },
+  // Holder: ask for what was offered on this thread. An SD-JWT VC is bound to a did:key, or (binding 'jwk') to a bare key
+  'POST /accept-offer': async (body) => {
+    const record = (await agent.didcomm.credentials.getAll()).find((r) => r.threadId === body.threadId && r.state === 'offer-received')
+    if (!record) throw new Error(`no offer on thread ${body.threadId}`)
+    const didCommSignedAttachment = !body.binding
+      ? undefined
+      : body.binding === 'jwk'
+        ? { jwk: await newHolderKey('P-256') }
+        : { kid: await newHolderDid(String(body.binding)) }
+    await agent.didcomm.credentials.acceptOffer({
+      credentialExchangeRecordId: record.id,
+      credentialFormats: (didCommSignedAttachment ? { sdJwtVc: { didCommSignedAttachment } } : { jsonld: {} }) as never,
+    })
+    return { id: record.id }
+  },
+  // What a finished exchange brought, by thread: an id for /verify
+  'POST /received-credential': async (body) => {
+    const exchange = (await agent.didcomm.credentials.getAll()).find((r) => r.threadId === body.threadId)
+    const stored = exchange?.credentials[0]
+    if (!stored) throw new Error(`no credential on thread ${body.threadId}: ${exchange?.state} ${exchange?.errorMessage}`)
+    return keep(
+      stored.credentialRecordType === 'sd-jwt-vc'
+        ? await agent.sdJwtVc.getById(stored.credentialRecordId)
+        : await agent.w3cCredentials.getById(stored.credentialRecordId),
+    )
+  },
+  // Holder: take what an OpenID4VCI link offers, each credential bound to a did:key or (binding 'jwk') a bare key
+  'POST /oid4vci/accept': async (body) => {
+    const api = agent.modules.openid4vc.holder
+    const offer = await api.resolveCredentialOffer(String(body.offer))
+    return takeCredentials(offer, await api.requestToken({ resolvedCredentialOffer: offer, txCode: (body.txCode as string | null) ?? undefined }), String(body.binding))
+  },
+  // The same after signing in: where to send the user, then the URL they came back to
+  'POST /oid4vci/sign-in': async (body) => {
+    const api = agent.modules.openid4vc.holder
+    const offer = await api.resolveCredentialOffer(String(body.offer))
+    const request = await api.resolveOpenId4VciAuthorizationRequest(offer, { clientId: String(body.clientId), redirectUri: String(body.redirectUri) })
+    if (!('authorizationRequestUrl' in request)) throw new Error('no URL to sign in at')
+    signIns.set(String(body.offer), { offer, request, clientId: String(body.clientId), redirectUri: String(body.redirectUri) })
+    return { url: request.authorizationRequestUrl }
+  },
+  'POST /oid4vci/signed-in': async (body) => {
+    const api = agent.modules.openid4vc.holder
+    const { offer, request, clientId, redirectUri } = signIns.get(String(body.offer))!
+    const { authorizationCode } = await api.parseAuthorizationCodeFromAuthorizationResponse({
+      authorizationResponseRedirectUrl: String(body.url),
+      resolvedCredentialOffer: offer,
+    }) as { authorizationCode: string }
+    const token = await api.requestToken({
+      resolvedCredentialOffer: offer,
+      code: authorizationCode,
+      clientId,
+      codeVerifier: request.codeVerifier,
+      redirectUri,
+      dpop: request.dpop,
+    })
+    return takeCredentials(offer, token, String(body.binding), clientId)
+  },
+  // Verifier: a credential this agent keeps (`id`), or a vc+jwt. Checks its status, where Credo can
+  'POST /verify': async (body) => {
+    if (body.vcJwt) {
+      const { isValid, error } = await agent.w3cV2Credentials.verifyCredential({ credential: String(body.vcJwt) } as never)
+      return { isValid, error: error ? String(error) : null }
+    }
+    const record = kept.get(String(body.id))
+    if (record instanceof credoCore.SdJwtVcRecord) {
+      const result = await agent.sdJwtVc.verify({ sdJwtVc: record.firstCredential.compact })
+      return { isValid: result.isValid, error: result.isValid ? null : String(result.error) }
+    }
+    if (record instanceof credoCore.MdocRecord) {
+      const result = await agent.mdoc.verify(record.firstCredential, {})
+      return { isValid: result.isValid, error: result.isValid ? null : String(result.error) }
+    }
+    const credential = (record as credoCore.W3cCredentialRecord).firstCredential
+    const { isValid, error } = await agent.w3cCredentials.verifyCredential({ credential, verifyCredentialStatus: false } as never)
+    return { isValid, error: error ? String(error) : null }
+  },
+
   'POST /reset': async () => {
     received.length = 0
     return {}
   },
+}
+
+async function newHolderKey(crv: 'P-256' | 'Ed25519') {
+  const type = crv === 'P-256' ? { kty: 'EC', crv } : { kty: 'OKP', crv }
+  return Kms.PublicJwk.fromPublicJwk((await agent.kms.createKey({ type: type as never })).publicJwk)
+}
+/** The DID URL of a new did:key's key. */
+async function newHolderDid(crv: string): Promise<string> {
+  const type = crv === 'P-256' ? { kty: 'EC', crv } : { kty: 'OKP', crv: 'Ed25519' }
+  const did = (await agent.dids.create({ method: 'key', options: { createKey: { type: type as never } } })).didState.did
+  if (!did) throw new Error('could not create a did:key')
+  return `${did}#${did.slice('did:key:'.length)}`
+}
+
+type Holder = typeof agent.modules.openid4vc.holder
+type Offer = Awaited<ReturnType<Holder['resolveCredentialOffer']>>
+type Token = Awaited<ReturnType<Holder['requestToken']>>
+type SignInRequest = { codeVerifier?: string; dpop?: Token['dpop'] }
+const signIns = new Map<string, { offer: Offer; request: SignInRequest; clientId: string; redirectUri: string }>()
+
+// Credentials it holds, for /verify
+const kept = new Map<string, unknown>()
+function keep(record: unknown) {
+  const id = crypto.randomUUID()
+  kept.set(id, record)
+  const credential = (record as { firstCredential: { prettyClaims?: unknown; issuerSignedNamespaces?: unknown; toJson?: () => unknown } }).firstCredential
+  return { id, claims: credential.prettyClaims ?? credential.issuerSignedNamespaces ?? credential.toJson?.() }
+}
+
+/** Ask for everything a token is good for, and tell the issuer that we took it. */
+async function takeCredentials(offer: Offer, token: Token, binding: string, clientId?: string) {
+  const api = agent.modules.openid4vc.holder
+  const taken = await api.requestCredentials({
+    resolvedCredentialOffer: offer,
+    ...token,
+    clientId,
+    credentialBindingResolver: async ({ credentialFormat, supportsJwk }) =>
+      supportsJwk && (binding === 'jwk' || credentialFormat === 'mso_mdoc')
+        ? { method: 'jwk', keys: [await newHolderKey('P-256')] }
+        : { method: 'did', didUrls: [await newHolderDid('Ed25519')] },
+  })
+  const credentials = []
+  let dpop = taken.dpop
+  for (const { record, credentialConfigurationId, notificationId } of taken.credentials) {
+    if (notificationId) {
+      await api.sendNotification({
+        metadata: offer.metadata,
+        notificationId,
+        accessToken: token.accessToken,
+        notificationEvent: 'credential_accepted' as never,
+        dpop,
+      })
+    }
+    credentials.push({ kind: credentialConfigurationId, ...keep(record) })
+  }
+  return { credentials }
 }
 
 const openidIssuers = new Map<string, string>()
