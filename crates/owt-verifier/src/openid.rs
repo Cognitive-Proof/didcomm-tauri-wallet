@@ -211,7 +211,7 @@ impl Verifier {
         };
         let mut metadata = json!({
             "vp_formats_supported": {
-                "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "ES256"], "kb-jwt_alg_values": ["EdDSA", "ES256"] },
+                "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "Ed25519", "ES256"], "kb-jwt_alg_values": ["EdDSA", "Ed25519", "ES256"] },
                 "mso_mdoc": { "issuerauth_alg_values": [-7, -8, -35], "deviceauth_alg_values": [-7, -8] },
             },
         });

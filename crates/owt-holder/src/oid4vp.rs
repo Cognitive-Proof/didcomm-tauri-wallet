@@ -89,6 +89,9 @@ pub struct OpenIdRequest {
     /// The verifier's key to encrypt the response to, and the content encryption, for `direct_post.jwt`.
     #[serde(default)]
     encryption: Option<(Value, String)>,
+    /// The algorithms the verifier takes for Key Binding JWTs, if it says.
+    #[serde(default)]
+    kb_algs: Vec<String>,
 }
 
 impl OpenIdRequest {
@@ -96,7 +99,7 @@ impl OpenIdRequest {
     pub fn public(&self) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or_default();
         if let Some(map) = value.as_object_mut() {
-            for key in ["nonce", "response_uri", "response_mode", "request_state", "encryption"] {
+            for key in ["nonce", "response_uri", "response_mode", "request_state", "encryption", "kb_algs"] {
                 map.remove(key);
             }
         }
@@ -301,6 +304,12 @@ impl Agent {
             response_mode,
             request_state: text("state").map(str::to_string),
             encryption,
+            kb_algs: ["dc+sd-jwt", "vc+sd-jwt"]
+                .iter()
+                .filter_map(|format| metadata["vp_formats_supported"][format]["kb-jwt_alg_values"].as_array())
+                .flatten()
+                .filter_map(|alg| alg.as_str().map(str::to_string))
+                .collect(),
         };
         {
             let mut store = self.store();
@@ -474,7 +483,7 @@ impl Agent {
                 }
             }
         }
-        let vp_token = self.dcql_vp_token(&query, &selected, &request.client_id, &request.nonce,
+        let vp_token = self.dcql_vp_token(&query, &selected, &request.client_id, &request.nonce, &request.kb_algs,
             Some((&request.response_uri, request.encryption.as_ref().map(|(key, _)| key))))?;
         let mut answer = json!({ "vp_token": vp_token });
         if let Some(state) = &request.request_state {
@@ -543,9 +552,9 @@ enum Signer {
 /// What this wallet supports, for a verifier that asks (`request_uri_method=post`).
 fn wallet_metadata() -> Value {
     json!({
-        "vp_formats_supported": { "mso_mdoc": { "issuerauth_alg_values": [-7, -35, -8], "deviceauth_alg_values": [-7, -8] }, "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "ES256"], "kb-jwt_alg_values": ["EdDSA", "ES256"] } },
+        "vp_formats_supported": { "mso_mdoc": { "issuerauth_alg_values": [-7, -35, -8], "deviceauth_alg_values": [-7, -8] }, "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "Ed25519", "ES256"], "kb-jwt_alg_values": ["EdDSA", "Ed25519", "ES256"] } },
         "client_id_prefixes_supported": ["decentralized_identifier", "x509_san_dns", "x509_hash", "redirect_uri"],
-        "request_object_signing_alg_values_supported": ["EdDSA", "ES256"],
+        "request_object_signing_alg_values_supported": ["EdDSA", "Ed25519", "ES256"],
         "authorization_encryption_alg_values_supported": ["ECDH-ES"],
         "authorization_encryption_enc_values_supported": ["A128GCM", "A256GCM"],
     })

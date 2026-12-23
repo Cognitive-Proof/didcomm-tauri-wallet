@@ -55,7 +55,7 @@ pub(crate) use proof::Nonces;
 
 const PRE_AUTHORIZED: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 /// What wallets sign with, for DPoP and to prove that they hold a key.
-const HOLDER_ALGS: [&str; 2] = ["EdDSA", "ES256"];
+const HOLDER_ALGS: [&str; 3] = ["EdDSA", "ES256", "Ed25519"];
 const MAX_BODY_BYTES: usize = 64 * 1024;
 const TX_CODE_LENGTH: u32 = 6;
 

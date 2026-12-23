@@ -39,6 +39,9 @@ struct Inner {
     events: Vec<String>,
     /// Encrypt answers, when asked to.
     encrypts: bool,
+    dpop_algs: Vec<&'static str>,
+    /// The DPoP proofs that came with credential requests.
+    dpop: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -78,12 +81,14 @@ impl Issuer {
             asked: vec![],
             events: vec![],
             encrypts: true,
+            dpop_algs: vec!["EdDSA"],
+            dpop: vec![],
         };
         let issuer = Self { url, inner: Arc::new(Mutex::new(inner)) };
         let app = Router::new()
             .route("/.well-known/openid-credential-issuer", get(|State(i): State<Issuer>| async move { Json(i.lock().metadata.clone()) }))
             .route("/.well-known/oauth-authorization-server", get(|State(i): State<Issuer>| async move {
-                Json(json!({ "issuer": i.url, "token_endpoint": format!("{}/token", i.url), "dpop_signing_alg_values_supported": ["EdDSA"] }))
+                Json(json!({ "issuer": i.url, "token_endpoint": format!("{}/token", i.url), "dpop_signing_alg_values_supported": i.lock().dpop_algs }))
             }))
             .route("/token", post(token))
             .route("/credential", post(|s: State<Issuer>, h: HeaderMap, b: Bytes| credential(s, "credential", h, b)))
@@ -151,6 +156,7 @@ async fn credential(State(issuer): State<Issuer>, path: &str, headers: HeaderMap
         serde_json::from_slice(&body).unwrap()
     };
     let token = headers["authorization"].to_str().unwrap().strip_prefix("DPoP ").unwrap().to_string();
+    inner.dpop.push(headers["dpop"].to_str().unwrap().into());
     inner.asked.push((path.to_string(), token, request.clone()));
     let Some(answer) = inner.answers.pop_front() else { return refuse("unexpected") };
     let (status, body) = answer(&request);
@@ -205,6 +211,24 @@ async fn copies_may_come_in_any_order_and_fewer_than_asked_for() {
     let copies: Vec<usize> = wallet.credentials().iter().map(|c| c.copies).collect();
     assert_eq!(copies, [3, 2, 1, 10]);
     assert_eq!(issuer.lock().events, ["credential_accepted"; 4]);
+}
+
+/// Ed25519 has two names (RFC 9864): the wallet uses the one the issuer knows.
+#[tokio::test]
+async fn algorithms_go_by_the_name_the_issuer_lists() {
+    let alg = |jwt: &str| serde_json::from_slice::<Value>(&b64url_decode(jwt.split('.').next().unwrap()).unwrap()).unwrap()["alg"].clone();
+    for (listed, expected) in [(vec!["ES256", "Ed25519"], "Ed25519"), (vec!["EdDSA", "Ed25519"], "Ed25519"), (vec!["EdDSA", "ES256"], "EdDSA"), (vec!["ES256"], "ES256")] {
+        let issuer = Issuer::start().await;
+        {
+            let mut inner = issuer.lock();
+            inner.metadata["credential_configurations_supported"]["a"]["proof_types_supported"]["jwt"]["proof_signing_alg_values_supported"] = json!(listed);
+            inner.dpop_algs = listed;
+        }
+        issuer.gives(|_| {});
+        assert_eq!(issuer.offer(&wallet(), &["a"]).await.state, OpenIdOfferState::Done, "{expected}");
+        let inner = issuer.lock();
+        assert_eq!((alg(inner.asked[0].2["proofs"]["jwt"][0].as_str().unwrap()), alg(&inner.dpop[0])), (json!(expected), json!(expected)));
+    }
 }
 
 #[tokio::test]

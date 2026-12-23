@@ -148,7 +148,7 @@ impl World {
     fn present(&self, credential: &str, audience: &str, nonce: &str) -> String {
         // An expired credential doesn't verify now, but its holder may present it all the same
         let vc = SdJwt::parse(credential).unwrap().verify_with(&LocalResolver, &[], 1_750_000_000).unwrap();
-        vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience, nonce, key: &self.key })).unwrap()
+        vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience, nonce, key: &self.key, algs: &[] })).unwrap()
     }
 
     async fn ask(&self, holder: &mut Holder) -> (Session, Message) {
@@ -310,7 +310,7 @@ async fn bad_presentations_over_didcomm() {
         ("by a thief", "signature", Box::new({ let c = good.clone(); move |_, a, n| {
             let thief = Ed25519KeyPair::generate().into();
             let vc = SdJwt::parse(&c).unwrap().verify(&LocalResolver).unwrap();
-            vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience: a, nonce: n, key: &thief })).unwrap()
+            vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience: a, nonce: n, key: &thief, algs: &[] })).unwrap()
         } })),
         // The disclosure says something else than the issuer signed
         ("altered", "does not refer to", Box::new({ let c = good.clone(); move |w, a, n| {

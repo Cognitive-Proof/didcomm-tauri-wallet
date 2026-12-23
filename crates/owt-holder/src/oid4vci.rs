@@ -514,7 +514,7 @@ impl Agent {
 
         let mut url = Url::parse(&endpoint).map_err(|_| problem("the authorization endpoint is not a URL"))?;
         if let Some(par) = &offer.par_endpoint {
-            let mut dpop = dpop_key.clone().map(|key| Dpop { key, nonce: None });
+            let mut dpop = dpop_key.clone().map(|key| Dpop::new(key, offer.dpop_alg.as_deref()));
             let (status, body) = self.oauth_call(&mut dpop, Method::POST, par, None, Body::Form(params)).await?;
             if !status.is_success() {
                 return Err(oauth_error("the issuer refused the sign-in request", &body));
@@ -566,7 +566,7 @@ impl Agent {
             ("code_verifier".to_string(), pending.code_verifier.clone()),
             ("client_id".to_string(), CLIENT_ID.to_string()),
         ];
-        let dpop = pending.dpop_key.map(|key| Dpop { key, nonce: None });
+        let dpop = pending.dpop_key.map(|key| Dpop::new(key, offer.dpop_alg.as_deref()));
         let outcome = self.redeem_openid_offer(&offer, form, dpop).await;
         self.finish_openid_offer(&offer, outcome, false)
     }
@@ -590,7 +590,7 @@ impl Agent {
         if let Some(tx_code) = tx_code {
             form.push(("tx_code".to_string(), tx_code.to_string()));
         }
-        let dpop = offer.dpop_alg.as_deref().map(|alg| Dpop { key: new_key(alg), nonce: None });
+        let dpop = offer.dpop_alg.as_deref().map(|alg| Dpop::new(new_key(alg), Some(alg)));
         let outcome = self.redeem_openid_offer(&offer, form, dpop).await;
         // A wrong transaction code may be retried; the issuer decides how often
         self.finish_openid_offer(&offer, outcome, offer.tx_code.is_some())
@@ -731,11 +731,7 @@ impl Agent {
         // takes them, which verifiers expect in a credential (HAIP), else named by did:key
         let mdoc = offered.format == "mso_mdoc";
         // An mdoc's device key: P-256 (HAIP) if the issuer takes it, else Ed25519
-        let alg = if mdoc {
-            if algs.is_empty() || algs.iter().any(|a| a == "ES256") { "ES256" } else { "EdDSA" }
-        } else {
-            pick_alg(algs).unwrap_or("EdDSA")
-        };
+        let alg = if mdoc && (algs.is_empty() || algs.iter().any(|a| a == "ES256")) { "ES256" } else { pick_alg(algs).unwrap_or("EdDSA") };
         let takes = |method: &str| methods.iter().any(|m| m == method);
         let by_did = !mdoc && (methods.is_empty() || takes("did:key") && !takes("jwk"));
         let mut claims = json!({ "aud": offer.credential_issuer, "iat": now_seconds() });
@@ -750,7 +746,7 @@ impl Agent {
         let mut proofs = Vec::new();
         for _ in 0..offer.batch_size.clamp(1, MAX_COPIES) {
             let key = new_key(alg);
-            let mut header = json!({ "typ": PROOF_TYP, "alg": key.alg() });
+            let mut header = json!({ "typ": PROOF_TYP, "alg": alg });
             let (kid, jwk) = if by_did { (Some(did_key_url(&key.public())), None) } else { (None, Some(key.public().to_jwk())) };
             match &kid {
                 Some(kid) => header["kid"] = json!(kid),
@@ -965,17 +961,24 @@ impl Grant {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct Dpop {
     key: SigningKey,
+    /// What the server calls the key's algorithm, if not by the usual name.
+    #[serde(default)]
+    alg: Option<String>,
     nonce: Option<String>,
 }
 
 impl Dpop {
+    fn new(key: SigningKey, alg: Option<&str>) -> Self {
+        Self { key, alg: alg.map(str::to_string), nonce: None }
+    }
+
     /// A proof for one request: the method and URL (without query or fragment), and the token's hash when it carries
     /// one.
     fn proof(&self, method: &Method, url: &str, access_token: Option<&str>) -> Result<String> {
         let mut htu = Url::parse(url).map_err(|_| problem(format!("not a URL: {url}")))?;
         htu.set_query(None);
         htu.set_fragment(None);
-        let header = json!({ "typ": "dpop+jwt", "alg": self.key.alg(), "jwk": self.key.public().to_jwk() });
+        let header = json!({ "typ": "dpop+jwt", "alg": self.alg.as_deref().unwrap_or(self.key.alg()), "jwk": self.key.public().to_jwk() });
         let mut claims = json!({ "jti": uuid::Uuid::new_v4().to_string(), "htm": method.as_str(), "htu": htu.as_str(), "iat": now_seconds() });
         if let Some(token) = access_token {
             claims["ath"] = json!(b64url_encode(Sha256::digest(token.as_bytes())));
@@ -1054,15 +1057,9 @@ fn random_token(bytes: usize) -> String {
     b64url_encode(buf)
 }
 
-/// The algorithm to sign with, of those offered: EdDSA first, else ES256.
+/// The algorithm to sign with, of those offered and as named there: Ed25519, also known as EdDSA, first, else ES256.
 fn pick_alg(offered: &[String]) -> Option<&'static str> {
-    if offered.iter().any(|a| a == "EdDSA" || a == "Ed25519") {
-        Some("EdDSA")
-    } else if offered.iter().any(|a| a == "ES256") {
-        Some("ES256")
-    } else {
-        None
-    }
+    ["Ed25519", "EdDSA", "ES256"].into_iter().find(|alg| offered.iter().any(|a| a == alg))
 }
 
 fn new_key(alg: &str) -> SigningKey {

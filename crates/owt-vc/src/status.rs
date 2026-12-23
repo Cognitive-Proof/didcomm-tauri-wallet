@@ -144,13 +144,13 @@ pub struct TokenStatusList {
 pub const STATUS_LIST_CWT_TYP: &str = "application/statuslist+cwt";
 
 /// The claims of a Token Status List, in either form.
-struct ListClaims {
-    sub: Option<String>,
+pub(crate) struct ListClaims {
+    pub sub: Option<String>,
     iat: Option<u64>,
     exp: Option<u64>,
     ttl: Option<u64>,
-    bits: u64,
-    lst: Vec<u8>,
+    pub bits: u64,
+    pub lst: Vec<u8>,
 }
 
 /// Who signed a list: a key named by `kid` (a DID URL), or an X.509 chain.
@@ -396,6 +396,8 @@ pub(crate) mod cose {
 
     use super::ListClaims;
     use crate::error::{invalid, malformed, Error, Result};
+    use crate::signing::Unsigned;
+    use crate::status_list::Validity;
     use crate::x509::Certificate;
 
     const ALG: i128 = 1;
@@ -431,6 +433,44 @@ pub(crate) mod cose {
 
     fn decode(bytes: &[u8]) -> Result<Cbor> {
         ciborium::from_reader(bytes).map_err(|e| malformed(format!("not CBOR: {e}")))
+    }
+
+    /// A COSE_Sign1 (tagged) of `payload` to be signed with `alg` (ES256 or EdDSA) by the first of `chain`.
+    pub(crate) fn prepare(typ: &str, payload: &Cbor, chain: &[Certificate], alg: &str) -> Result<Unsigned<Vec<u8>>> {
+        let encode = |value: &Cbor| {
+            let mut bytes = Vec::new();
+            ciborium::into_writer(value, &mut bytes).expect("writes to memory");
+            bytes
+        };
+        let alg: i64 = match alg {
+            "ES256" => -7,
+            "EdDSA" => -8,
+            other => return Err(Error::Unsupported(format!("a COSE_Sign1 signed with {other}"))),
+        };
+        let x5chain = match chain {
+            [] => return Err(invalid("a COSE_Sign1 without its signer's certificate")),
+            [one] => Cbor::Bytes(one.der().to_vec()),
+            many => Cbor::Array(many.iter().map(|c| Cbor::Bytes(c.der().to_vec())).collect()),
+        };
+        let int = |label: i128| Cbor::Integer(label.try_into().expect("a small number"));
+        let protected = Cbor::Bytes(encode(&Cbor::Map(vec![(int(ALG), alg.into()), (int(TYP), typ.into()), (int(X5CHAIN), x5chain)])));
+        let payload = Cbor::Bytes(encode(payload));
+        let signed = encode(&Cbor::Array(vec!["Signature1".into(), protected.clone(), Cbor::Bytes(vec![]), payload.clone()]));
+        Ok(Unsigned::new(signed, move |signature| {
+            encode(&Cbor::Tag(18, Box::new(Cbor::Array(vec![protected, Cbor::Map(vec![]), payload, Cbor::Bytes(signature.to_vec())]))))
+        }))
+    }
+
+    /// What [`status_list_claims`] reads. `lst` is compressed.
+    pub(crate) fn status_list_payload(uri: &str, validity: Validity, bits: u32, lst: Vec<u8>) -> Cbor {
+        let int = |label: i128| Cbor::Integer(label.try_into().expect("a small number"));
+        Cbor::Map(vec![
+            (int(SUB), uri.into()),
+            (int(EXP), validity.until.into()),
+            (int(IAT), validity.from.into()),
+            (int(TTL), validity.ttl.into()),
+            (int(STATUS_LIST), Cbor::Map(vec![("bits".into(), bits.into()), ("lst".into(), Cbor::Bytes(lst))])),
+        ])
     }
 
     impl Sign1 {
@@ -487,7 +527,7 @@ pub(crate) mod cose {
     }
 
     /// The claims of a status list CWT.
-    pub(super) fn status_list_claims(payload: &Cbor) -> Result<ListClaims> {
+    pub(crate) fn status_list_claims(payload: &Cbor) -> Result<ListClaims> {
         let claims = payload.as_map().ok_or_else(|| malformed("the CWT claims are not a map"))?;
         let list = label(claims, STATUS_LIST).and_then(Cbor::as_map).ok_or_else(|| malformed("no status_list in the status list"))?;
         Ok(ListClaims {
@@ -607,7 +647,10 @@ mod tests {
         assert!(credential.issuer_kid.starts_with("x5c:"));
         assert_eq!(credential.issuer_chain().unwrap()[0], pem("issuer"));
         assert_eq!(issue(None).verify_with(&LocalResolver, &anchors, NOW).unwrap().iss, "Test issuer");
-        assert!(issue(Some("https://elsewhere.example")).verify_with(&LocalResolver, &anchors, NOW).is_err(), "iss not in the certificate");
+        // An iss that isn't in the certificate says nothing: the issuer is whom the certificate names
+        let claimed = issue(Some("https://elsewhere.example")).verify_with(&LocalResolver, &anchors, NOW).unwrap();
+        assert_eq!((claimed.iss.as_str(), claimed.claims.get("iss")), ("Test issuer", None));
+        assert!(issue(Some("did:web:elsewhere.example")).verify_with(&LocalResolver, &anchors, NOW).is_err());
         assert!(issue(Some("https://issuer.example")).verify_with(&LocalResolver, &[pem("other-ca")], NOW).is_err(), "untrusted");
         assert!(issue(Some("https://issuer.example")).verify(&LocalResolver).is_err(), "no anchors");
 
@@ -648,6 +691,35 @@ mod tests {
         assert!(verify_token_status_list(&cwt("issuer", URI, 1, &statuses), URI, &did_credential(&did), &LocalResolver, &anchors, NOW).is_err());
         let did_list = token(&key, STATUS_LIST_JWT_TYP, json!({ "iss": did, "sub": URI, "status_list": { "bits": 1, "lst": b64url_encode(zlib(&statuses)) } }));
         assert!(read(did_list.as_bytes(), &anchors).is_err());
+    }
+
+    #[test]
+    fn a_list_for_mdocs_is_a_cwt() {
+        use crate::status_list::{ListKind, StatusList, Validity, MIN_LIST_SIZE};
+        let mut list = StatusList::new(URI, ListKind::Token, MIN_LIST_SIZE);
+        list.set(5, &Status::Revoked).unwrap();
+        list.set(6, &Status::Suspended).unwrap();
+        let validity = Validity { from: NOW, until: NOW + 600, ttl: 300 };
+        let unsigned = list.token_cwt(validity, &[pem("issuer")], "ES256").unwrap();
+        let signature = es256("issuer", unsigned.bytes());
+        let body = unsigned.finish(&signature);
+        assert_eq!(StatusList::read(&body).unwrap(), list);
+        let read = |body: &[u8], now: u64| verify_mdoc_list(body, URI, &[pem("issuer").to_base64()], &[pem("ca")], now);
+        let verified = read(&body, NOW).unwrap();
+        assert_eq!([4, 5, 6].map(|i| verified.status(i).unwrap()), [Status::Valid, Status::Revoked, Status::Suspended]);
+        assert_eq!((verified.ttl, verified.issued_at, verified.expires_at), (Some(300), Some(NOW), Some(NOW + 600)));
+        assert!(read(&body, NOW + 6000).is_err(), "expired");
+        // As ISO/IEC 18013-5 has it: 1 bit
+        let mut list = StatusList::new(URI, ListKind::TokenRevocation, MIN_LIST_SIZE);
+        assert!(list.set(5, &Status::Suspended).is_err());
+        list.set(5, &Status::Revoked).unwrap();
+        let unsigned = list.token_cwt(validity, &[pem("issuer")], "ES256").unwrap();
+        let signature = es256("issuer", unsigned.bytes());
+        let body = unsigned.finish(&signature);
+        assert_eq!(StatusList::read(&body).unwrap(), list);
+        let verified = read(&body, NOW).unwrap();
+        assert_eq!((verified.bits, [4, 5, 6].map(|i| verified.status(i).unwrap())), (1, [Status::Valid, Status::Revoked, Status::Valid]));
+        assert!(list.token_cwt(validity, &[], "ES256").is_err() && list.token_cwt(validity, &[pem("issuer")], "ES384").is_err());
     }
 
     #[test]

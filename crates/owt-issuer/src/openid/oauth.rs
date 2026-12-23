@@ -339,13 +339,13 @@ impl Issuer {
             "issuer": config.issuer(),
             "token_endpoint": config.at("token"),
             "token_endpoint_auth_methods_supported": ["none"],
-            "response_types_supported": [],
+            // Without a sign-in there is nowhere to ask for one, but some wallets (walt.id's) refuse metadata that names none
+            "response_types_supported": ["code"],
             "dpop_signing_alg_values_supported": super::HOLDER_ALGS,
             "pre-authorized_grant_anonymous_access_supported": true,
         });
         if self.signs_in() {
             grants.push("authorization_code");
-            metadata["response_types_supported"] = json!(["code"]);
             metadata["authorization_endpoint"] = json!(config.at("authorize"));
             metadata["pushed_authorization_request_endpoint"] = json!(config.at("par"));
             metadata["require_pushed_authorization_requests"] = json!(true);

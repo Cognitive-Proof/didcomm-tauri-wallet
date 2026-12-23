@@ -767,7 +767,7 @@ impl Agent {
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
         let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
-        let vp_token = self.dcql_vp_token(&query, &shown, &audience, &nonce, None)?;
+        let vp_token = self.dcql_vp_token(&query, &shown, &audience, &nonce, &[], None)?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
@@ -775,9 +775,9 @@ impl Agent {
     }
 
     /// A DCQL `vp_token`: for each Credential Query, the chosen credential (`chosen` names them all) with only the claims asked for, and a
-    /// Key Binding JWT for this audience and nonce when it is bound to a key of ours.
+    /// Key Binding JWT for this audience and nonce when it is bound to a key of ours, by an algorithm of `algs`.
     pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, audience: &str, nonce: &str,
-        response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
+        algs: &[String], response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
         let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
         let mut store = self.store();
         let selection = Self::dcql_selection(&store, query, chosen, response.is_some())?;
@@ -787,7 +787,7 @@ impl Agent {
         for (query_id, m) in selection {
             let record = store.data.credentials.iter().find(|c| c.id == m.credential_id).unwrap();
             let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
-            let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key });
+            let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key, algs });
             let presentation = match &record.credential {
                 StoredCredential::SdJwt(vc) => vc.present(&m.disclose, key_binding),
                 StoredCredential::Mdoc(doc) => {

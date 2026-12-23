@@ -24,7 +24,7 @@ use owt_issuer::{
     OpenIdOptions, Order, SessionState, Signer, State, StatusPolicy,
 };
 use owt_vc::sdjwt::SdJwt;
-use owt_vc::status::{sd_jwt_status, verify_list_for, Status, StatusReference};
+use owt_vc::status::{sd_jwt_status, verify_list_for, verify_mdoc_list, Status, StatusReference};
 use owt_vc::status_list::MIN_LIST_SIZE;
 use owt_vc::x509::Certificate;
 use owt_vc::{w3c, PathElement};
@@ -1429,16 +1429,18 @@ async fn kinds_and_signers_must_fit() {
 
 // --- Status lists --------------------------------------------------------------------------------------------------
 
+type Published = HashMap<String, (Vec<u8>, u64)>;
+
 /// Where a test publishes: it can be out of order, or put back what was there before.
 #[derive(Clone, Default)]
 struct Bucket {
-    lists: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    lists: Arc<Mutex<Published>>,
     down: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl ListPublisher for Bucket {
-    async fn published(&self, name: &str) -> owt_agent::Result<Option<(String, u64)>> {
+    async fn published(&self, name: &str) -> owt_agent::Result<Option<(Vec<u8>, u64)>> {
         Ok(self.lists.lock().unwrap().get(name).cloned())
     }
     async fn publish(&self, name: &str, list: SignedList, over: Option<u64>) -> owt_agent::Result<()> {
@@ -1498,6 +1500,47 @@ async fn entries_are_given_out_once_and_in_no_telling_order() {
     assert_eq!(places.iter().collect::<HashSet<_>>().len(), 70);
 }
 
+/// ISO/IEC 18013-5 has the lists of mdocs as CWTs. What was published for them as a JWT, before that was so, stays one.
+#[tokio::test]
+async fn the_lists_of_mdocs_are_cwts() {
+    let world = World::new().await;
+    let holder = Holder::key(P256KeyPair::generate().public());
+    let issue = || async { world.issuer.issue("mdl", &mdl().claims.unwrap(), Some(&holder)).await.unwrap().issuance };
+    let issued = issue().await;
+    let storage = world.agent.storage();
+    let list = storage.find("status-list", &Tags::new()).await.unwrap().remove(0);
+    let uri = format!("https://status.example/lists/{}", list.id);
+    let get = || async { world.http.get(world.hosts.locate(&uri).unwrap()).send().await.unwrap() };
+    let signer = [Certificate::parse(&file("signer.pem")).unwrap().to_base64()];
+    let revoked = |body: &[u8]| {
+        let list = verify_mdoc_list(body, &uri, &signer, &[ca()], now_seconds()).unwrap();
+        (0..MIN_LIST_SIZE.into()).filter(|index| list.status(*index).unwrap() == Status::Revoked).count()
+    };
+    let published = get().await;
+    assert_eq!(published.headers()["content-type"], "application/statuslist+cwt");
+    let body = published.bytes().await.unwrap();
+    assert!(!body.starts_with(b"ey") && revoked(&body) == 0);
+    world.issuer.set_status(&issued.id, State::Revoked).await.unwrap();
+    assert_eq!(revoked(&get().await.bytes().await.unwrap()), 1);
+
+    // As if it was made before
+    let mut old = storage.get("status-list", &list.id).await.unwrap().unwrap();
+    (old.value["form"], old.value["kind"]) = (json!("jwt"), json!("token"));
+    old.tags = old.tags.into_iter().map(|(name, value)| (name, value.replace("TokenRevocation Cwt", "Token Jwt"))).collect();
+    let published = storage.get("published-status-list", &list.id).await.unwrap().unwrap();
+    storage.commit(vec![Write::Put(old), Write::Delete { kind: published.kind, id: published.id, version: published.version }]).await.unwrap();
+    let other = issue().await;
+    assert_eq!(storage.find("status-list", &Tags::new()).await.unwrap().len(), 2, "new ones get a list of their own");
+    world.issuer.set_status(&other.id, State::Revoked).await.unwrap();
+    let mut publication = storage.get("status-list-publication", &list.id).await.unwrap().unwrap();
+    publication.value["signed_at"] = json!(0);
+    storage.commit(vec![Write::Put(publication)]).await.unwrap();
+    assert_eq!(world.issuer.refresh_lists().await.unwrap(), 1);
+    let published = get().await;
+    assert_eq!(published.headers()["content-type"], "application/statuslist+jwt");
+    assert_eq!(revoked(&published.bytes().await.unwrap()), 1);
+}
+
 #[tokio::test]
 async fn a_new_list_is_ready_before_the_last_is_full() {
     let world = World::new().await;
@@ -1530,7 +1573,7 @@ async fn a_change_that_could_not_be_published_is_made_up_for() {
     let name = uri.rsplit('/').next().unwrap().to_string();
     let read = || {
         let body = bucket.lists.lock().unwrap()[&name].0.clone();
-        verify_list_for(body.as_bytes(), &uri, &world.p256, &[], &LocalResolver, &[], now_seconds()).unwrap().status(index).unwrap()
+        verify_list_for(&body, &uri, &world.p256, &[], &LocalResolver, &[], now_seconds()).unwrap().status(index).unwrap()
     };
     let old = bucket.lists.lock().unwrap()[&name].0.clone();
 

@@ -1,5 +1,6 @@
-//! DID documents and the DID methods a DIDComm v2 wallet needs locally: did:peer:2, did:peer:4 and did:key.
+//! DID documents and the DID methods a DIDComm v2 wallet needs locally: did:peer:2, did:peer:4, did:key and did:jwk.
 
+pub mod jwk;
 pub mod key;
 pub mod peer;
 pub mod web;
@@ -215,7 +216,7 @@ pub trait DidResolver {
     fn resolve(&self, did: &str) -> Result<DidDoc>;
 }
 
-/// Resolves the DID methods that need no network: did:peer:2, long form did:peer:4 and did:key.
+/// Resolves the DID methods that need no network: did:peer:2, long form did:peer:4, did:key and did:jwk.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LocalResolver;
 
@@ -233,6 +234,8 @@ pub fn resolve_local(did: &str) -> Result<DidDoc> {
         peer::resolve_peer2(did)
     } else if did.starts_with("did:key:") {
         key::resolve_did_key(did)
+    } else if did.starts_with("did:jwk:") {
+        jwk::resolve_did_jwk(did)
     } else {
         Err(Error::DidResolution { did: did.into(), reason: "unsupported DID method".into() })
     }
