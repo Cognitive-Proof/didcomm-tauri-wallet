@@ -387,7 +387,8 @@ pub fn derive(credential: &VerifiedSdCredential, reveal: &[String], loader: &dyn
 }
 
 fn check_disclosed(original: &Value, derived: &Value, planned: &Disclosure) -> Result<()> {
-    fn shown(document: &Value) -> Result<(Vec<(String, Value)>, Map<String, Value>)> {
+    type Leaves = Vec<(String, Value)>;
+    fn shown(document: &Value) -> Result<(Leaves, Map<String, Value>)> {
         let mut top = document.as_object().cloned().ok_or_else(|| malformed("not a JSON object"))?;
         top.shift_remove("proof");
         let mut out = vec![];
