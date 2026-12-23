@@ -39,11 +39,14 @@ pub struct AgentConfig {
     pub test_roots: Vec<String>,
     /// Who vouches for this app towards issuers that take genuine wallets only.
     pub attester: crate::oid4vci::AttestedBy,
+    /// The transactions this app can ask the person about, and shows them all of ([`crate::OpenIdRequest::transactions`]):
+    /// payments, say. Requests with others are refused; so with none, all are.
+    pub transaction_types: Vec<owt_vc::transaction::TransactionType>,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default(), test_roots: vec![], attester: Default::default() }
+        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default(), test_roots: vec![], attester: Default::default(), transaction_types: vec![] }
     }
 }
 
@@ -124,6 +127,7 @@ pub(crate) struct Inner {
     /// Held while asking an issuer for deferred credentials.
     pub(crate) collecting: tokio::sync::Mutex<()>,
     pub(crate) attester: crate::oid4vci::AttestedBy,
+    pub(crate) transaction_types: Vec<owt_vc::transaction::TransactionType>,
 }
 
 /// Dereferences to the framework's agent. Where both have a method (`connections`, `subscribe`), the wallet's is the
@@ -179,6 +183,7 @@ impl Agent {
             websocket_only: Default::default(),
             collecting: Default::default(),
             attester: config.attester,
+            transaction_types: config.transaction_types,
         });
         let _ = link.0.set(Arc::downgrade(&inner));
         Ok(Self { inner })

@@ -657,6 +657,13 @@ async function openidRequestCard(request) {
     cert ? el('div', { cls: 'small', text: `Certificate ${cert.subject}, issued under ${cert.trusted_via}, which you trust` }) : null,
     request.verifier_name ? el('div', { cls: 'muted small', text: `"${request.verifier_name}" is the name the verifier gives itself.` }) : null,
   )
+  // Shown whether or not we can answer: it is what the request is about
+  const transactions = request.transactions ?? []
+  for (const { title, details } of transactions) {
+    const dl = el('dl', { cls: 'claims' })
+    for (const [label, value] of details) dl.append(el('dt', { text: label }), el('dd', { text: value }))
+    card.append(el('div', { cls: 'transaction' }, el('div', { cls: 'title', text: `You are asked to agree to: ${title}` }), dl))
+  }
   let preview = null
   try {
     preview = await invoke('openid_request_preview', { id: request.id })
@@ -671,6 +678,8 @@ async function openidRequestCard(request) {
         dl.append(el('dt', { text: pathText(path) }), el('dd', {}, claimValue(value)))
       }
       card.append(el('div', { cls: 'small muted', text: `${query}: ${shared.credential_type} from ${shortDid(shared.issuer)}` }), dl)
+      const agreed = (shared.agrees_to ?? []).map((place) => transactions[place].title)
+      if (agreed.length) card.append(el('div', { cls: 'small', text: `Used to agree to: ${agreed.join(', ')}` }))
     }
   }
   card.append(
@@ -683,9 +692,9 @@ async function openidRequestCard(request) {
         await refreshInbox()
       }, 'danger'),
       preview
-        ? button('Share', async () => {
+        ? button(transactions.length ? 'Agree and share' : 'Share', async () => {
             const sent = await invoke('present_openid_request', { id: request.id, chosen: shownCredentials(preview) })
-            notify(sent.redirect_uri ? `Presentation sent. The verifier continues at ${sent.redirect_uri}` : 'Presentation sent')
+            notify(sent.redirect_uri ? `Presentation sent. The verifier continues at ${sent.redirect_uri}` : transactions.length ? 'You agreed, and the presentation is sent' : 'Presentation sent')
             await refreshInbox()
           }, 'primary')
         : null,

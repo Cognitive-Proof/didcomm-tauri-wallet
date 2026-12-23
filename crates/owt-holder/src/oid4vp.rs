@@ -14,6 +14,10 @@
 //!   certificate must name that DNS name (and the answer go to that host), or be the one with that hash.
 //! - `redirect_uri:<uri>`: an unsigned request that names no one; the response goes back to that URI only.
 //!
+//! A request may ask the user to agree to something with a credential, such as a payment (transaction data). The wallet
+//! takes those types its app can show ([`AgentConfig::transaction_types`](crate::AgentConfig::transaction_types)), all of
+//! which is in [`OpenIdRequest::transactions`], and signs them with the presentation.
+//!
 //! Not yet: verifier attestations, trust lists (LoTL), certificate revocation, Presentation Exchange over
 //! OpenID4VP, the Digital Credentials API, and formats other than SD-JWT VC.
 
@@ -24,13 +28,14 @@ use owt_didcomm::jwe::ecdh_es_compact;
 use owt_didcomm::jws::Jwt;
 use owt_didcomm::message::now_seconds;
 use owt_vc::dcql::DcqlQuery;
+use owt_vc::transaction::Transaction;
 use owt_vc::x509::{verify_chain, Certificate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::agent::{Agent, AgentEvent};
-use crate::credentials::{as_chosen, problem, SharedCredential};
+use crate::credentials::{as_chosen, problem, Binding, SharedCredential};
 use crate::error::{AgentError, Result};
 use crate::oid4vci::checked_url;
 
@@ -72,6 +77,9 @@ pub struct OpenIdRequest {
     #[serde(default)]
     pub certificate: Option<VerifierCertificate>,
     pub dcql_query: Value,
+    /// What answering agrees to, besides sharing: the user must have seen all of it.
+    #[serde(default)]
+    pub transactions: Vec<Transaction>,
     pub state: OpenIdRequestState,
     /// What was shared, by Credential Query, once sent.
     pub shared: Option<Value>,
@@ -206,7 +214,7 @@ impl Agent {
                 let mut params = Map::new();
                 for (k, v) in &query {
                     // Objects arrive as JSON strings
-                    let value = if matches!(k.as_str(), "dcql_query" | "client_metadata") { serde_json::from_str(v).unwrap_or(json!(v)) } else { json!(v) };
+                    let value = if matches!(k.as_str(), "dcql_query" | "client_metadata" | "transaction_data") { serde_json::from_str(v).unwrap_or(json!(v)) } else { json!(v) };
                     params.insert(k.clone(), value);
                 }
                 (params, None)
@@ -233,10 +241,6 @@ impl Agent {
         if params.contains_key("redirect_uri") {
             return Err(problem(format!("the request has a redirect_uri, which {response_mode} does not go with")));
         }
-        // What the user would agree to with it isn't something we know how to show, or to sign
-        if params.contains_key("transaction_data") {
-            return Err(problem("the request has transaction data to agree to, which this wallet can't show"));
-        }
         // A verifier known by the address it is answered at need not say it twice (5.9.3)
         let response_uri = text("response_uri")
             .or_else(|| client_id.strip_prefix(REDIRECT_URI_PREFIX))
@@ -247,7 +251,7 @@ impl Agent {
             return Err(problem("the request uses Presentation Exchange, which this wallet answers over DIDComm only; OpenID4VP needs DCQL"));
         }
         let dcql_query = params.get("dcql_query").cloned().ok_or_else(|| problem("the request has no dcql_query"))?;
-        DcqlQuery::parse(&dcql_query).map_err(|e| problem(e.to_string()))?;
+        let query = DcqlQuery::parse(&dcql_query).map_err(|e| problem(e.to_string()))?;
 
         // Who the verifier is
         let verifier = match (&signed_by, client_id.strip_prefix(REDIRECT_URI_PREFIX)) {
@@ -269,6 +273,15 @@ impl Agent {
                 checked_url(redirect, "client_id")?.host_str().unwrap_or_default().to_string()
             }
             (None, None) => return Err(problem(format!("an unsigned request from {client_id}: only redirect_uri verifiers may send one"))),
+        };
+
+        let transactions = match params.get("transaction_data").map(|data| self.read_transactions(data, &query)) {
+            None => vec![],
+            Some(Ok(transactions)) => transactions,
+            Some(Err(error)) => {
+                self.answer_with_error(&response_uri, text("state"), "invalid_transaction_data").await;
+                return Err(problem(format!("the request asks to agree to something this wallet can't show: {error}")));
+            }
         };
 
         let metadata = params.get("client_metadata").cloned().unwrap_or_default();
@@ -296,6 +309,7 @@ impl Agent {
                 _ => None,
             },
             dcql_query,
+            transactions,
             state: OpenIdRequestState::RequestReceived,
             shared: None,
             error: None,
@@ -321,6 +335,19 @@ impl Agent {
         let can_answer = self.openid_request_preview(&record.id, &BTreeMap::new()).is_ok();
         self.emit(AgentEvent::OpenIdRequestUpdated { request: record.public(), can_answer });
         Ok(record)
+    }
+
+    fn read_transactions(&self, data: &Value, query: &DcqlQuery) -> owt_vc::Result<Vec<Transaction>> {
+        let malformed = || owt_vc::Error::Invalid("transaction_data is not a list of strings".into());
+        let entries = data.as_array().filter(|entries| !entries.is_empty()).ok_or_else(malformed)?;
+        entries.iter().map(|entry| Transaction::read(entry.as_str().ok_or_else(malformed)?, &self.inner.transaction_types, query)).collect()
+    }
+
+    /// Tell a verifier that it gets no presentation, best effort.
+    async fn answer_with_error(&self, response_uri: &str, state: Option<&str>, error: &str) {
+        let mut form = vec![("error", error)];
+        form.extend(state.map(|state| ("state", state)));
+        let _ = self.http().post(response_uri).form(&form).send().await;
     }
 
     /// Who signed a request object, checked against the identity its client_id claims.
@@ -461,18 +488,30 @@ impl Agent {
     pub fn openid_request_preview(&self, id: &str, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
         let request = self.openid_request(id)?;
         let query = DcqlQuery::parse(&request.dcql_query).map_err(|e| problem(e.to_string()))?;
-        self.dcql_preview(&query, chosen, true, &request.kb_algs)
+        self.request_preview(&request, &query, chosen)
+    }
+
+    fn request_preview(&self, request: &OpenIdRequest, query: &DcqlQuery, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
+        let mut preview = self.dcql_preview(query, chosen, true, &request.kb_algs)?;
+        // Each transaction is agreed to with one credential
+        for (place, transaction) in request.transactions.iter().enumerate() {
+            let id = transaction.credential_ids.iter().find(|id| preview.contains_key(*id)).ok_or_else(|| {
+                problem(format!("nothing that would be shared is a credential to agree to the {} with", transaction.title.to_lowercase()))
+            })?;
+            preview.get_mut(id).unwrap().agrees_to.push(place);
+        }
+        Ok(preview)
     }
 
     /// Send the presentations: each chosen credential with only the claims asked for, bound to this verifier
-    /// (its client_id) and nonce. `chosen` is as in [`Agent::accept_proof_request`]. Returns the request with `redirect_uri` set if the verifier gave one.
+    /// (its client_id) and nonce. This also agrees to the request's [`OpenIdRequest::transactions`]. `chosen` is as in [`Agent::accept_proof_request`]. Returns the request with `redirect_uri` set if the verifier gave one.
     pub async fn accept_openid_request(&self, id: &str, chosen: &BTreeMap<String, String>) -> Result<OpenIdRequest> {
         let request = self.openid_request(id)?;
         if request.state != OpenIdRequestState::RequestReceived {
             return Err(problem(format!("the request is {:?}", request.state)));
         }
         let query = DcqlQuery::parse(&request.dcql_query).map_err(|e| problem(e.to_string()))?;
-        let preview = self.dcql_preview(&query, chosen, true, &request.kb_algs)?;
+        let preview = self.request_preview(&request, &query, chosen)?;
         let selected = as_chosen(&preview, chosen)?;
         // Refresh status only for selected mdocs. Never silently substitute a different credential after consent.
         for shared in preview.values() {
@@ -485,7 +524,12 @@ impl Agent {
                 }
             }
         }
-        let vp_token = self.dcql_vp_token(&query, &selected, &request.client_id, &request.nonce, &request.kb_algs,
+        let transactions = preview
+            .iter()
+            .map(|(id, shared)| (id.clone(), shared.agrees_to.iter().map(|place| request.transactions[*place].encoded.clone()).collect()))
+            .collect();
+        let binding = Binding { audience: &request.client_id, nonce: &request.nonce, algs: &request.kb_algs, transactions: &transactions };
+        let vp_token = self.dcql_vp_token(&query, &selected, &binding,
             Some((&request.response_uri, request.encryption.as_ref().map(|(key, _)| key))))?;
         let mut answer = json!({ "vp_token": vp_token });
         if let Some(state) = &request.request_state {
@@ -536,11 +580,7 @@ impl Agent {
         if request.state != OpenIdRequestState::RequestReceived {
             return Err(problem(format!("the request is {:?}", request.state)));
         }
-        let mut form = vec![("error".to_string(), "access_denied".to_string())];
-        if let Some(state) = &request.request_state {
-            form.push(("state".into(), state.clone()));
-        }
-        let _ = self.http().post(&request.response_uri).form(&form).send().await;
+        self.answer_with_error(&request.response_uri, request.request_state.as_deref(), "access_denied").await;
         self.update_openid_request(id, |r| r.state = OpenIdRequestState::Declined)
     }
 }
@@ -587,7 +627,7 @@ mod tests {
         let mut header = Map::from_iter([("kid".to_string(), json!(owt_didcomm::did::key::did_key_url(&public)))]);
         header.extend(typ.map(|typ| ("typ".to_string(), json!(typ))));
         let mut claims = json!({
-            "client_id": client_id, "response_type": "vp_token", "response_mode": "direct_post", "response_uri": "https://verifier.example/post", "nonce": "n-0S6",
+            "client_id": client_id, "response_type": "vp_token", "response_mode": "direct_post", "response_uri": "http://127.0.0.1:9/post", "nonce": "n-0S6",
             "dcql_query": { "credentials": [{ "id": "id", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/id"] } }] },
         });
         claims.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
@@ -604,7 +644,7 @@ mod tests {
         let refused = [
             (signed_request(None, json!({})), "missing"),
             (signed_request(Some("JWT"), json!({})), "typ"),
-            (signed_request(Some(REQUEST_OBJECT_TYP), json!({ "transaction_data": ["eyJ0eXBlIjoicGF5bWVudCJ9"] })), "transaction data"),
+            (signed_request(Some(REQUEST_OBJECT_TYP), json!({ "transaction_data": ["eyJ0eXBlIjoicGF5bWVudCJ9"] })), "can't show"),
             (signed_request(Some(REQUEST_OBJECT_TYP), json!({ "redirect_uri": "https://verifier.example/back" })), "redirect_uri"),
         ];
         for (link, why) in refused {

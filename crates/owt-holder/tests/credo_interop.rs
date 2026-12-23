@@ -1326,6 +1326,31 @@ async fn openid4vp_direct_post_and_decline() {
     assert!(agent.accept_openid_request(&request.id, &Default::default()).await.is_err());
 }
 
+/// A payment to agree to: Credo verifies what our wallet signed of it.
+#[tokio::test]
+async fn openid4vp_transaction_data_from_credo() {
+    let Some(credo) = Credo::start().await else { return };
+    let agent = Agent::open(AgentConfig { transaction_types: owt_holder::TransactionType::known(), ..Default::default() }).unwrap();
+    let (link, _, _) = openid_offer(&credo, json!({ "given_name": "Ann", "family_name": "Smith", "age_over_18": true }), false).await;
+    let offer = agent.receive_openid_offer(&link).await.unwrap();
+    agent.accept_openid_offer(&offer.id, None).await.unwrap();
+    for alg in [None, Some(json!(["sha-256"]))] {
+        let mut payment = json!({
+            "type": "org.waltid.transaction-data.payment-authorization", "credential_ids": ["identity"],
+            "merchant_name": "Shop", "amount": "42.00", "currency": "EUR",
+        });
+        if let Some(alg) = alg {
+            payment["transaction_data_hashes_alg"] = alg;
+        }
+        let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "transactionData": [payment] })).await;
+        let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+        assert_eq!(request.transactions[0].details[1], ("Amount".to_string(), "42.00".to_string()));
+        agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
+        let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+        assert_eq!(session["transactionData"], json!([{ "decoded": payment, "credentialId": "identity" }]), "{session}");
+    }
+}
+
 /// An unsigned request (redirect_uri client) is taken only when the answer goes back to that URI; one claiming a
 /// DID without a signature is refused.
 #[tokio::test]

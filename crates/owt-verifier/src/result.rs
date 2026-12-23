@@ -35,6 +35,9 @@ pub struct PresentedCredential {
     pub valid_until: Option<u64>,
     pub status: CredentialStatus,
     pub trust: IssuerTrust,
+    /// The transaction data that the holder agreed to with it, as we asked ([`crate::OpenIdOptions::transaction_data`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agreed_to: Vec<Value>,
 }
 
 impl PresentedCredential {

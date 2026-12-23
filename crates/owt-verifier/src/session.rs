@@ -98,6 +98,9 @@ pub(crate) enum Via {
         encrypted: bool,
         redirect_uri: Option<String>,
         response_code: String,
+        /// The entries of the request's `transaction_data`, as the wallet gets and signs them.
+        #[serde(default)]
+        transaction_data: Vec<String>,
     },
 }
 

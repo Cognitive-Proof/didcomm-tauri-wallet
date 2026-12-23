@@ -287,6 +287,7 @@ impl Agent {
                 reason: Some(item.reason.clone()),
                 always: shown.always,
                 missing: shown.missing,
+                ..Default::default()
             })
         }).collect())
     }

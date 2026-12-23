@@ -179,7 +179,11 @@ impl Wallet {
     }
 
     async fn attested(world: &World, attester: AttestedBy) -> Self {
-        let agent = owt_holder::Agent::open(owt_holder::AgentConfig { hosts: world.hosts.clone(), attester, ..Default::default() }).unwrap();
+        Self::with(world, owt_holder::AgentConfig { attester, ..Default::default() }).await
+    }
+
+    async fn with(world: &World, config: owt_holder::AgentConfig) -> Self {
+        let agent = owt_holder::Agent::open(owt_holder::AgentConfig { hosts: world.hosts.clone(), ..config }).unwrap();
         agent.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
         agent.trust_certificate_for(&file("ca.pem"), &[TrustUse::Issuers]).unwrap();
         let events = agent.subscribe();
@@ -617,6 +621,60 @@ async fn our_wallet_shares_what_was_previewed_or_nothing() {
         wallet.agent.accept_proof_request(&request, &second).await.unwrap();
         let answered = tokio::time::timeout(TIMEOUT, verifier.finished(&asked.id)).await.unwrap().unwrap();
         assert!(answered.credentials().is_some(), "{answered:?}");
+    }
+}
+
+/// A payment, from the verifier that asks for it to the wallet that agrees to it with a credential, and back.
+#[tokio::test]
+async fn our_wallet_agrees_to_a_payment() {
+    use owt_holder::TransactionType;
+    use owt_verifier::{OpenIdConfig, OpenIdOptions};
+    let world = World::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let key = P256KeyPair::generate();
+    let openid = OpenIdConfig::with_did(&url, &did_key_url(&key.public()), key.into()).unwrap();
+    let verifier = Verifier::new(&world.agent, VerifierConfig { openid: Some(openid), ..Default::default() }).unwrap();
+    let app = verifier.openid_router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut wallet = Wallet::with(&world, owt_holder::AgentConfig { transaction_types: TransactionType::known(), ..Default::default() }).await;
+    let (_, connection) = wallet.connect(&world).await;
+    world.issuer.offer_by_didcomm(&connection, identity(), None).await.unwrap();
+    let offer = wallet.offered().await;
+    wallet.agent.accept_credential_offer(&offer).await.unwrap();
+    wallet.received().await;
+
+    // Either could be agreed with, but only the second is asked for in an answer
+    let query = |id: &str, vct: &str| json!({ "id": id, "format": "dc+sd-jwt", "meta": { "vct_values": [vct] } });
+    let dcql = json!({ "credentials": [query("card", "https://bank.example/card"), query("identity", VCT)], "credential_sets": [{ "options": [["card"], ["identity"]] }] });
+    let payment = json!({
+        "type": "org.waltid.transaction-data.payment-authorization", "credential_ids": ["card", "identity"], "transaction_data_hashes_alg": ["sha-256"],
+        "merchant_name": "Shop", "amount": "42.00", "currency": "EUR",
+    });
+    let ask = |data: &Value| verifier.request_by_openid(dcql.clone(), OpenIdOptions { transaction_data: vec![data.clone()], ..Default::default() });
+    let asked = ask(&payment).await.unwrap();
+    let request = wallet.agent.receive_openid_request(&asked.link).await.unwrap();
+    let details: Vec<_> = request.transactions[0].details.iter().map(|(label, value)| format!("{label}: {value}")).collect();
+    assert_eq!((request.transactions[0].title.as_str(), details.join(", ").as_str()), ("Payment", "Pay to: Shop, Amount: 42.00, Currency: EUR"));
+    let preview = wallet.agent.openid_request_preview(&request.id, &Default::default()).unwrap();
+    assert_eq!(preview["identity"].agrees_to, [0]);
+    let shown = preview.into_iter().map(|(query, shared)| (query, shared.credential_id)).collect();
+    wallet.agent.accept_openid_request(&request.id, &shown).await.unwrap();
+    let answered = verifier.session(&asked.session.id).await.unwrap();
+    assert_eq!(answered.credentials().unwrap_or_else(|| panic!("{answered:?}"))[0].agreed_to, std::slice::from_ref(&payment));
+
+    // What a wallet can't show, it refuses, and says so: a type it doesn't know, or any if its app has none
+    let mut unknown = payment.clone();
+    unknown["type"] = json!("urn:example:payment");
+    let plain = Wallet::new(&world).await;
+    for (wallet, data) in [(&wallet, &unknown), (&plain, &payment)] {
+        let asked = ask(data).await.unwrap();
+        let before = wallet.agent.openid_requests().len();
+        assert!(wallet.agent.receive_openid_request(&asked.link).await.unwrap_err().to_string().contains("can't show"));
+        assert_eq!(wallet.agent.openid_requests().len(), before);
+        let declined = verifier.session(&asked.session.id).await.unwrap();
+        assert_eq!(declined.state, owt_verifier::SessionState::Declined { reason: "invalid_transaction_data".into() });
     }
 }
 

@@ -12,6 +12,7 @@
 //!   shows only some claims, and present it with an `eddsa-rdfc-2022` proof.
 //! - [`status`]: revocation and suspension: Token Status List (SD-JWT VC) and Bitstring Status List (JSON-LD); and
 //!   [`status_list`]: such lists as their issuer keeps them.
+//! - [`transaction`]: what a verifier asks the holder to agree to with a credential, such as a payment.
 //! - [`signing`]: issuing with a key that is elsewhere: every format is prepared, signed, then finished.
 //!
 //! No I/O: DIDs resolve through [`owt_didcomm::DidResolver`].
@@ -30,6 +31,7 @@ pub mod signing;
 pub mod status;
 pub mod status_list;
 pub mod time;
+pub mod transaction;
 pub mod trqp;
 pub mod w3c;
 pub mod x509;

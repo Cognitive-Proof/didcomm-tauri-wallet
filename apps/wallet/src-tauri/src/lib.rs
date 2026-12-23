@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use owt_holder::{
     backup, Agent, AgentConfig, BackupStatus, BasicMessageRecord, Connection, CredentialExchange, CredentialSummary, Hosts, Invitation, Mediation,
-    Migration, ProofExchange, SharedCredential, SlotKind, Unlock,
+    Migration, ProofExchange, SharedCredential, SlotKind, TransactionType, Unlock,
 };
 use serde::Serialize;
 use serde_json::Value;
@@ -81,7 +81,7 @@ async fn open_wallet<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, p
             Some(p) if !p.is_empty() => Unlock::passphrase(p),
             _ => Unlock::os_keychain(),
         };
-        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), hosts: Hosts::from_env(), ..Default::default() };
+        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), hosts: Hosts::from_env(), transaction_types: TransactionType::known(), ..Default::default() };
         // Argon2id and the keychain block: off the async workers
         let agent = tokio::task::spawn_blocking(move || Agent::open(config)).await.map_err(err)?.map_err(err)?;
         start(&app, &agent).await;
@@ -114,7 +114,7 @@ async fn restore_backup<R: Runtime>(
     let agent = tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
         backup::restore(&bytes, &recovery_key, &path, &unlock).map_err(err)?;
-        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), hosts: Hosts::from_env(), ..Default::default() }).map_err(err)
+        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), hosts: Hosts::from_env(), transaction_types: TransactionType::known(), ..Default::default() }).map_err(err)
     })
     .await
     .map_err(err)??;

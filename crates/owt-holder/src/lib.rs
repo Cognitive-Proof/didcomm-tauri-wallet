@@ -46,4 +46,5 @@ pub use store::{
 };
 pub use trqp::{IssuerTrust, IssuerTrustState, TrustFramework};
 pub use vault::{KeyStore, MemoryKeyStore, OsKeychain, SlotKind, Unlock};
+pub use owt_vc::transaction::{Transaction, TransactionType};
 pub use web::Hosts;

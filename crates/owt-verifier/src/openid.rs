@@ -22,6 +22,7 @@ use owt_didcomm::jws::sign_jwt_with;
 use owt_didcomm::message::now_seconds;
 use owt_didcomm::{P256KeyPair, SigningKey};
 use owt_vc::dcql::DcqlQuery;
+use owt_vc::transaction;
 use owt_vc::x509::Certificate;
 use serde_json::{json, Map, Value};
 use url::Url;
@@ -131,6 +132,11 @@ pub struct OpenIdOptions {
     pub response_mode: ResponseMode,
     /// Where the wallet sends the user after it answered, on the same device. It gets a `response_code` parameter.
     pub redirect_uri: Option<String>,
+    /// What the holder is to agree to, such as a payment: objects with a `type`, the `credential_ids` of the Credential
+    /// Queries whose credential may be used for it (SD-JWT VCs only), and what else the type has. An answer that doesn't
+    /// agree to each is refused; who agreed is in [`crate::PresentedCredential::agreed_to`]. Wallets refuse types they
+    /// don't know.
+    pub transaction_data: Vec<Value>,
 }
 
 /// A request for a wallet to pick up.
@@ -158,7 +164,8 @@ impl Verifier {
     /// Ask whoever opens the link for credentials, with a DCQL query.
     pub async fn request_by_openid(&self, query: Value, options: OpenIdOptions) -> Result<OpenIdRequest> {
         let config = self.openid()?;
-        DcqlQuery::to_ask(&query).map_err(invalid)?;
+        let asked = DcqlQuery::to_ask(&query).map_err(invalid)?;
+        let transaction_data = options.transaction_data.iter().map(|t| transaction::encode(t, &asked)).collect::<owt_vc::Result<Vec<_>>>().map_err(invalid)?;
         if let Some(uri) = &options.redirect_uri {
             Url::parse(uri).map_err(|_| problem(format!("{uri} is not a URL")))?;
         }
@@ -170,6 +177,7 @@ impl Verifier {
             encrypted,
             redirect_uri: options.redirect_uri,
             response_code: random(),
+            transaction_data,
         };
         let mut record = SessionRecord::new(Question::Dcql(query), config.client_id.clone(), via, self.inner.config.lifetime);
         if let Via::OpenId { response_uri, .. } = &mut record.via {
@@ -206,7 +214,7 @@ impl Verifier {
         if record.state != SessionState::Requested || record.is_over() {
             return Err(problem("this request was already answered, or has expired"));
         }
-        let (Via::OpenId { response_uri, state, encryption, encrypted, .. }, Question::Dcql(query)) = (&record.via, &record.question) else {
+        let (Via::OpenId { response_uri, state, encryption, encrypted, transaction_data, .. }, Question::Dcql(query)) = (&record.via, &record.question) else {
             return Err(problem("not an OpenID4VP request"));
         };
         let mut metadata = json!({
@@ -240,6 +248,9 @@ impl Verifier {
             "iat": now_seconds(),
             "exp": record.expires_at,
         });
+        if !transaction_data.is_empty() {
+            claims["transaction_data"] = json!(transaction_data);
+        }
         if let Some(nonce) = wallet_nonce {
             claims["wallet_nonce"] = json!(nonce);
         }

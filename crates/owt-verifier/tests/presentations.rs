@@ -148,7 +148,7 @@ impl World {
     fn present(&self, credential: &str, audience: &str, nonce: &str) -> String {
         // An expired credential doesn't verify now, but its holder may present it all the same
         let vc = SdJwt::parse(credential).unwrap().verify_with(&LocalResolver, &[], 1_750_000_000).unwrap();
-        vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience, nonce, key: &self.key, algs: &[] })).unwrap()
+        vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience, nonce, key: &self.key, algs: &[], transactions: &[] })).unwrap()
     }
 
     async fn ask(&self, holder: &mut Holder) -> (Session, Message) {
@@ -310,7 +310,7 @@ async fn bad_presentations_over_didcomm() {
         ("by a thief", "signature", Box::new({ let c = good.clone(); move |_, a, n| {
             let thief = Ed25519KeyPair::generate().into();
             let vc = SdJwt::parse(&c).unwrap().verify(&LocalResolver).unwrap();
-            vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience: a, nonce: n, key: &thief, algs: &[] })).unwrap()
+            vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(KeyBinding { audience: a, nonce: n, key: &thief, algs: &[], transactions: &[] })).unwrap()
         } })),
         // The disclosure says something else than the issuer signed
         ("altered", "does not refer to", Box::new({ let c = good.clone(); move |w, a, n| {
@@ -549,6 +549,50 @@ async fn openid4vp_answers() {
     assert_eq!(world.http.get(format!("{}/openid/request/none", world.url)).send().await.unwrap().status(), 404);
 }
 
+fn payment(amount: &str) -> Value {
+    json!({ "type": "org.waltid.transaction-data.payment-authorization", "credential_ids": ["identity"], "merchant_name": "Shop", "amount": amount, "currency": "EUR" })
+}
+
+/// Each transaction we ask about must be agreed to, as we wrote it, with a credential we asked for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn openid4vp_transaction_data() {
+    let world = World::new().await;
+    let options = |transaction_data| OpenIdOptions { response_mode: ResponseMode::Plain, transaction_data, ..Default::default() };
+    let credential = world.credential(&world.issuer, json!({}));
+    let vc = SdJwt::parse(&credential).unwrap().verify_with(&LocalResolver, &[], now_seconds()).unwrap();
+    let answer = |ask: &Ask, transactions: &[String]| {
+        let binding = KeyBinding { audience: ask.claim("client_id"), nonce: ask.claim("nonce"), key: &world.key, algs: &[], transactions };
+        let presentation = vc.present(&[vec![PathElement::Key("age_over_18".into())]], Some(binding)).unwrap();
+        (json!({ "identity": [presentation] }).to_string(), ask.claim("state").to_string())
+    };
+    let both = vec![payment("42.00"), payment("1.50")];
+    let entries = |ask: &Ask| -> Vec<String> { serde_json::from_value(ask.jwt.claims["transaction_data"].clone()).unwrap() };
+
+    let ask = world.link(options(both.clone())).await;
+    let (vp_token, state) = answer(&ask, &entries(&ask));
+    assert_eq!(world.post(&ask, &[("vp_token", &vp_token), ("state", &state)]).await.0, 200);
+    assert_eq!(world.verifier.session(&ask.session.id).await.unwrap().credentials().unwrap()[0].agreed_to, both);
+
+    let other = b64url_encode(payment("4.20").to_string());
+    for (what, agreed) in [("none", vec![]), ("one of two", vec![0]), ("one more", vec![0, 1, 2]), ("another instead", vec![0, 2])] {
+        let ask = world.link(options(both.clone())).await;
+        let mut all = entries(&ask);
+        all.push(other.clone());
+        let agreed: Vec<String> = agreed.into_iter().map(|i: usize| all[i].clone()).collect();
+        let (vp_token, state) = answer(&ask, &agreed);
+        assert_eq!(world.post(&ask, &[("vp_token", &vp_token), ("state", &state)]).await.0, 400, "{what}");
+        assert!(world.failure(&ask.session.id).await.contains("agree"), "{what}");
+    }
+
+    // Without any, a request is as it was; and one that no wallet could answer isn't made
+    assert!(world.link(options(vec![])).await.jwt.claims.get("transaction_data").is_none());
+    let mut elsewhere = payment("1.00");
+    elsewhere["credential_ids"] = json!(["card"]);
+    for wrong in [elsewhere, json!({ "credential_ids": ["identity"] }), json!({ "type": "x" }), json!("x")] {
+        assert!(world.verifier.request_by_openid(query(), options(vec![wrong.clone()])).await.is_err(), "{wrong}");
+    }
+}
+
 /// The key that a request object's `kid` names, of the DID that its client id names.
 fn signer(jwt: &Jwt) -> PublicKey {
     let kid = jwt.kid().unwrap();
@@ -559,7 +603,7 @@ fn signer(jwt: &Jwt) -> PublicKey {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn openid4vp_refusals() {
     let world = World::new().await;
-    let plain = || OpenIdOptions { response_mode: ResponseMode::Plain, redirect_uri: None };
+    let plain = || OpenIdOptions { response_mode: ResponseMode::Plain, ..Default::default() };
     let first = world.link(plain()).await;
     assert!(first.jwt.claims["client_metadata"].get("jwks").is_none());
     let good = world.vp_token(&first);
