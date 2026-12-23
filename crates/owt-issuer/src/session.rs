@@ -416,6 +416,7 @@ impl Issuer {
                 Err(error) => return Err(error),
             }
         }
+        crate::openid::forget_used(&self.agent).await?;
         Ok(deleted)
     }
 }

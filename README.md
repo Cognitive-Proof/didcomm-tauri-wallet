@@ -282,6 +282,8 @@ issuer.set_status(&session.issuances[0], State::Revoked).await?;
   are given out in random order. `set_status` returns once the list is published. Revoked is final; suspended is not
 - Call `refresh_lists` regularly, or lists expire and verifiers refuse what they cover. Call `delete_expired` too
 - Give each transaction code to its holder by another way than the link. Limiting the rate of requests is the service's
+- A DPoP proof is good once: used ones are stored for the five minutes they could be used again. So is the code of a sign-in:
+  if it comes a second time, with all that goes with it, its token is cancelled, and what wasn't issued yet won't be
 - Neither credentials nor, once issued, their claims are kept, unless `OpenIdConfig::repeat` is set
 - Times of issue in SD-JWT VCs and mdocs are those of the last full hour, so that they don't tell which credentials were
   issued together. A credential valid for less than a day ends to the second when it was meant to

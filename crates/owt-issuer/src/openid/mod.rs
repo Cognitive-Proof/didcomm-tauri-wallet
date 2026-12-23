@@ -7,7 +7,8 @@
 //!   ([`Issuer::approve_sign_in`]).
 //!
 //! Tokens are bound to a key of the wallet (DPoP, RFC 9449), unless [`OpenIdConfig::allow_bearer`]. Authorization requests
-//! are pushed (RFC 9126) with PKCE, by [`Client`]s that are registered.
+//! are pushed (RFC 9126) with PKCE, by [`Client`]s that are registered. A DPoP proof is good once, and so is the code of a
+//! sign-in: when its wallet uses it again, someone else may have been first, and the token it gave is cancelled.
 //!
 //! - **Batches**: a wallet may ask for several copies of a credential at once, each for another key, if
 //!   [`OpenIdConfig::batch_size`] says so. It can then show each copy once, so that verifiers can't tell by its key and
@@ -56,7 +57,7 @@ pub use attestation::Attester;
 pub(crate) use encryption::RequestKey;
 pub use oauth::SignIn;
 pub(crate) use oauth::SignInRecord;
-pub(crate) use proof::Nonces;
+pub(crate) use proof::{forget_used, Nonces};
 
 const PRE_AUTHORIZED: &str = "urn:ietf:params:oauth:grant-type:pre-authorized_code";
 /// What wallets sign with, for DPoP and to prove that they hold a key.
@@ -165,6 +166,9 @@ pub struct OpenIdOffer {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct OpenIdSession {
     code: Option<String>,
+    /// The code of a sign-in, once it was used.
+    #[serde(default)]
+    used_code: Option<String>,
     token: Option<String>,
     /// When the access token expires.
     token_until: u64,
@@ -197,7 +201,7 @@ struct SignedIn {
 impl OpenIdSession {
     pub fn tags(&self) -> Tags {
         let tag = |name, hash: &Option<String>| hash.clone().map(|hash| (name, hash));
-        [tag("code", &self.code), tag("token", &self.token), tag("refresh", &self.refresh)].into_iter().flatten().collect()
+        [tag("code", &self.code), tag("used-code", &self.used_code), tag("token", &self.token), tag("refresh", &self.refresh)].into_iter().flatten().collect()
     }
 }
 

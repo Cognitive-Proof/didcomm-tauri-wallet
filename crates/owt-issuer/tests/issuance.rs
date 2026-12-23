@@ -772,7 +772,7 @@ impl<'a> Http<'a> {
     }
 
     async fn dpop(&self, endpoint: &str, token: Option<&str>, edit: Edit) -> String {
-        let mut claims = json!({ "jti": b64url_encode(now_seconds().to_be_bytes()), "htm": "POST", "htu": self.at(endpoint), "iat": now_seconds(), "nonce": self.dpop_nonce().await });
+        let mut claims = json!({ "jti": P256KeyPair::generate().public().to_jwk()["x"], "htm": "POST", "htu": self.at(endpoint), "iat": now_seconds(), "nonce": self.dpop_nonce().await });
         if let Some(token) = token {
             claims["ath"] = json!(b64url_encode(Sha256::digest(token)));
         }
@@ -865,6 +865,17 @@ async fn tokens_are_for_who_has_the_code_and_the_key() {
     refused(wallet.token(&[form[0], form[1], form[1]]).await, "invalid_request");
     refused(wallet.token(&[form[0], form[1], ("tx_code", "123456")]).await, "invalid_request");
     refused(wallet.token(&[("grant_type", "authorization_code"), ("code", code.as_str())]).await, "invalid_grant");
+
+    // A proof is good once: the same again, with another code or by another of our processes, is not
+    let proof = wallet.dpop("token", None, AS_IS).await;
+    refused(wallet.form("token", Some(proof.clone()), &[form[0], ("pre-authorized_code", "guess")]).await, "invalid_grant");
+    refused(wallet.form("token", Some(proof), &form).await, "invalid_dpop_proof");
+    let proof = wallet.dpop("token", None, AS_IS).await;
+    let guess = [form[0], ("pre-authorized_code", "guess")];
+    let tries = [(); 4].map(|()| wallet.form("token", Some(proof.clone()), &guess));
+    let [a, b, c, d] = tries;
+    let tries = <[_; 4]>::from(tokio::join!(a, b, c, d));
+    assert_eq!(tries.iter().filter(|answer| error(answer) == (400, "invalid_grant")).count(), 1, "{tries:?}");
 
     // The code is good once, also for several at a time
     let tries = [wallet.token(&form), wallet.token(&form), wallet.token(&form)];
@@ -1178,10 +1189,56 @@ async fn sign_ins_are_for_registered_wallets_with_pkce() {
     assert_eq!(error(&thief.token(&good).await), (400, "invalid_dpop_proof"));
     let (status, body) = wallet.token(&good).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(error(&wallet.token(&good).await), (400, "invalid_grant"));
+    // Used again by others, it is refused, and the wallet keeps its token
+    assert_eq!(error(&thief.token(&good).await), (400, "invalid_grant"));
+    assert_eq!(error(&wallet.token(&without).await), (400, "invalid_grant"));
+    assert_eq!(error(&wallet.token(&[("grant_type", GRANT), ("pre-authorized_code", &code)]).await), (400, "invalid_grant"));
     let answer = wallet.ask(body["access_token"].as_str().unwrap(), "identity", wallet.proof(AS_IS).await).await;
     assert_eq!(answer.0, 200, "{answer:?}");
     assert_eq!(world.state(&session.id).await, SessionState::Issued);
+
+    // By who has all that goes with it, one of the two is a thief: nobody has a token any more, before or after issuing
+    for issued in [false, true] {
+        let (session, code) = sign_in().await;
+        let mut form = good;
+        form[1].1 = &code;
+        let (_, body) = wallet.token(&form).await;
+        let token = body["access_token"].as_str().unwrap();
+        if issued {
+            assert_eq!(wallet.ask(token, "identity", wallet.proof(AS_IS).await).await.0, 200);
+        }
+        assert_eq!(error(&wallet.token(&form).await), (400, "invalid_grant"));
+        assert_eq!(error(&wallet.ask(token, "identity", wallet.proof(AS_IS).await).await), (401, "invalid_token"));
+        let state = world.state(&session.id).await;
+        assert!(if issued { state == SessionState::Issued } else { matches!(state, SessionState::Failed { .. }) }, "{state:?}");
+        // And once more is no different
+        assert_eq!(error(&wallet.token(&form).await), (400, "invalid_grant"));
+    }
+    // At once: no token is left either
+    let (session, code) = sign_in().await;
+    let mut form = good;
+    form[1].1 = &code;
+    let (a, b) = tokio::join!(wallet.token(&form), wallet.token(&form));
+    let token = [&a, &b].into_iter().find_map(|answer| answer.1["access_token"].as_str()).unwrap();
+    assert_eq!([&a, &b].iter().filter(|answer| answer.0 == 200).count(), 1);
+    assert_eq!(error(&wallet.ask(token, "identity", wallet.proof(AS_IS).await).await), (401, "invalid_token"));
+    assert!(matches!(world.state(&session.id).await, SessionState::Failed { .. }));
+}
+
+/// A proof for an endpoint of the issuer, seen on its way, is of no use to who saw it.
+#[tokio::test]
+async fn a_proof_is_good_for_one_request() {
+    let world = World::new().await;
+    let wallet = Http::new(&world);
+    let offer = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions::default()).await.unwrap();
+    let token = wallet.redeem(&offer).await;
+    let dpop = wallet.dpop("credential", Some(&token), AS_IS).await;
+    let ask = |body: Value| answer(world.http.post(wallet.at("credential")).header("Authorization", format!("DPoP {token}")).header("DPoP", &dpop).json(&body));
+    assert_eq!(ask(json!({ "credential_configuration_id": "other" })).await.0, 400);
+    let good = json!({ "credential_configuration_id": "identity", "proofs": { "jwt": [wallet.proof(AS_IS).await] } });
+    assert_eq!(error(&ask(good.clone()).await), (401, "invalid_dpop_proof"));
+    // With one of its own the wallet still gets it
+    assert_eq!(wallet.post("credential", &token, AS_IS, &good).await.0, 200);
 }
 
 #[tokio::test]

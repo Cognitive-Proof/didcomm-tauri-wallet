@@ -29,7 +29,7 @@ impl Issuer {
         let bound = match &openid.jkt {
             Some(jkt) if scheme == "dpop" => {
                 let url = self.openid().map_err(Refusal::of("server_error"))?.at(endpoint);
-                proof::dpop(&self.inner.nonces, headers, &url, Some(token))?.as_ref() == Some(jkt)
+                proof::dpop(&self.agent, &self.inner.nonces, headers, &url, Some(token)).await?.as_ref() == Some(jkt)
             }
             None => scheme == "bearer",
             Some(_) => false,

@@ -104,6 +104,24 @@ impl Sender {
     }
 }
 
+impl SignedIn {
+    /// Whether a request to redeem the code has all that goes with it.
+    fn is_given(&self, form: &Parameters, sender: &Sender, jkt: &Option<String>) -> std::result::Result<(), Refusal> {
+        let Some(verifier) = form.get("code_verifier") else { return Err(Refusal::new("invalid_grant", "code_verifier is missing")) };
+        if sender.client_id()? != self.client_id
+            || (self.instance.is_some() && self.instance != sender.instance)
+            || required(form, "redirect_uri")? != self.redirect_uri
+            || b64url_encode(Sha256::digest(verifier)) != self.code_challenge
+        {
+            return Err(Refusal::new("invalid_grant", "the code was given to another request"));
+        }
+        if self.jkt.is_some() && self.jkt != *jkt {
+            return Err(Refusal::new("invalid_dpop_proof", "the code is bound to another key"));
+        }
+        Ok(())
+    }
+}
+
 impl Issuer {
     fn sender(&self, headers: &HeaderMap, form: &Parameters) -> std::result::Result<Sender, Refusal> {
         let config = self.openid().map_err(Refusal::of("server_error"))?;
@@ -151,7 +169,7 @@ impl Issuer {
         if kinds.is_empty() {
             return Err(Refusal::new("invalid_scope", "no credential is asked for"));
         }
-        let shown = proof::dpop(&self.inner.nonces, headers, &config.at("par"), None)?;
+        let shown = proof::dpop(&self.agent, &self.inner.nonces, headers, &config.at("par"), None).await?;
         let jkt = match (shown, form.get("dpop_jkt")) {
             (Some(shown), Some(said)) if shown != *said => return Err(Refusal::new("invalid_dpop_proof", "dpop_jkt is another key's")),
             (shown, said) => shown.or_else(|| said.cloned()),
@@ -253,7 +271,7 @@ impl Issuer {
     async fn token(&self, headers: &HeaderMap, form: Parameters) -> Answer {
         let config = self.openid().map_err(Refusal::of("server_error"))?;
         let sender = self.sender(headers, &form)?;
-        let jkt = proof::dpop(&self.inner.nonces, headers, &config.at("token"), None)?;
+        let jkt = proof::dpop(&self.agent, &self.inner.nonces, headers, &config.at("token"), None).await?;
         if jkt.is_none() && !config.allow_bearer {
             return Err(Refusal::new("invalid_dpop_proof", "a DPoP proof is required"));
         }
@@ -268,22 +286,16 @@ impl Issuer {
         };
         let bad = || Refusal::new("invalid_grant", "the code is not known, was used, or has expired");
         let found = self.agent.storage().select::<SessionRecord>(&vec![("code", hash(code))]).await.map_err(Refusal::of("server_error"))?;
-        let record = found.into_iter().next().map(|s| s.value).filter(|s| s.state == SessionState::Offered && !s.is_over()).ok_or_else(bad)?;
+        let record = found.into_iter().next().map(|s| s.value).filter(|s| s.state == SessionState::Offered && !s.is_over());
+        let Some(record) = record else {
+            self.used_again(code, &form, &sender, &jkt).await?;
+            return Err(bad());
+        };
         let Via::OpenId(openid) = &record.via else { return Err(bad()) };
         match (&openid.signed_in, grant == PRE_AUTHORIZED) {
             (None, true) => self.check_tx_code(&record.id, openid, form.get("tx_code").map(String::as_str)).await?,
             (Some(client), false) => {
-                let Some(verifier) = form.get("code_verifier") else { return Err(Refusal::new("invalid_grant", "code_verifier is missing")) };
-                if sender.client_id()? != client.client_id
-                    || (client.instance.is_some() && client.instance != sender.instance)
-                    || required(&form, "redirect_uri")? != client.redirect_uri
-                    || b64url_encode(Sha256::digest(verifier)) != client.code_challenge
-                {
-                    return Err(Refusal::new("invalid_grant", "the code was given to another request"));
-                }
-                if client.jkt.is_some() && client.jkt != jkt {
-                    return Err(Refusal::new("invalid_dpop_proof", "the code is bound to another key"));
-                }
+                client.is_given(&form, &sender, &jkt)?;
             }
             _ => return Err(bad()),
         }
@@ -295,6 +307,9 @@ impl Issuer {
             // Another request may have used it since, or used up the tries
             if openid.code.take() != Some(hash(code)) || record.state != SessionState::Offered {
                 return Err(problem("the code is not known, was used, or has expired"));
+            }
+            if openid.signed_in.is_some() {
+                openid.used_code = Some(hash(code));
             }
             openid.tx_code = None;
             openid.token = Some(hash(&token));
@@ -310,12 +325,45 @@ impl Issuer {
             }
             Ok(refreshes)
         };
-        let (_, refreshes) = self.inner.change(&self.agent, &record.id, exchange).await.map_err(Refusal::of("invalid_grant"))?;
+        let refreshes = match self.inner.change(&self.agent, &record.id, exchange).await {
+            Ok((_, refreshes)) => refreshes,
+            Err(error) => {
+                self.used_again(code, &form, &sender, &jkt).await?;
+                return Err(Refusal::of("invalid_grant")(error));
+            }
+        };
         let mut answer = json!({ "access_token": token, "token_type": if jkt.is_some() { "DPoP" } else { "Bearer" }, "expires_in": lifetime });
         if refreshes {
             answer["refresh_token"] = json!(refresh);
         }
         Ok(Json(answer).into_response())
+    }
+
+    /// If this is the code of a sign-in that was used already, cancel what it gave (RFC 6749, 4.1.2): one of the two who had
+    /// it is not the wallet. Only for who has all that goes with the code. Others got nothing for it, and could have seen it in
+    /// a browser: they would only be in the wallet's way.
+    async fn used_again(&self, code: &str, form: &Parameters, sender: &Sender, jkt: &Option<String>) -> std::result::Result<(), Refusal> {
+        let found = self.agent.storage().select::<SessionRecord>(&vec![("used-code", hash(code))]).await.map_err(Refusal::of("server_error"))?;
+        let Some(record) = found.into_iter().next().map(|s| s.value) else { return Ok(()) };
+        let Via::OpenId(OpenIdSession { signed_in: Some(client), .. }) = &record.via else { return Ok(()) };
+        if form.get("grant_type").map(String::as_str) != Some("authorization_code") || client.is_given(form, sender, jkt).is_err() {
+            return Ok(());
+        }
+        let cancel = |record: &mut SessionRecord| {
+            let over = record.is_over();
+            let Via::OpenId(openid) = &mut record.via else { return Ok(()) };
+            openid.token = None;
+            openid.refresh = None;
+            openid.token_until = 0;
+            if !over && matches!(record.state, SessionState::Offered | SessionState::Issuing | SessionState::Deferred) {
+                record.state = SessionState::Failed { reason: "the code of the sign-in was used twice".into() };
+            }
+            record.forget_claims();
+            Ok(())
+        };
+        self.inner.change(&self.agent, &record.id, cancel).await.map_err(Refusal::of("server_error"))?;
+        tracing::warn!(session = %record.id, "the code of a sign-in was used twice: its token is cancelled");
+        Ok(())
     }
 
     /// A new access token, in place of the last one, for a wallet that waits for a credential.
