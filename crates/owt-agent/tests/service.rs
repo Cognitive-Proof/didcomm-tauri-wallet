@@ -86,7 +86,7 @@ async fn replies_go_in_the_response() {
     let c = wallet.accept_invitation(&invitation.url).await.unwrap();
     assert_eq!(wallet.send_and_wait(&c.id, trust_ping(true)).await.unwrap().type_, TRUST_PING_RESPONSE);
 
-    let unknown = wallet.send_and_wait(&c.id, Message::new("https://example.org/other/1.0/x", json!({})));
+    let unknown = wallet.send_and_wait(&c.id, basic_message("hi"));
     let report = unknown.await.unwrap();
     assert_eq!((report.type_.as_str(), &report.body["code"]), (PROBLEM_REPORT, &json!("e.p.msg.unsupported")));
 
@@ -205,4 +205,33 @@ async fn a_peer_with_a_did_web() {
     }
     assert_eq!(fetched.load(std::sync::atomic::Ordering::SeqCst), 1, "the document is kept");
     assert_eq!(service.connections().await.unwrap()[0].their_did, web.did);
+}
+
+/// Whoever writes to a peer on hearing that it connected does not get ahead of the reply to its first message.
+#[tokio::test]
+async fn the_first_reply_goes_first() {
+    let (service, _) = service(Hosts::default()).await;
+    let (other, mut events) = (service.clone(), service.subscribe());
+    tokio::spawn(async move {
+        while let Ok(event) = events.recv().await {
+            if let AgentEvent::ConnectionCreated { connection } = event {
+                other.send(&connection.id, basic_message("welcome")).await.unwrap();
+            }
+        }
+    });
+    for _ in 0..10 {
+        let invitation = service.create_invitation(None, None, false).await.unwrap();
+        let wallet = wallet(true);
+        let mut events = wallet.subscribe();
+        wallet.accept_invitation(&invitation.url).await.unwrap();
+        let mut seen = vec![];
+        while seen.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(5), events.recv()).await.unwrap().unwrap() {
+                AgentEvent::TrustPingResponseReceived { .. } => seen.push("reply"),
+                AgentEvent::BasicMessageReceived { .. } => seen.push("welcome"),
+                _ => {}
+            }
+        }
+        assert_eq!(seen, ["reply", "welcome"]);
+    }
 }

@@ -12,7 +12,7 @@ It is tested for interop against [Credo](https://github.com/openwallet-foundatio
 | --- | --- |
 | `crates/owt-didcomm` | DIDComm v2 without I/O: messages, JWE authcrypt (`ECDH-1PU+A256KW`, `A256CBC-HS512`) and anoncrypt (`ECDH-ES+A256KW`; `A256CBC-HS512`, `A256GCM`, `XC20P`), JWS (EdDSA), forward wrapping, `from_prior`, did:peer:4, did:peer:2, did:key; also the compact `ECDH-ES` JWE to a P-256 key (`A128GCM`, `A256GCM`) that OpenID4VP responses use |
 | `crates/owt-vc` | Credentials without I/O: SD-JWT VC (`dc+sd-jwt`) verification, selective presentation with a Key Binding JWT, DCQL matching; W3C JSON-LD credentials with Linked Data Proofs (Ed25519Signature2018/2020 over our own JSON-LD expansion and RDFC-1.0 canonicalization, in safe mode, with Credo's bundled contexts), signed presentations, DIF Presentation Exchange matching |
-| `crates/owt-agent` | The agent framework, for wallets and services: connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP and WebSocket transports, events. Other protocols register as a `Protocol`, records go to any `Storage`, and `Hooks` cover how an agent is reached |
+| `crates/owt-agent` | The agent framework, for wallets and services: connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP and WebSocket transports both ways, peers with a did:web, events. A service mounts `Agent::router` in its own server (did-com-o-tron does). Other protocols register as a `Protocol`, records go to any `Storage`, and `Hooks` cover how an agent is reached |
 | `crates/owt-holder` | The wallet agent on that framework: the wallet file (encrypted at rest, key in the OS keychain or behind a passphrase) and its backups, using a mediator, holding and presenting credentials over DIDComm, OpenID4VCI and OpenID4VP, CAWG enrollment and sign-off. Also the `owt` CLI |
 | `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers and proof requests (DIDComm and OpenID4VC links), credentials, backups, wallet-file security |
 | `interop/credo` | A Credo peer (also an issuer, verifier or mediator, over DIDComm and OpenID4VC) with a JSON control API that the interop tests drive |
@@ -393,8 +393,8 @@ the Credo peer isn't installed.
   use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
-- **DID methods**: did:peer:2/4 and did:key; did:web only for the issuers of `ecdsa-sd-2023` credentials and for trust
-  registries' authorities. No did:webvh.
+- **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of `ecdsa-sd-2023` credentials and trust
+  registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - Mobile builds (Tauri iOS/Android) of the app.
 

@@ -3,7 +3,7 @@
 //! A WebSocket stays open after the first message. On ours, whatever the peer sends back (replies with return routing,
 //! live delivery from a mediator) goes to the agent. On the peer's, we may send what we have for the peer.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Mutex;
 
@@ -20,7 +20,7 @@ use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::Message as WsMessage;
 use owt_didcomm::DIDCOMM_ENCRYPTED_MEDIA_TYPE;
 
-use crate::agent::{Accepted, Agent, AgentEvent, Channel};
+use crate::agent::{Agent, AgentEvent, Channel};
 use crate::error::{AgentError, Result};
 
 const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
@@ -31,10 +31,10 @@ const MAX_WAITING: usize = 32;
 /// A message in a request: refused, answered in the response if the peer asks for that, or accepted.
 async fn inbound(State(agent): State<Agent>, body: Bytes) -> Response {
     let reply = match agent.accept(&body, &Channel::Http).await {
-        Ok(Some(accepted)) if accepted.reply_in_response => agent.handle(accepted).await,
+        Ok(Some(accepted)) if accepted.reply_in_response => agent.clone().handle(accepted).await,
         Ok(Some(accepted)) => {
             // The peer does not wait for our handling
-            tokio::spawn(async move { agent.handle(accepted).await });
+            tokio::spawn(agent.handle(accepted));
             Ok(None)
         }
         Ok(None) => Ok(None),
@@ -68,29 +68,44 @@ async fn peer_socket(agent: Agent, socket: WebSocket) {
             }
         }
     });
-    // Handled in the order they came, but apart from reading: a handler may wait for the reply to a message of its own
-    let (queue, mut waiting) = mpsc::channel::<Accepted>(MAX_WAITING);
-    let handler = agent.clone();
-    tokio::spawn(async move {
-        while let Some(accepted) = waiting.recv().await {
-            let _ = handler.handle(accepted).await;
-        }
-    });
+    // Handled in the order they came, while we go on reading: a handler may wait for the reply to a message of its own.
+    // A message's handling starts at once, so that its reply goes ahead of what others send once they hear of it.
+    let mut waiting = VecDeque::new();
+    let mut handling = None;
     let channel = Channel::WebSocket(tx);
-    while let Some(Ok(frame)) = read.next().await {
+    loop {
+        if handling.is_none() {
+            handling = waiting.pop_front().map(|accepted| agent.clone().handle(accepted));
+        }
+        let frame = tokio::select! {
+            biased;
+            _ = async { handling.as_mut().expect("checked").await }, if handling.is_some() => {
+                handling = None;
+                continue;
+            }
+            frame = read.next(), if waiting.len() < MAX_WAITING => frame,
+        };
         let data = match frame {
-            Frame::Text(text) => text.as_bytes().to_vec(),
-            Frame::Binary(bytes) => bytes.to_vec(),
-            Frame::Close(_) => break,
-            _ => continue,
+            Some(Ok(Frame::Text(text))) => text.as_bytes().to_vec(),
+            Some(Ok(Frame::Binary(bytes))) => bytes.to_vec(),
+            Some(Ok(Frame::Ping(_) | Frame::Pong(_))) => continue,
+            Some(Ok(Frame::Close(_)) | Err(_)) | None => break,
         };
         // What we refuse is reported to us as an event, and the peer may go on
         if let Ok(Some(accepted)) = agent.accept(&data, &channel).await {
-            if queue.send(accepted).await.is_err() {
-                break;
-            }
+            waiting.push_back(accepted);
         }
     }
+    // The peer left, but what it sent still counts
+    let rest = agent.clone();
+    tokio::spawn(async move {
+        if let Some(handling) = handling {
+            let _ = handling.await;
+        }
+        for accepted in waiting {
+            let _ = rest.clone().handle(accepted).await;
+        }
+    });
     // Ends the channel, and so the socket's use
     writer.abort();
     let _ = writer.await;

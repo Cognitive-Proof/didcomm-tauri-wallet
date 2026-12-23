@@ -53,9 +53,14 @@ pub fn is_of(r#type: &str, piuri: &str) -> bool {
     r#type.strip_prefix(piuri).is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// The protocols every agent speaks.
-pub(crate) fn core() -> Vec<Arc<dyn Protocol>> {
-    vec![Arc::new(OutOfBand), Arc::new(TrustPing), Arc::new(BasicMessages), Arc::new(DiscoverFeatures)]
+/// The protocols every agent speaks, but for basic messages.
+pub(crate) fn core(basic_messages: bool) -> Vec<Arc<dyn Protocol>> {
+    let mut core: Vec<Arc<dyn Protocol>> = vec![Arc::new(OutOfBand), Arc::new(TrustPing)];
+    if basic_messages {
+        core.push(Arc::new(BasicMessages));
+    }
+    core.push(Arc::new(DiscoverFeatures));
+    core
 }
 
 /// Invitations travel outside DIDComm messages: there is nothing to handle, only to disclose.

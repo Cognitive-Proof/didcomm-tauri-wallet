@@ -45,6 +45,8 @@ pub struct AgentConfig {
     pub dials: bool,
     /// Tell a peer when we don't support a message of its, with a problem report.
     pub reports_unsupported: bool,
+    /// Whether to take basic messages, and keep them.
+    pub basic_messages: bool,
     /// The base of invitation URLs we make (`<base>?_oob=…`).
     pub invitation_base_url: String,
     /// Published hosts served on this machine instead (local runs).
@@ -62,6 +64,7 @@ impl Default for AgentConfig {
             connections_only: false,
             dials: true,
             reports_unsupported: false,
+            basic_messages: true,
             invitation_base_url: "https://owt.invalid/".into(),
             hosts: Default::default(),
         }
@@ -70,7 +73,8 @@ impl Default for AgentConfig {
 
 impl AgentConfig {
     /// For a service that peers connect to: reached at `url`, where it mounts [`Agent::router`]; takes only messages of
-    /// its peers, answers on the connections they opened, and says what it doesn't support.
+    /// its peers, answers on the connections they opened, and says what it doesn't support, basic
+    /// messages among that.
     pub fn service(url: &str) -> Self {
         let url = url.trim_end_matches('/');
         Self {
@@ -79,6 +83,7 @@ impl AgentConfig {
             connections_only: true,
             dials: false,
             reports_unsupported: true,
+            basic_messages: false,
             ..Default::default()
         }
     }
@@ -253,7 +258,7 @@ impl Agent {
                 web: crate::web::Web::new(config.hosts)?,
                 ws: WsPool::default(),
                 events,
-                protocols: RwLock::new(crate::protocol::core()),
+                protocols: RwLock::new(crate::protocol::core(config.basic_messages)),
                 pending: Mutex::new(HashMap::new()),
             }),
         })
@@ -722,7 +727,7 @@ impl Agent {
     /// Errors are reported as events too.
     pub async fn receive_on(&self, raw: &[u8], channel: Channel) -> Result<Option<String>> {
         match self.accept(raw, &channel).await? {
-            Some(accepted) => self.handle(accepted).await,
+            Some(accepted) => self.clone().handle(accepted).await,
             None => Ok(None),
         }
     }
@@ -774,7 +779,7 @@ impl Agent {
     /// Have the protocols handle a message, and send their reply. Returns the reply if it goes in the response.
     ///
     /// A boxed `Send` future, as with [`Self::receive_owned`].
-    pub(crate) fn handle(&self, accepted: Accepted) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send + '_>> {
+    pub(crate) fn handle(self, accepted: Accepted) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>>> + Send>> {
         Box::pin(async move { self.report(self.try_handle(accepted).await) })
     }
 
