@@ -30,7 +30,7 @@ use serde_json::{json, Map, Value};
 use url::Url;
 
 use crate::agent::{Agent, AgentEvent};
-use crate::credentials::{problem, SharedCredential};
+use crate::credentials::{as_chosen, problem, SharedCredential};
 use crate::error::{AgentError, Result};
 use crate::oid4vci::checked_url;
 
@@ -436,7 +436,7 @@ impl Agent {
     }
 
     /// Send the presentations: each chosen credential with only the claims asked for, bound to this verifier
-    /// (its client_id) and nonce. Returns the request with `redirect_uri` set if the verifier gave one.
+    /// (its client_id) and nonce. `chosen` is as in [`Agent::accept_proof_request`]. Returns the request with `redirect_uri` set if the verifier gave one.
     pub async fn accept_openid_request(&self, id: &str, chosen: &BTreeMap<String, String>) -> Result<OpenIdRequest> {
         let request = self.openid_request(id)?;
         if request.state != OpenIdRequestState::RequestReceived {
@@ -444,10 +444,9 @@ impl Agent {
         }
         let query = DcqlQuery::parse(&request.dcql_query).map_err(|e| problem(e.to_string()))?;
         let preview = self.dcql_preview(&query, chosen, true)?;
+        let selected = as_chosen(&preview, chosen)?;
         // Refresh status only for selected mdocs. Never silently substitute a different credential after consent.
-        let mut selected = BTreeMap::new();
-        for (query_id, shared) in &preview {
-            selected.insert(query_id.clone(), shared.credential_id.clone());
+        for shared in preview.values() {
             let refresh = self.store().data.credentials.iter().any(|c| c.id == shared.credential_id &&
                 matches!(&c.credential, crate::store::StoredCredential::Mdoc(doc) if doc.status.is_some()));
             if refresh {

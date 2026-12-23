@@ -21,7 +21,7 @@ use owt_vc::status::{self, Status, StatusReference};
 use serde_json::{json, Value};
 
 use crate::agent::{Agent, AgentEvent};
-use crate::credentials::{attachment_json, format_attachment, format_json, problem, SharedCredential};
+use crate::credentials::{as_chosen, attachment_json, format_attachment, format_json, problem, SharedCredential};
 use crate::error::{AgentError, Result};
 use crate::ld::ld_loader;
 use crate::protocols::*;
@@ -168,20 +168,11 @@ impl Agent {
         };
         let mut message = Message::new(ISSUE_CREDENTIAL_REQUEST, json!({})).thid(exchange.thid.clone());
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_UTOPIA_REQUEST, request)]);
-        // Before sending: the credential can be back before `send` is
-        let sent = self.move_credential_exchange(&exchange.id, CredentialExchangeState::OfferReceived, |e| {
-            e.state = CredentialExchangeState::RequestSent;
-            e.holder_key_id = Some(key_id);
-        })?;
-        if let Err(error) = self.send(&exchange.connection_id, message).await {
-            let _ = self.move_credential_exchange(&exchange.id, CredentialExchangeState::RequestSent, |e| e.state = CredentialExchangeState::OfferReceived);
-            return Err(error);
-        }
-        Ok(sent)
+        self.send_credential_request(&exchange, message, Some(key_id)).await
     }
 
     /// Change an exchange that is still in state `from`.
-    fn move_credential_exchange(&self, id: &str, from: CredentialExchangeState, change: impl FnOnce(&mut CredentialExchange)) -> Result<CredentialExchange> {
+    pub(crate) fn move_credential_exchange(&self, id: &str, from: CredentialExchangeState, change: impl FnOnce(&mut CredentialExchange)) -> Result<CredentialExchange> {
         let mut state = from;
         let exchange = self.update_credential_exchange(id, |e| {
             state = e.state;
@@ -192,7 +183,7 @@ impl Agent {
         if state == from { Ok(exchange) } else { Err(problem(format!("the exchange is {state:?}, not {from:?}"))) }
     }
 
-    fn move_proof_exchange(&self, id: &str, from: ProofExchangeState, change: impl FnOnce(&mut ProofExchange)) -> Result<ProofExchange> {
+    pub(crate) fn move_proof_exchange(&self, id: &str, from: ProofExchangeState, change: impl FnOnce(&mut ProofExchange)) -> Result<ProofExchange> {
         let mut state = from;
         let exchange = self.update_proof_exchange(id, |e| {
             state = e.state;
@@ -237,6 +228,8 @@ impl Agent {
             received_at: now_seconds(),
             status: None,
             issuer_trust: None,
+            copies: Vec::new(),
+            uses: 0,
         };
         self.store_credential(connection_id, &exchange, record).await
     }
@@ -302,10 +295,10 @@ impl Agent {
     pub(crate) async fn accept_sd_request(&self, exchange: ProofExchange, chosen: &BTreeMap<String, String>) -> Result<ProofExchange> {
         let query = query_of(&exchange.request)?;
         let preview = self.sd_preview(&exchange, chosen)?;
+        // Those of the preview, even if a newer one has come in since
+        let shown = as_chosen(&preview, chosen)?;
         let (kid, key, credentials, loader) = {
             let store = self.store();
-            // Those of the preview, even if a newer one has come in since
-            let shown: BTreeMap<String, String> = preview.iter().map(|(name, s)| (name.clone(), s.credential_id.clone())).collect();
             let credentials: Vec<VerifiedSdCredential> = select(&store, &query, &shown)?.into_iter().map(|(_, vc)| vc.clone()).collect();
             let holder = &credentials[0].holder;
             if credentials.iter().any(|c| c.holder != *holder) {
@@ -324,20 +317,7 @@ impl Agent {
         .await?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_UTOPIA_PRESENTATION, presentation)]);
-        let shared = serde_json::to_value(&preview).unwrap_or_default();
-        // Before sending: the verifier's answer can be back before `send` is
-        let sent = self.move_proof_exchange(&exchange.id, ProofExchangeState::RequestReceived, |e| {
-            e.state = ProofExchangeState::PresentationSent;
-            e.shared = Some(shared);
-        })?;
-        if let Err(error) = self.send(&exchange.connection_id, message).await {
-            let _ = self.move_proof_exchange(&exchange.id, ProofExchangeState::PresentationSent, |e| {
-                e.state = ProofExchangeState::RequestReceived;
-                e.shared = None;
-            });
-            return Err(error);
-        }
-        Ok(sent)
+        self.send_presentation(&exchange, message, &preview).await
     }
 
     // --- Status ---------------------------------------------------------------------------------------------------

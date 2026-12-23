@@ -20,9 +20,9 @@ use serde_json::Value;
 
 use crate::error::{Error, Result};
 
+pub use jcs::canonicalize as jcs;
 pub use rdf::{Quad, Term};
 
-pub(crate) use jcs::canonicalize as jcs;
 
 const KEYWORDS: &[&str] = &[
     "@base", "@container", "@context", "@direction", "@graph", "@id", "@import", "@included", "@index", "@json",

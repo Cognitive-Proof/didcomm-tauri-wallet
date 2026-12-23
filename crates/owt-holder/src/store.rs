@@ -60,9 +60,54 @@ pub struct CredentialRecord {
     /// What trust registries said about its issuer, at the last check (see [`crate::trqp`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub issuer_trust: Option<crate::trqp::IssuerTrust>,
+    /// Other copies of it, if the issuer gave several: the same claims, each bound to a key of its own, so that
+    /// verifiers who compare what they were shown can't tell it was the same holder. `credential` is the copy to
+    /// present next, with its `holder_key_id` and `status`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<CredentialCopy>,
+    /// How often `credential` was presented, if there are copies.
+    #[serde(default)]
+    pub uses: u32,
+}
+
+/// Another copy of a credential (see [`CredentialRecord::copies`]).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CredentialCopy {
+    pub holder_key_id: Option<String>,
+    pub credential: StoredCredential,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<crate::status::CredentialStatus>,
+    #[serde(default)]
+    pub uses: u32,
 }
 
 impl CredentialRecord {
+    /// Record that the current copy was presented, and go on to another.
+    pub(crate) fn presented(&mut self) {
+        if !self.copies.is_empty() {
+            self.uses = self.uses.saturating_add(1);
+            self.next_copy();
+        }
+    }
+
+    /// Make the copy to present next the current one: one that isn't revoked or suspended, if any, and of those the
+    /// least used.
+    pub(crate) fn next_copy(&mut self) {
+        let rank = |status: &Option<crate::status::CredentialStatus>, uses: u32| (status.as_ref().is_some_and(|s| !s.is_usable()), uses);
+        let Some(best) = self.copies.iter_mut().min_by_key(|c| rank(&c.status, c.uses)) else { return };
+        if rank(&best.status, best.uses) < rank(&self.status, self.uses) {
+            std::mem::swap(&mut best.holder_key_id, &mut self.holder_key_id);
+            std::mem::swap(&mut best.credential, &mut self.credential);
+            std::mem::swap(&mut best.status, &mut self.status);
+            std::mem::swap(&mut best.uses, &mut self.uses);
+        }
+    }
+
+    /// The keys of all its copies.
+    pub(crate) fn holder_key_ids(&self) -> impl Iterator<Item = &String> {
+        self.holder_key_id.iter().chain(self.copies.iter().filter_map(|c| c.holder_key_id.as_ref()))
+    }
+
     /// Whether it may be presented: not known to be revoked or suspended.
     pub fn is_usable(&self) -> bool {
         if let StoredCredential::Mdoc(doc) = &self.credential {
@@ -264,6 +309,7 @@ impl Store {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        let new = bytes.is_none();
         let (vault, data, migrated) = match bytes {
             Some(bytes) if is_encrypted(&bytes) => {
                 let (vault, json) = Vault::open(&bytes, unlock)?;
@@ -281,8 +327,11 @@ impl Store {
             backup_state: Default::default(),
             data,
         };
-        if migrated {
+        // A new wallet too: one that was made is there the next time
+        if new || migrated {
             store.save()?;
+        }
+        if migrated {
             tracing::warn!(path = %path.display(), "encrypted a plaintext wallet; copies of the old file (backups) still hold its keys");
         }
         Ok(store)

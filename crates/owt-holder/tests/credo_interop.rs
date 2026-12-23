@@ -5,129 +5,19 @@
 //! unless OWT_REQUIRE_INTEROP=1 makes that a failure.
 
 mod common;
+#[path = "../../../interop/credo/peer.rs"]
+mod peer;
 #[path = "common/saved.rs"]
 mod saved;
 
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::process::Stdio;
 use std::time::Duration;
 
 use owt_holder::{Agent, AgentConfig, AgentEvent, ConnectionRole, ConnectionState};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
 use tokio::sync::broadcast;
 
-const TIMEOUT: Duration = Duration::from_secs(20);
-
-struct Credo {
-    _child: Child,
-    control: String,
-    http: reqwest::Client,
-}
-
-impl Credo {
-    async fn start() -> Option<Self> {
-        Self::start_with(&[]).await
-    }
-
-    /// A Credo mediator: WebSocket inbound, Coordinate Mediation 2.0, Message Pickup 4.0.
-    async fn start_mediator() -> Option<Self> {
-        Self::start_with(&["--mediator"]).await
-    }
-
-    async fn start_with(args: &[&str]) -> Option<Self> {
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../interop/credo");
-        let tsx = dir.join("node_modules/.bin/tsx");
-        if !tsx.exists() {
-            if std::env::var("OWT_REQUIRE_INTEROP").as_deref() == Ok("1") {
-                panic!("interop/credo is not installed: run npm install there");
-            }
-            eprintln!("SKIPPED: run `npm install` in interop/credo to test against Credo");
-            return None;
-        }
-        let mut child = Command::new(tsx)
-            .arg("src/peer.ts")
-            .args(args)
-            .current_dir(&dir)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(if std::env::var("CREDO_LOG").is_ok() { Stdio::inherit() } else { Stdio::null() })
-            .kill_on_drop(true)
-            .spawn()
-            .expect("start the Credo peer");
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
-        let ready = tokio::time::timeout(Duration::from_secs(60), async {
-            while let Some(line) = lines.next_line().await.unwrap() {
-                if let Ok(v) = serde_json::from_str::<Value>(&line) {
-                    if v["ready"] == json!(true) {
-                        return v;
-                    }
-                }
-            }
-            panic!("the Credo peer exited before it was ready");
-        })
-        .await
-        .expect("the Credo peer did not start in time");
-        Some(Self { _child: child, control: ready["control"].as_str().unwrap().to_string(), http: reqwest::Client::new() })
-    }
-
-    async fn call(&self, method: &str, path: &str, body: Value) -> Value {
-        let url = format!("{}{path}", self.control);
-        let request = if method == "GET" { self.http.get(url) } else { self.http.post(url).json(&body) };
-        let response = request.send().await.expect("call the Credo peer");
-        let status = response.status();
-        let value: Value = response.json().await.unwrap();
-        assert!(status.is_success(), "Credo {method} {path} failed: {}", value["error"].as_str().unwrap_or_default());
-        value
-    }
-
-    async fn connections(&self) -> Vec<Value> {
-        self.call("GET", "/connections", json!({})).await.as_array().unwrap().clone()
-    }
-
-    /// Wait until Credo has a v2 connection whose theirDid satisfies `their_did`.
-    async fn wait_for_connection(&self, their_did: impl Fn(&str) -> bool) -> Value {
-        poll(|| async {
-            self.connections()
-                .await
-                .into_iter()
-                .find(|c| c["didcommVersion"] == "v2" && c["theirDid"].as_str().is_some_and(&their_did))
-        })
-        .await
-        .expect("Credo made no connection")
-    }
-
-    /// Fail if Credo could not process anything we sent.
-    async fn assert_no_failures(&self) {
-        let received = self.call("GET", "/received", json!({})).await;
-        let failures: Vec<&Value> = received.as_array().unwrap().iter().filter(|r| r["kind"] == "processing-failed").collect();
-        assert!(failures.is_empty(), "Credo failed to process messages: {failures:?}");
-    }
-
-    async fn wait_for_received(&self, matches: impl Fn(&Value) -> bool) -> Value {
-        match poll(|| async { self.call("GET", "/received", json!({})).await.as_array().unwrap().iter().find(|r| matches(r)).cloned() }).await {
-            Some(found) => found,
-            None => panic!("Credo did not receive it; it got: {}", self.call("GET", "/received", json!({})).await),
-        }
-    }
-}
-
-async fn poll<F, Fut, T>(mut f: F) -> Option<T>
-where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Option<T>>,
-{
-    let deadline = tokio::time::Instant::now() + TIMEOUT;
-    while tokio::time::Instant::now() < deadline {
-        if let Some(v) = f().await {
-            return Some(v);
-        }
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    }
-    None
-}
+use peer::{poll, Credo, TIMEOUT};
 
 async fn wallet() -> (Agent, broadcast::Receiver<AgentEvent>) {
     let agent = Agent::open(AgentConfig::default()).unwrap();
@@ -1289,6 +1179,62 @@ async fn openid4vci_without_tx_code_and_decline() {
     assert!(refused.to_string().contains("https"), "{refused}");
 }
 
+/// Batches, deferred credentials with refreshed tokens, and encryption, of SD-JWT VCs and mdocs; and Credo as verifier
+/// takes every copy.
+#[tokio::test]
+async fn openid4vci_batches_deferred_and_encrypted() {
+    let Some(credo) = Credo::start().await else { return };
+    let (agent, _events) = wallet().await;
+    let root = credo.call("GET", "/x509/issuer-root", json!({})).await;
+    agent.trust_certificate_for(root["root"].as_str().unwrap(), &[owt_holder::oid4vp::TrustUse::Issuers]).unwrap();
+    // Shorter than the wallet has patience with: it refreshes the token each time it asks
+    credo.call("POST", "/oid4vci/token-lifetime", json!({ "seconds": 4 })).await;
+    let mdl = json!({ "org.iso.18013.5.1": { "given_name": "Ann" } });
+    let offers = [
+        (json!({ "vct": VCT, "claims": { "given_name": "Ann" }, "batchSize": 3, "encryption": "required", "defer": true, "refresh": true }), 3),
+        (json!({ "doctype": "org.iso.18013.5.1.mDL", "claims": mdl, "batchSize": 2, "encryption": "offered", "defer": true, "refresh": true }), 2),
+        (json!({ "vct": VCT, "claims": { "given_name": "Bo" }, "encryption": "required" }), 1),
+        // An access token is all there is, but it lasts
+        (json!({ "vct": VCT, "claims": { "given_name": "Cy" }, "defer": true }), 1),
+    ];
+    for (at, (offer, copies)) in offers.into_iter().enumerate() {
+        if offer["refresh"].is_null() {
+            credo.call("POST", "/oid4vci/token-lifetime", json!({ "seconds": 60 })).await;
+        }
+        let made = credo.call("POST", "/oid4vci/offer", offer.clone()).await;
+        let received = agent.receive_openid_offer(made["offer"].as_str().unwrap()).await.unwrap();
+        let mut done = agent.accept_openid_offer(&received.id, None).await.unwrap();
+        if offer["defer"] == true {
+            for provided in [false, true] {
+                assert_eq!((done.state, &done.error), (owt_holder::OpenIdOfferState::Waiting, &None), "{offer}");
+                if provided {
+                    credo.call("POST", "/oid4vci/provide", json!({ "id": made["sessionId"] })).await;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+                done = agent.collect_openid_offer(&received.id).await.unwrap();
+            }
+        }
+        assert_eq!((done.state, &done.error), (owt_holder::OpenIdOfferState::Done, &None), "{offer}");
+        assert_eq!(credo.call("POST", "/oid4vci/session", json!({ "id": made["sessionId"] })).await["state"], "Completed");
+        let credentials = agent.credentials();
+        assert_eq!((credentials.len(), credentials[at].copies, credentials[at].unused_copies), (at + 1, copies, copies));
+    }
+    // Each copy is good, bound to its own key
+    for (query, credential, copies) in [
+        (json!({ "id": "c", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] }, "claims": [{ "path": ["given_name"], "values": ["Ann"] }] }), 0, 3),
+        (json!({ "id": "c", "format": "mso_mdoc", "meta": { "doctype_value": "org.iso.18013.5.1.mDL" }, "claims": [{ "path": ["org.iso.18013.5.1", "given_name"] }] }), 1, 2),
+    ] {
+        for shown in 1..=copies {
+            let request = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": { "credentials": [query] } })).await;
+            let received = agent.receive_openid_request(request["request"].as_str().unwrap()).await.unwrap();
+            agent.accept_openid_request(&received.id, &Default::default()).await.unwrap();
+            let session = openid_session(&credo, request["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
+            assert_eq!(session["state"], "ResponseVerified", "{session}");
+            assert_eq!(agent.credentials()[credential].unused_copies, copies - shown);
+        }
+    }
+}
+
 // --- OpenID4VP --------------------------------------------------------------------------------------------------
 
 /// A wallet holding an SD-JWT VC from Credo's OpenID4VCI issuer.
@@ -1358,6 +1304,9 @@ async fn openid4vp_direct_post_and_decline() {
     let (agent, _events) = openid_holder(&credo).await;
     let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": identity_query(), "responseMode": "direct_post" })).await;
     let request = agent.receive_openid_request(created["request"].as_str().unwrap()).await.unwrap();
+    // Only what was chosen, for what it was chosen for: nothing more goes out with it
+    let other = [("another".to_string(), agent.credentials()[0].id.clone())].into();
+    assert!(agent.accept_openid_request(&request.id, &other).await.is_err());
     agent.accept_openid_request(&request.id, &Default::default()).await.unwrap();
     let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified", "Error"]).await;
     assert_eq!(session["state"], "ResponseVerified", "{session}");

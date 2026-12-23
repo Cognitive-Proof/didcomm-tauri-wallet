@@ -6,10 +6,8 @@
 //! [`Agent::proof_request_preview`] says beforehand what would be shared. Each credential is bound to a fresh key of
 //! its own (a did:key, or a JWK when the issuer takes one), so presentations of two credentials don't share a key.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD};
-use base64::Engine;
 use owt_didcomm::did::key::did_key_url;
 use owt_didcomm::did::{did_of, same_did};
 use owt_didcomm::encoding::b64url_encode;
@@ -52,6 +50,10 @@ pub struct CredentialSummary {
     pub status: Option<crate::status::CredentialStatus>,
     /// What trust registries said about its issuer.
     pub issuer_trust: Option<crate::trqp::IssuerTrust>,
+    /// How many copies of it there are, and how many of those no verifier has seen (counted only if there are
+    /// several: see [`crate::store::CredentialRecord::copies`]).
+    pub copies: usize,
+    pub unused_copies: usize,
 }
 
 impl StoredCredential {
@@ -111,6 +113,8 @@ impl From<&CredentialRecord> for CredentialSummary {
             has_status: crate::status::references(&r.credential).is_ok_and(|refs| !refs.is_empty()),
             status: r.status.clone(),
             issuer_trust: r.issuer_trust.clone(),
+            copies: 1 + r.copies.len(),
+            unused_copies: usize::from(r.uses == 0) + r.copies.iter().filter(|c| c.uses == 0).count(),
         }
     }
 }
@@ -135,22 +139,27 @@ pub struct SharedCredential {
     pub missing: Vec<String>,
 }
 
+/// That an answer uses the credentials `chosen` for its queries, and no other: a request with alternatives may be
+/// answered another way once a chosen credential can't be used, which the person has not agreed to.
+pub(crate) fn only_chosen<'a>(answer: impl Iterator<Item = (&'a String, &'a String)>, chosen: &'a BTreeMap<String, String>) -> Result<()> {
+    if answer.eq(chosen) {
+        return Ok(());
+    }
+    Err(problem("the credentials chosen are not what would be shared now: look at the request again"))
+}
+
+/// The credentials of a preview by query, which are those `chosen` unless the wallet was to pick (`chosen` is empty).
+pub(crate) fn as_chosen(preview: &BTreeMap<String, SharedCredential>, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, String>> {
+    let shown = preview.iter().map(|(query, shared)| (query.clone(), shared.credential_id.clone())).collect();
+    if !chosen.is_empty() {
+        only_chosen(BTreeMap::iter(&shown), chosen)?;
+    }
+    Ok(shown)
+}
+
 /// The JSON of a format attachment (`data.json`, or base64 of JSON).
 pub(crate) fn attachment_json(attachment: &Attachment) -> Result<Value> {
-    if let Some(json) = attachment.data.get("json") {
-        return Ok(json.clone());
-    }
-    let b64 = attachment
-        .data
-        .get("base64")
-        .and_then(Value::as_str)
-        .ok_or_else(|| AgentError::Send("an attachment without json or base64 data".into()))?;
-    let bytes = STANDARD
-        .decode(b64)
-        .or_else(|_| URL_SAFE.decode(b64))
-        .or_else(|_| URL_SAFE_NO_PAD.decode(b64))
-        .map_err(|e| AgentError::Send(format!("attachment base64: {e}")))?;
-    serde_json::from_slice(&bytes).map_err(|e| AgentError::Send(format!("attachment JSON: {e}")))
+    Ok(attachment.json_data()?)
 }
 
 pub(crate) fn format_attachment<'a>(message: &'a Message, format: &str) -> Option<&'a Attachment> {
@@ -261,9 +270,8 @@ impl Agent {
             .ok_or_else(|| AgentError::NotFound(format!("credential {id}")))?;
         let record = store.data.credentials.remove(index);
         // The key of selective-disclosure credentials outlives them: others, now or later, are bound to it
-        if let Some(key_id) = record.holder_key_id.filter(|id| store.data.sd_holder_key_id.as_ref() != Some(id)) {
-            store.data.holder_keys.retain(|k| k.id != key_id);
-        }
+        let kept = store.data.sd_holder_key_id.clone();
+        store.data.holder_keys.retain(|k| Some(&k.id) == kept.as_ref() || !record.holder_key_ids().any(|id| id == &k.id));
         store.save()
     }
 
@@ -467,11 +475,42 @@ impl Agent {
             store.data.holder_keys.push(key);
             store.save()?;
         }
-        self.send(&exchange.connection_id, message).await?;
-        self.update_credential_exchange(exchange_id, |e| {
+        self.send_credential_request(&exchange, message, holder_key_id).await
+    }
+
+    /// Send the request that answers an offer. The exchange says so before it is sent: the credential can be back before
+    /// `send` is.
+    pub(crate) async fn send_credential_request(&self, exchange: &CredentialExchange, message: Message, holder_key_id: Option<String>) -> Result<CredentialExchange> {
+        let sent = self.move_credential_exchange(&exchange.id, CredentialExchangeState::OfferReceived, |e| {
             e.state = CredentialExchangeState::RequestSent;
             e.holder_key_id = holder_key_id;
-        })
+        })?;
+        if let Err(error) = self.send(&exchange.connection_id, message).await {
+            let _ = self.move_credential_exchange(&exchange.id, CredentialExchangeState::RequestSent, |e| {
+                e.state = CredentialExchangeState::OfferReceived;
+                e.holder_key_id = exchange.holder_key_id.clone();
+            });
+            return Err(error);
+        }
+        Ok(sent)
+    }
+
+    /// Send the presentation that answers a request, showing what `preview` says. As with
+    /// [`Self::send_credential_request`], the answer can be back before `send` is.
+    pub(crate) async fn send_presentation(&self, exchange: &ProofExchange, message: Message, preview: &impl Serialize) -> Result<ProofExchange> {
+        let shared = serde_json::to_value(preview).unwrap_or_default();
+        let sent = self.move_proof_exchange(&exchange.id, ProofExchangeState::RequestReceived, |e| {
+            e.state = ProofExchangeState::PresentationSent;
+            e.shared = Some(shared);
+        })?;
+        if let Err(error) = self.send(&exchange.connection_id, message).await {
+            let _ = self.move_proof_exchange(&exchange.id, ProofExchangeState::PresentationSent, |e| {
+                e.state = ProofExchangeState::RequestReceived;
+                e.shared = None;
+            });
+            return Err(error);
+        }
+        Ok(sent)
     }
 
     pub async fn decline_credential_offer(&self, exchange_id: &str, reason: Option<&str>) -> Result<CredentialExchange> {
@@ -542,6 +581,8 @@ impl Agent {
             received_at: now_seconds(),
             status: None,
             issuer_trust: None,
+            copies: Vec::new(),
+            uses: 0,
         };
         self.store_credential(connection_id, &exchange, record).await
     }
@@ -707,6 +748,9 @@ impl Agent {
 
     /// Present the credentials that answer the request (as [`Self::proof_request_preview`] says), each with only
     /// the claims asked for and a Key Binding JWT for this verifier and nonce.
+    ///
+    /// With `chosen` empty, the wallet picks. Otherwise it names all that may be shared (see [`SharedCredential`]'s
+    /// `credential_id`): if the answer now needs anything else, nothing is sent.
     pub async fn accept_proof_request(&self, exchange_id: &str, chosen: &BTreeMap<String, String>) -> Result<ProofExchange> {
         let exchange = self.proof_exchange(exchange_id)?;
         if exchange.state != ProofExchangeState::RequestReceived {
@@ -719,29 +763,27 @@ impl Agent {
             return self.accept_sd_request(exchange, chosen).await;
         }
         let preview = self.proof_request_preview(exchange_id, chosen)?;
+        let shown = as_chosen(&preview, chosen)?;
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
         let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
-        let vp_token = self.dcql_vp_token(&query, chosen, &audience, &nonce, None)?;
+        let vp_token = self.dcql_vp_token(&query, &shown, &audience, &nonce, None)?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
-        self.send(&exchange.connection_id, message).await?;
-        let shared = serde_json::to_value(&preview).unwrap();
-        self.update_proof_exchange(exchange_id, |e| {
-            e.state = ProofExchangeState::PresentationSent;
-            e.shared = Some(shared);
-        })
+        self.send_presentation(&exchange, message, &preview).await
     }
 
-    /// A DCQL `vp_token`: for each Credential Query, the chosen credential with only the claims asked for, and a
+    /// A DCQL `vp_token`: for each Credential Query, the chosen credential (`chosen` names them all) with only the claims asked for, and a
     /// Key Binding JWT for this audience and nonce when it is bound to a key of ours.
     pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, audience: &str, nonce: &str,
         response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
         let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
-        let store = self.store();
+        let mut store = self.store();
         let selection = Self::dcql_selection(&store, query, chosen, response.is_some())?;
+        only_chosen(selection.iter().map(|(id, m)| (id, &m.credential_id)), chosen)?;
         let mut vp_token = Map::new();
+        let mut presented = BTreeSet::new();
         for (query_id, m) in selection {
             let record = store.data.credentials.iter().find(|c| c.id == m.credential_id).unwrap();
             let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
@@ -758,6 +800,16 @@ impl Agent {
                 _ => unreachable!(),
             }.map_err(|e| problem(e.to_string()))?;
             vp_token.insert(query_id, json!([presentation]));
+            presented.insert(m.credential_id);
+        }
+        // The next verifier gets another copy, whether or not this one says it got the presentation
+        let mut moved_on = false;
+        for record in store.data.credentials.iter_mut().filter(|c| presented.contains(&c.id) && !c.copies.is_empty()) {
+            record.presented();
+            moved_on = true;
+        }
+        if moved_on {
+            store.save()?;
         }
         Ok(vp_token)
     }

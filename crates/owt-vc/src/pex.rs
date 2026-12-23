@@ -193,6 +193,70 @@ impl PresentationDefinition {
         Some(out)
     }
 
+    /// A definition to ask with: one that [`Self::check`] can judge the answers to, in all it asks for. Matching leaves out
+    /// constraints and filter keywords it doesn't know, which a holder may do and a verifier may not.
+    pub fn to_ask(value: &Value) -> Result<Self> {
+        let definition = Self::parse(value)?;
+        for d in value.get("input_descriptors").and_then(Value::as_array).into_iter().flatten() {
+            if let Some(unknown) = d.get("constraints").and_then(Value::as_object).and_then(|c| c.keys().find(|k| !CONSTRAINTS.contains(&k.as_str()))) {
+                return Err(Error::Unsupported(format!("the constraint {unknown}")));
+            }
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        for d in &definition.input_descriptors {
+            for f in &d.constraints.fields {
+                if f.predicate.is_some() {
+                    return Err(Error::Unsupported("predicates".into()));
+                }
+                f.filter.as_ref().map_or(Ok(()), known_keywords)?;
+            }
+            if !ids.insert(&d.id) {
+                return Err(malformed(format!("two input descriptors with the id {}", d.id)));
+            }
+            if d.constraints.limit_disclosure.as_deref() == Some("required") {
+                return Err(Error::Unsupported("limit_disclosure: Linked Data Proof credentials are shown whole".into()));
+            }
+        }
+        Ok(definition)
+    }
+
+    /// As a verifier: the credential a presentation gives for each input descriptor, as an index into `credentials` (its
+    /// verified credentials), from its embedded `presentation_submission`. An error unless each fits its descriptor,
+    /// and they are all that the definition requires.
+    pub fn check(&self, presentation: &Value, credentials: &[Candidate]) -> Result<BTreeMap<String, usize>> {
+        let wrong = |why: String| Error::Invalid(format!("the presentation submission {why}"));
+        let submission = presentation.get("presentation_submission").ok_or_else(|| wrong("is missing".into()))?;
+        if submission.get("definition_id").and_then(Value::as_str) != Some(self.id.as_str()) {
+            return Err(wrong("is for another definition".into()));
+        }
+        let mut answers = BTreeMap::new();
+        for entry in submission.get("descriptor_map").and_then(Value::as_array).into_iter().flatten() {
+            let text = |name: &str| entry.get(name).and_then(Value::as_str).unwrap_or_default();
+            let id = text("id");
+            let descriptor = self.input_descriptors.iter().find(|d| d.id == id).ok_or_else(|| wrong(format!("answers '{id}', which was not asked")))?;
+            if text("format") != LDP_VC {
+                return Err(Error::Unsupported(format!("a presentation submission of format {}", text("format"))));
+            }
+            let found = JsonPath::parse(text("path"))?.select(presentation);
+            let index = match found.as_slice() {
+                [one] => credentials.iter().position(|c| c.credential == *one),
+                _ => None,
+            }
+            .ok_or_else(|| wrong(format!("points to no credential for '{id}'")))?;
+            if !self.satisfies(descriptor, &credentials[index]) {
+                return Err(Error::Invalid(format!("the credential presented does not fit input descriptor '{id}'")));
+            }
+            if answers.insert(id.to_string(), index).is_some() {
+                return Err(wrong(format!("answers '{id}' twice")));
+            }
+        }
+        let found = self.input_descriptors.iter().map(|d| (d.id.as_str(), answers.get(&d.id).map(|i| i.to_string()).into_iter().collect())).collect();
+        if answers.is_empty() || self.needed(&found).is_none() {
+            return Err(wrong("does not answer all that is required".into()));
+        }
+        Ok(answers)
+    }
+
     /// The descriptor ids the submission requirements call for, given which descriptors have candidates.
     fn needed(&self, found: &BTreeMap<&str, Vec<String>>) -> Option<Vec<String>> {
         let has = |id: &str| found.get(id).is_some_and(|c| !c.is_empty());
@@ -444,6 +508,29 @@ pub fn schema_accepts(schema: &Value, value: &Value) -> bool {
     true
 }
 
+/// The constraints that matching applies.
+const CONSTRAINTS: &[&str] = &["limit_disclosure", "fields", "subject_is_issuer", "is_holder"];
+
+/// Whether [`schema_accepts`] applies all of a schema.
+fn known_keywords(schema: &Value) -> Result<()> {
+    for (key, value) in schema.as_object().into_iter().flatten() {
+        match key.as_str() {
+            "type" | "const" | "enum" | "minLength" | "maxLength" | "minimum" | "maximum" | "exclusiveMinimum" | "exclusiveMaximum"
+            | "formatMinimum" | "formatExclusiveMinimum" | "formatMaximum" | "formatExclusiveMaximum" => {}
+            // These say something about the schema, not the value
+            "$schema" | "$id" | "title" | "description" | "format" => {}
+            "pattern" => {
+                regex::Regex::new(value.as_str().unwrap_or_default()).map_err(|e| malformed(format!("filter pattern: {e}")))?;
+            }
+            "not" | "contains" => known_keywords(value)?,
+            "items" if value.is_object() => known_keywords(value)?,
+            "allOf" | "anyOf" | "oneOf" => value.as_array().into_iter().flatten().try_for_each(known_keywords)?,
+            other => return Err(Error::Unsupported(format!("the filter keyword {other}"))),
+        }
+    }
+    Ok(())
+}
+
 /// JSON equality where `1` and `1.0` are the same number.
 fn json_eq(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -598,6 +685,43 @@ mod tests {
         assert_eq!(sel("$.credentialSubject.tags[*]"), vec![json!("a"), json!("b")]);
         assert_eq!(sel("$..name"), vec![json!("Alice")]);
         assert!(JsonPath::parse("$.a[?(@.b)]").is_err());
+    }
+
+    #[test]
+    fn a_verifier_checks_the_submission() {
+        let (alice, bob) = (credential("Alice", 30), credential("Bob", 15));
+        let definition = json!({
+            "id": "pd",
+            "input_descriptors": [{ "id": "adult", "constraints": { "fields": [
+                { "path": ["$.credentialSubject.age"], "filter": { "type": "number", "minimum": 18 } }
+            ] } }]
+        });
+        let pd = PresentationDefinition::to_ask(&definition).unwrap();
+        let candidate = |credential| Candidate { id: String::new(), credential, proof_type: "Ed25519Signature2018".into(), holder_bound: true };
+        let shown = |credential: &Value, submission: Value| json!({ "verifiableCredential": [credential], "presentation_submission": submission });
+        let good = submission("pd", &[("adult".into(), 0)]);
+        assert_eq!(pd.check(&shown(&alice, good.clone()), &[candidate(&alice)]).unwrap()["adult"], 0);
+        for (presentation, credential, why) in [
+            (shown(&bob, good), &bob, "does not fit"),
+            (shown(&alice, submission("other", &[("adult".into(), 0)])), &alice, "another definition"),
+            (shown(&alice, submission("pd", &[])), &alice, "all that is required"),
+            (shown(&alice, submission("pd", &[("adult".into(), 1)])), &alice, "no credential"),
+            (shown(&alice, submission("pd", &[("adult".into(), 0), ("adult".into(), 0)])), &alice, "twice"),
+            (shown(&alice, submission("pd", &[("minor".into(), 0)])), &alice, "not asked"),
+            (json!({ "verifiableCredential": [alice] }), &alice, "missing"),
+        ] {
+            let refused = pd.check(&presentation, &[candidate(credential)]).unwrap_err().to_string();
+            assert!(refused.contains(why), "{why}: {refused}");
+        }
+        // What we would not check, we don't ask for
+        let with = |constraints: Value| {
+            let mut d = definition.clone();
+            d["input_descriptors"][0]["constraints"] = constraints;
+            PresentationDefinition::to_ask(&d)
+        };
+        assert!(with(json!({ "limit_disclosure": "required" })).is_err());
+        assert!(with(json!({ "same_subject": [] })).is_err());
+        assert!(with(json!({ "fields": [{ "path": ["$.type"], "filter": { "type": "array", "contains": { "uniqueItems": true } } }] })).is_err());
     }
 
     #[test]

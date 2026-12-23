@@ -97,19 +97,36 @@ impl Agent {
             .cloned()
             .ok_or_else(|| problem(format!("no credential {id}")))?;
         let Some(checked) = self.status_of(&record).await else { return Ok(None) };
-        let changed = {
+        // Copies have a status of their own
+        let mut of_copies = Vec::new();
+        for copy in &record.copies {
+            of_copies.push((&copy.holder_key_id, self.status_of_copy(&copy.credential, copy.status.as_ref()).await));
+        }
+        let (checked, changed) = {
             let mut store = self.store();
             let Some(stored) = store.data.credentials.iter_mut().find(|c| c.id == id) else { return Ok(Some(checked)) };
-            let changed = stored.status.as_ref().map(|s| &s.status) != Some(&checked.status);
-            stored.status = Some(checked.clone());
+            let before = stored.status.as_ref().map(|s| s.status.clone());
+            // By key: another copy may have become the current one meanwhile
+            of_copies.push((&record.holder_key_id, Some(checked)));
+            for (key, status) in of_copies {
+                if &stored.holder_key_id == key {
+                    stored.status = status;
+                } else if let Some(copy) = stored.copies.iter_mut().find(|c| &c.holder_key_id == key) {
+                    copy.status = status;
+                }
+            }
+            // One that is still good, if this one isn't
+            stored.next_copy();
+            let now = stored.status.clone();
+            let changed = now.as_ref().map(|s| s.status.clone()) != before;
             let summary = changed.then(|| CredentialSummary::from(&*stored));
             store.save()?;
-            summary
+            (now, summary)
         };
         if let Some(credential) = changed {
             self.emit(AgentEvent::CredentialStatusChanged { credential });
         }
-        Ok(Some(checked))
+        Ok(checked)
     }
 
     /// Check every held credential that has a status; returns how many are now revoked or suspended.
@@ -128,16 +145,20 @@ impl Agent {
 
     /// The status of a credential (not yet kept, or kept), from its issuer's lists; `None` if it names none.
     pub(crate) async fn status_of(&self, record: &CredentialRecord) -> Option<CredentialStatus> {
-        let previous = record.status.as_ref().and_then(|s| s.status.clone());
+        self.status_of_copy(&record.credential, record.status.as_ref()).await
+    }
+
+    pub(crate) async fn status_of_copy(&self, credential: &StoredCredential, previous: Option<&CredentialStatus>) -> Option<CredentialStatus> {
+        let previous = previous.and_then(|s| s.status.clone());
         let now = now_seconds();
-        let references = match references(&record.credential) {
+        let references = match references(credential) {
             Ok(r) if r.is_empty() => return None,
             Ok(r) => r,
             Err(e) => return Some(CredentialStatus { status: previous, checked_at: now, error: Some(e.to_string()) }),
         };
         let mut statuses = Vec::new();
         for reference in &references {
-            match self.read_status(&record.credential, reference).await {
+            match self.read_status(credential, reference).await {
                 Ok(status) => statuses.push(status),
                 Err(e) => return Some(CredentialStatus { status: previous, checked_at: now, error: Some(e.to_string()) }),
             }
@@ -190,7 +211,9 @@ impl Agent {
         if let Some(body) = self.kept_status_list(url) {
             return Ok(body);
         }
-        let response = self.http().get(url).header("accept", accept).send().await?;
+        // http is on this machine already (see `checked_url`)
+        let place = if url.starts_with("http://") { checked_url(url, "status list")? } else { self.web().hosts.locate(url)? };
+        let response = self.http().get(place).header("accept", accept).send().await?;
         let status = response.status();
         if !status.is_success() {
             return Err(problem(format!("the status list at {url} answered {status}")));

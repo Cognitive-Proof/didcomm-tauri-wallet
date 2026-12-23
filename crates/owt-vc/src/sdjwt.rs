@@ -3,10 +3,11 @@
 //! An SD-JWT is `<issuer-signed JWT>~<disclosure>~…~[<KB-JWT>]`. The JWT holds digests (`_sd`, and `{"...": digest}`
 //! in arrays) of the disclosures; a holder reveals a claim by sending its disclosure. Here: verifying what an issuer
 //! sends ([`SdJwt::verify`]), presenting a selection of its claims with a Key Binding JWT ([`VerifiedSdJwt::present`]),
-//! and issuing ([`issue`], for tests and for an issuer role later).
+//! and issuing ([`prepare`], and [`issue`] with a key at hand).
 
 use std::collections::HashMap;
 
+use owt_didcomm::did::key::did_key;
 use owt_didcomm::did::{did_of, same_did, DidResolver};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode};
 use owt_didcomm::jws::Jwt;
@@ -19,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{invalid, malformed, Error, Result};
 use crate::path::{is_prefix, ClaimPath, PathElement};
+use crate::signing::{self, Unsigned};
 use crate::x509::{verify_chain, Certificate};
 
 pub const TYP: &str = "dc+sd-jwt";
@@ -378,23 +380,85 @@ pub fn verify_key_binding(presentation: &str, holder: &PublicKey, audience: &str
     Ok(())
 }
 
+/// Claims an issuer must not make selectively disclosable (SD-JWT VC, 2.2.2.2): a holder could hide them.
+pub const ALWAYS_DISCLOSED: &[&str] = &["iss", "nbf", "exp", "cnf", "vct", "vct#integrity", "status"];
+
+/// What a Key Binding JWT must be made for.
+#[derive(Clone, Copy, Debug)]
+pub struct ExpectedBinding<'a> {
+    pub audience: &'a str,
+    pub nonce: &'a str,
+    /// When the nonce was given out: no answer to it is older.
+    pub since: u64,
+    /// Whether to refuse a presentation without a Key Binding JWT.
+    pub required: bool,
+}
+
+/// Verify an SD-JWT VC as a holder presents it: the credential (see [`SdJwt::verify_with`]), and the Key Binding JWT by
+/// the key its `cnf` names (a JWK, or a DID URL). Returns the holder too, as a DID (a did:key for a JWK), unless there
+/// is no Key Binding JWT and none is required.
+pub fn verify_presentation(
+    presentation: &str,
+    resolver: &dyn DidResolver,
+    issuer_anchors: &[Certificate],
+    expected: &ExpectedBinding<'_>,
+    now: u64,
+) -> Result<(VerifiedSdJwt, Option<String>)> {
+    let sd_jwt = SdJwt::parse(presentation)?;
+    let credential = sd_jwt.verify_with(resolver, issuer_anchors, now)?;
+    let hidden = |path: &ClaimPath| matches!(path.first(), Some(PathElement::Key(k)) if ALWAYS_DISCLOSED.contains(&k.as_str()));
+    if let Some(path) = credential.disclosure_paths.iter().find(|p| hidden(p)) {
+        return Err(invalid(format!("the issuer lets the holder hide {path:?}")));
+    }
+    let Some(kb_jwt) = &sd_jwt.kb_jwt else {
+        return if expected.required { Err(invalid("no Key Binding JWT")) } else { Ok((credential, None)) };
+    };
+    let cnf = credential.cnf().ok_or_else(|| invalid("a Key Binding JWT, but the credential is bound to no key"))?;
+    let (holder, key) = match (cnf.get("jwk"), cnf.get("kid").and_then(Value::as_str)) {
+        (Some(jwk), _) => {
+            let key = PublicKey::from_jwk(jwk)?;
+            (did_key(&key), key)
+        }
+        (None, Some(kid)) if kid.starts_with("did:") => {
+            let doc = resolver.resolve(did_of(kid))?;
+            let key = doc.authentication_key(kid).ok_or_else(|| invalid(format!("{kid} is not a key its DID authenticates with")))?;
+            (did_of(kid).to_string(), key.key.clone())
+        }
+        _ => return Err(Error::Unsupported("a cnf without a jwk or a DID URL as kid".into())),
+    };
+    verify_key_binding(presentation, &key, expected.audience, expected.nonce)?;
+    let issued = Jwt::parse(kb_jwt)?.claims.get("iat").and_then(Value::as_u64).ok_or_else(|| invalid("KB-JWT without iat"))?;
+    if issued + CLOCK_SKEW < expected.since || issued > now + CLOCK_SKEW {
+        return Err(invalid("KB-JWT iat is not from this session"));
+    }
+    Ok((credential, Some(holder)))
+}
+
 /// Issue an SD-JWT VC: `claims` (with `iss` and `vct`) signed with `key` (`kid`), the claims at `sd` selectively
 /// disclosable (concrete paths; nested ones too), bound to the holder `cnf` when given.
 pub fn issue(claims: &Map<String, Value>, sd: &[ClaimPath], kid: &str, key: &Ed25519KeyPair, cnf: Option<Value>) -> Result<String> {
+    let header = Map::from_iter([("kid".to_string(), json!(kid))]);
+    Ok(prepare(claims, sd, &header, "EdDSA", cnf)?.sign(&key.clone().into()))
+}
+
+/// As [`issue`], for a key that may be elsewhere, that signs with `alg`. `header` says whose it is: `kid`, or `x5c`.
+pub fn prepare(claims: &Map<String, Value>, sd: &[ClaimPath], header: &Map<String, Value>, alg: &str, cnf: Option<Value>) -> Result<Unsigned<String>> {
     let mut disclosures = Vec::new();
     let Value::Object(mut payload) = conceal(&Value::Object(claims.clone()), &mut Vec::new(), sd, &mut disclosures) else { unreachable!() };
     if let Some(cnf) = cnf {
         payload.insert("cnf".into(), cnf);
     }
     payload.insert("_sd_alg".into(), json!("sha-256"));
-    let header = json!({ "typ": TYP, "alg": "EdDSA", "kid": kid });
-    let input = format!("{}.{}", b64url_encode(serde_json::to_vec(&header)?), b64url_encode(serde_json::to_vec(&payload)?));
-    let mut out = format!("{input}.{}~", b64url_encode(key.sign(input.as_bytes())));
-    for d in disclosures {
-        out.push_str(&d.encoded);
-        out.push('~');
-    }
-    Ok(out)
+    let mut header = header.clone();
+    header.insert("typ".into(), json!(TYP));
+    Ok(signing::jwt(&header, &Value::Object(payload), alg)?.map(move |jwt| {
+        let mut out = format!("{jwt}~");
+        for d in disclosures {
+            out.push_str(&d.encoded);
+            out.push('~');
+        }
+        out
+    }))
 }
 
 fn conceal(value: &Value, at: &mut ClaimPath, sd: &[ClaimPath], disclosures: &mut Vec<Disclosure>) -> Value {
@@ -502,6 +566,45 @@ mod tests {
         assert_eq!(seen.claims["address"], json!({ "locality": "Springfield", "street": "1 Main St" }));
         assert!(!seen.claims.contains_key("family_name"));
         assert_eq!(seen.claims["nationalities"], json!(["NZ"]));
+    }
+
+    #[test]
+    fn a_verifier_checks_holder_audience_nonce_and_time() {
+        let now = now_seconds();
+        let expected = ExpectedBinding { audience: "didcomm:did:example:verifier", nonce: "n-1", since: now, required: true };
+        let check = |presentation: &str, expected: ExpectedBinding, now: u64| verify_presentation(presentation, &LocalResolver, &[], &expected, now);
+        for holder in [SigningKey::from(Ed25519KeyPair::generate()), owt_didcomm::P256KeyPair::generate().into()] {
+            let did = did_key(&holder.public());
+            let (compact, holder) = issued_to(holder);
+            let vc = SdJwt::parse(&compact).unwrap().verify(&LocalResolver).unwrap();
+            let presentation = vc.present(&[path(json!(["given_name"]))], Some(KeyBinding { audience: expected.audience, nonce: "n-1", key: &holder })).unwrap();
+            let (seen, by) = check(&presentation, expected, now).unwrap();
+            assert_eq!(by.as_deref(), Some(did.as_str()));
+            assert!(seen.claims.contains_key("given_name") && !seen.claims.contains_key("family_name"));
+            assert!(check(&presentation, ExpectedBinding { nonce: "n-2", ..expected }, now).is_err(), "replayed to another session");
+            assert!(check(&presentation, ExpectedBinding { audience: "didcomm:did:example:other", ..expected }, now).is_err(), "for another verifier");
+            assert!(check(&presentation, ExpectedBinding { since: now + 1000, ..expected }, now + 1000).is_err(), "made before we asked");
+            assert!(check(&presentation, expected, now - 1000).is_err(), "made in the future");
+            let thief = vc.present(&[], Some(KeyBinding { audience: expected.audience, nonce: "n-1", key: &Ed25519KeyPair::generate().into() })).unwrap();
+            assert!(check(&thief, expected, now).is_err(), "signed by another key");
+            // Another selection than the one signed for
+            let (_, kb) = presentation.rsplit_once('~').unwrap();
+            assert!(check(&format!("{compact}{kb}"), expected, now).is_err(), "disclosures added");
+            let bare = vc.present(&[], None).unwrap();
+            assert!(check(&bare, expected, now).is_err(), "no key binding");
+            assert_eq!(check(&bare, ExpectedBinding { required: false, ..expected }, now).unwrap().1, None);
+        }
+    }
+
+    #[test]
+    fn claims_a_holder_must_not_hide() {
+        let issuer = Ed25519KeyPair::generate();
+        let kid = owt_didcomm::did::key::did_key_url(&issuer.public());
+        let claims = json!({ "iss": did_key(&issuer.public()), "vct": "v", "exp": 1, "given_name": "Ann" });
+        let compact = issue(claims.as_object().unwrap(), &[path(json!(["exp"]))], &kid, &issuer, None).unwrap();
+        let expected = ExpectedBinding { audience: "", nonce: "", since: 0, required: false };
+        let refused = verify_presentation(&compact, &LocalResolver, &[], &expected, now_seconds()).unwrap_err();
+        assert!(refused.to_string().contains("hide"), "{refused}");
     }
 
     #[test]

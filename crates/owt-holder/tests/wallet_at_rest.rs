@@ -135,6 +135,19 @@ async fn plaintext_wallet_is_encrypted_on_open() {
 }
 
 #[tokio::test]
+async fn a_new_wallet_is_saved_at_once() {
+    let path = temp_wallet("wallet.owt.json");
+    let ours = Unlock::passphrase("a long passphrase");
+    drop(open(&path, &ours).unwrap());
+    assert!(open(&path, &Unlock::passphrase("another passphrase")).is_err(), "it is the wallet that was made, not a new one");
+    let agent = open(&path, &ours).unwrap();
+    assert!(!agent.migrated_from_plaintext());
+
+    // Where it can't be saved, there is no wallet to go on with
+    assert!(open(&path.with_file_name("missing").join("wallet.owt.json"), &ours).is_err());
+}
+
+#[tokio::test]
 async fn memory_wallet_has_no_file_to_lock() {
     let agent = Agent::open(AgentConfig::default()).unwrap();
     assert!(agent.unlock_methods().is_empty());

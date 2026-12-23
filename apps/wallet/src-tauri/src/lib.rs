@@ -362,6 +362,18 @@ async fn accept_openid_offer(wallet: State<'_, Wallet>, id: String, tx_code: Opt
     agent(&wallet).await?.accept_openid_offer(&id, tx_code.as_deref()).await.map(|o| o.public()).map_err(err)
 }
 
+/// Ask an offer's issuer again for the credentials it gives later.
+#[tauri::command]
+async fn collect_openid_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<Value> {
+    agent(&wallet).await?.collect_openid_offer(&id).await.map(|o| o.public()).map_err(err)
+}
+
+/// Ask all issuers that give credentials later and are due; returns how many credentials came.
+#[tauri::command]
+async fn collect_openid_offers(wallet: State<'_, Wallet>) -> CmdResult<usize> {
+    Ok(agent(&wallet).await?.collect_openid_offers().await)
+}
+
 #[tauri::command]
 async fn decline_openid_offer(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
     agent(&wallet).await?.decline_openid_offer(&id).map(|_| ()).map_err(err)
@@ -384,9 +396,10 @@ async fn openid_request_preview(wallet: State<'_, Wallet>, id: String) -> CmdRes
     Ok(serde_json::to_value(preview).unwrap_or_default())
 }
 
+/// `chosen` is what the window showed: the credential for each query.
 #[tauri::command]
-async fn present_openid_request(wallet: State<'_, Wallet>, id: String, chosen: Option<std::collections::BTreeMap<String, String>>) -> CmdResult<Value> {
-    agent(&wallet).await?.accept_openid_request(&id, &chosen.unwrap_or_default()).await.map(|r| r.public()).map_err(err)
+async fn present_openid_request(wallet: State<'_, Wallet>, id: String, chosen: BTreeMap<String, String>) -> CmdResult<Value> {
+    agent(&wallet).await?.accept_openid_request(&id, &chosen).await.map(|r| r.public()).map_err(err)
 }
 
 #[tauri::command]
@@ -534,13 +547,14 @@ async fn proof_preview(
     agent(&wallet).await?.proof_request_preview(&id, &chosen.unwrap_or_default()).map_err(err)
 }
 
+/// `chosen` is what the window showed: the credential for each query.
 #[tauri::command]
 async fn present_proof(
     wallet: State<'_, Wallet>,
     id: String,
-    chosen: Option<BTreeMap<String, String>>,
+    chosen: BTreeMap<String, String>,
 ) -> CmdResult<ProofExchange> {
-    agent(&wallet).await?.accept_proof_request(&id, &chosen.unwrap_or_default()).await.map_err(err)
+    agent(&wallet).await?.accept_proof_request(&id, &chosen).await.map_err(err)
 }
 
 #[tauri::command]
@@ -578,6 +592,8 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             receive_openid_offer,
             accept_openid_offer,
             decline_openid_offer,
+            collect_openid_offer,
+            collect_openid_offers,
             openid_requests,
             receive_openid_request,
             openid_request_preview,

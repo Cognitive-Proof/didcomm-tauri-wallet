@@ -101,6 +101,11 @@ fn ok(window: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Value {
     invoke(window, cmd, args).unwrap_or_else(|e| panic!("{cmd}: {e}"))
 }
 
+/// The credentials of a preview, as the window sends them back.
+fn shown(preview: &Value) -> Value {
+    preview.as_object().unwrap().iter().map(|(query, shared)| (query.clone(), shared["credential_id"].clone())).collect::<serde_json::Map<_, _>>().into()
+}
+
 fn poll<T>(what: &str, mut f: impl FnMut() -> Option<T>) -> T {
     let start = Instant::now();
     loop {
@@ -193,7 +198,8 @@ fn app_commands_against_credo() {
     let preview = ok(&w, "proof_preview", json!({ "id": request["id"], "chosen": null }));
     assert_eq!(preview["identity"]["credential_id"], credential["id"]);
     assert!(preview["identity"]["disclosed"].to_string().contains("Ann"));
-    ok(&w, "present_proof", json!({ "id": request["id"], "chosen": null }));
+    assert!(invoke(&w, "present_proof", json!({ "id": request["id"], "chosen": null })).is_err(), "only what was shown");
+    ok(&w, "present_proof", json!({ "id": request["id"], "chosen": shown(&preview) }));
     poll("Credo to verify", || {
         credo.call("GET", "/proof-exchanges", json!({})).as_array().unwrap().iter().find(|e| e["state"] == "done").cloned()
     });
@@ -208,6 +214,17 @@ fn app_commands_against_credo() {
     let done = ok(&w, "accept_openid_offer", json!({ "id": received["id"], "txCode": offer["txCode"] }));
     assert_eq!(done["state"], "done");
     assert_eq!(ok(&w, "openid_offers", json!({}))[0]["state"], "done");
+    // One that the issuer gives later
+    let offer = credo.call("POST", "/oid4vci/offer", json!({ "vct": "https://example.org/Later", "claims": { "level": "silver" }, "defer": true, "batchSize": 2 }));
+    let received = ok(&w, "receive_openid_offer", json!({ "link": offer["offer"] }));
+    let waiting = ok(&w, "accept_openid_offer", json!({ "id": received["id"], "txCode": null }));
+    assert_eq!(waiting["state"], "waiting");
+    assert!(waiting["check_at"].is_u64() && waiting.get("collection").is_none());
+    credo.call("POST", "/oid4vci/provide", json!({ "id": offer["sessionId"] }));
+    poll("the deferred credential", || (ok(&w, "collect_openid_offers", json!({})) == 1).then_some(()));
+    assert_eq!(ok(&w, "collect_openid_offer", json!({ "id": received["id"] }))["state"], "done");
+    let later = ok(&w, "credentials", json!({})).as_array().unwrap().iter().find(|c| c["credential_type"] == "https://example.org/Later").cloned().unwrap();
+    assert_eq!((&later["copies"], &later["unused_copies"]), (&json!(2), &json!(2)));
     let query = json!({ "credentials": [{
         "id": "membership", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/Membership"] },
         "claims": [{ "path": ["level"] }]
@@ -218,7 +235,7 @@ fn app_commands_against_credo() {
     assert_eq!(request["verifier_name"], "Credo test verifier");
     let preview = ok(&w, "openid_request_preview", json!({ "id": request["id"] }));
     assert!(preview["membership"]["disclosed"].to_string().contains("gold"));
-    let sent = ok(&w, "present_openid_request", json!({ "id": request["id"] }));
+    let sent = ok(&w, "present_openid_request", json!({ "id": request["id"], "chosen": shown(&preview) }));
     assert_eq!(sent["state"], "presentation-sent");
     poll("Credo to verify the OpenID4VP response", || {
         let session = credo.call("POST", "/oid4vp/session", json!({ "id": created["sessionId"] }));
@@ -240,8 +257,8 @@ fn app_commands_against_credo() {
     assert_eq!(invoke(&w, "open_wallet", json!({ "passphrase": "not the passphrase" })).unwrap_err(), "cannot unlock the wallet: wrong passphrase");
     ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
     assert_eq!(ok(&w, "connections", json!({})).as_array().unwrap().len(), 1);
-    assert_eq!(ok(&w, "credentials", json!({})).as_array().unwrap().len(), 2);
-    assert_eq!(ok(&w, "openid_offers", json!({})).as_array().unwrap().len(), 1);
+    assert_eq!(ok(&w, "credentials", json!({})).as_array().unwrap().len(), 3);
+    assert_eq!(ok(&w, "openid_offers", json!({})).as_array().unwrap().len(), 2);
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -346,7 +363,8 @@ fn links_sign_in_and_trusted_verifiers() {
     assert_eq!(opened["kind"], "request");
     assert_eq!(opened["request"]["verifier"], "localhost");
     assert!(opened["request"]["certificate"]["trusted_via"].as_str().unwrap().contains("Credo test verifier CA"));
-    ok(&w, "present_openid_request", json!({ "id": opened["request"]["id"] }));
+    let preview = ok(&w, "openid_request_preview", json!({ "id": opened["request"]["id"] }));
+    ok(&w, "present_openid_request", json!({ "id": opened["request"]["id"], "chosen": shown(&preview) }));
     poll("Credo to verify", || {
         let session = credo.call("POST", "/oid4vp/session", json!({ "id": created["sessionId"] }));
         (session["state"] == "ResponseVerified").then_some(())

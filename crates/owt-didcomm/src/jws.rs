@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value};
 
 use crate::encoding::{b64url_decode, b64url_encode};
 use crate::error::{malformed, Error, Result};
-use crate::keys::{Ed25519KeyPair, PublicKey};
+use crate::keys::{Ed25519KeyPair, PublicKey, SigningKey};
 
 pub const SIGNED_MEDIA_TYPE: &str = "application/didcomm-signed+json";
 
@@ -90,6 +90,15 @@ impl Jws {
 /// A compact JWT signed with EdDSA.
 pub fn sign_jwt(claims: &Value, kid: &str, key: &Ed25519KeyPair) -> Result<String> {
     let header = json!({ "typ": "JWT", "alg": "EdDSA", "kid": kid });
+    let input = format!("{}.{}", b64url_encode(serde_json::to_vec(&header)?), b64url_encode(serde_json::to_vec(claims)?));
+    let signature = key.sign(input.as_bytes());
+    Ok(format!("{input}.{}", b64url_encode(signature)))
+}
+
+/// A compact JWT signed by `key`, with `alg` and what `header` adds to it (`typ`, and `kid` or `x5c`).
+pub fn sign_jwt_with(header: &Map<String, Value>, claims: &Value, key: &SigningKey) -> Result<String> {
+    let mut header = header.clone();
+    header.insert("alg".into(), json!(key.alg()));
     let input = format!("{}.{}", b64url_encode(serde_json::to_vec(&header)?), b64url_encode(serde_json::to_vec(claims)?));
     let signature = key.sign(input.as_bytes());
     Ok(format!("{input}.{}", b64url_encode(signature)))

@@ -14,6 +14,7 @@ use crate::error::{invalid, Error, Result};
 use crate::path::{select, ClaimPath};
 
 pub const SD_JWT_VC_FORMAT: &str = "dc+sd-jwt";
+pub const MDOC_FORMAT: &str = "mso_mdoc";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DcqlQuery {
@@ -134,6 +135,109 @@ impl DcqlQuery {
     }
 }
 
+/// As a verifier.
+impl DcqlQuery {
+    /// A query to ask: one that [`Self::check`] can judge the answers to, in all it asks for. Its ids are unique and refer
+    /// to each other, each Credential Query names a type, and there is nothing in it we don't know.
+    pub fn to_ask(value: &Value) -> Result<Self> {
+        let known = |value: Option<&Value>, names: &[&str]| -> Result<()> {
+            match value.and_then(Value::as_object).and_then(|o| o.keys().find(|k| !names.contains(&k.as_str()))) {
+                Some(unknown) => Err(Error::Unsupported(format!("'{unknown}' in a DCQL query"))),
+                None => Ok(()),
+            }
+        };
+        let list = |value: &Value, name: &str| value.get(name).and_then(Value::as_array).cloned().unwrap_or_default();
+        known(Some(value), &["credentials", "credential_sets"])?;
+        for set in list(value, "credential_sets") {
+            known(Some(&set), &["options", "required", "purpose"])?;
+        }
+        for query in list(value, "credentials") {
+            known(Some(&query), &["id", "format", "multiple", "meta", "require_cryptographic_holder_binding", "claims", "claim_sets"])?;
+            known(query.get("meta"), &["vct_values", "doctype_value"])?;
+            for claim in list(&query, "claims") {
+                known(Some(&claim), &["id", "path", "values", "intent_to_retain"])?;
+            }
+        }
+        let query = Self::parse(value)?;
+        query.validate()?;
+        Ok(query)
+    }
+
+    fn validate(&self) -> Result<()> {
+        let mut ids = std::collections::BTreeSet::new();
+        for query in &self.credentials {
+            let id = &query.id;
+            if id.is_empty() || !id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) || !ids.insert(id) {
+                return Err(invalid(format!("DCQL query: the Credential Query id '{id}' is malformed or not unique")));
+            }
+            let wrong = |what: &str| Err(invalid(format!("DCQL query '{id}': {what}")));
+            let meta = |name: &str| query.meta.as_ref().and_then(|m| m.get(name));
+            match query.format.as_str() {
+                SD_JWT_VC_FORMAT => {
+                    if !meta("vct_values").and_then(Value::as_array).is_some_and(|v| !v.is_empty() && v.iter().all(Value::is_string)) {
+                        return wrong("meta.vct_values must name the credential types");
+                    }
+                }
+                MDOC_FORMAT => {
+                    use crate::path::PathElement::Key;
+                    if !meta("doctype_value").is_some_and(Value::is_string) {
+                        return wrong("meta.doctype_value must name the document type");
+                    }
+                    if !query.claims.as_ref().is_some_and(|c| !c.is_empty() && c.iter().all(|c| matches!(c.path.as_slice(), [Key(_), Key(_)]))) {
+                        return wrong("an mdoc is asked for by claims, each a namespace and an element");
+                    }
+                    if !query.require_cryptographic_holder_binding {
+                        return wrong("an mdoc is always presented by its device");
+                    }
+                }
+                other => return Err(Error::Unsupported(format!("DCQL credential format {other}"))),
+            }
+            let claims = query.claims.as_deref().unwrap_or_default();
+            if query.claims.is_some() && claims.is_empty() || claims.iter().any(|c| c.path.is_empty()) {
+                return wrong("claims without a path");
+            }
+            let mut names = std::collections::BTreeSet::new();
+            if claims.iter().filter_map(|c| c.id.as_ref()).any(|name| !names.insert(name)) {
+                return wrong("a claim id is not unique");
+            }
+            if query.claim_sets.iter().flatten().flatten().any(|name| !names.contains(name)) {
+                return wrong("a claim set names an unknown claim");
+            }
+        }
+        for option in self.credential_sets.iter().flatten().flat_map(|s| &s.options) {
+            if option.is_empty() || option.iter().any(|id| !ids.contains(id)) {
+                return Err(invalid("DCQL query: a credential set names an unknown Credential Query"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether what a holder presented, by Credential Query id, answers the query: each credential is one asked for, and
+    /// all that is required is there.
+    pub fn check(&self, presented: &BTreeMap<String, Vec<Candidate<'_>>>) -> Result<()> {
+        for (id, credentials) in presented {
+            let query = self.credentials.iter().find(|q| &q.id == id).ok_or_else(|| invalid(format!("an answer to '{id}', which was not asked")))?;
+            if credentials.is_empty() || (credentials.len() > 1 && !query.multiple) {
+                return Err(invalid(format!("{} credentials for Credential Query '{id}'", credentials.len())));
+            }
+            if credentials.iter().any(|c| query.match_credential(c).is_none()) {
+                return Err(invalid(format!("the credential presented does not answer Credential Query '{id}'")));
+            }
+        }
+        let answered = |id: &String| presented.contains_key(id);
+        match &self.credential_sets {
+            None => match self.credentials.iter().find(|q| !answered(&q.id)) {
+                Some(query) => Err(no_match(&query.id)),
+                None => Ok(()),
+            },
+            Some(sets) => match sets.iter().find(|s| s.required && !s.options.iter().any(|o| o.iter().all(answered))) {
+                Some(set) => Err(invalid(format!("no credentials for any option of {:?}", set.options))),
+                None => Ok(()),
+            },
+        }
+    }
+}
+
 fn no_match(query_id: &str) -> Error {
     Error::Invalid(format!("no credential answers Credential Query '{query_id}'"))
 }
@@ -141,7 +245,7 @@ fn no_match(query_id: &str) -> Error {
 impl CredentialQuery {
     /// Whether `candidate` answers this query, and which of its claims to disclose if so.
     pub fn match_credential(&self, candidate: &Candidate<'_>) -> Option<Match> {
-        if self.format == "mso_mdoc" {
+        if self.format == MDOC_FORMAT {
             use crate::path::PathElement::Key;
             let claims = self.claims.as_ref()?;
             if candidate.format != self.format || self.meta.as_ref()?.get("doctype_value")?.as_str()? != candidate.vct
@@ -205,6 +309,50 @@ impl ClaimsQuery {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_verifier_checks_answers_against_its_query() {
+        let query = |v: Value| DcqlQuery::parse(&v).unwrap();
+        let id = json!({ "id": "id", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/id"] }, "claims": [{ "path": ["age_over_18"], "values": [true] }] });
+        let diploma = json!({ "id": "diploma", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/diploma"] } });
+        let both = query(json!({ "credentials": [id, diploma] }));
+        DcqlQuery::to_ask(&serde_json::to_value(&both).unwrap()).unwrap();
+        let (adult, minor, degree) = (json!({ "age_over_18": true }), json!({ "age_over_18": false }), json!({}));
+        let card = |claims| Candidate { id: "", format: "dc+sd-jwt", vct: "https://example.org/id", claims, holder_bound: true };
+        let paper = Candidate { id: "", format: "dc+sd-jwt", vct: "https://example.org/diploma", claims: &degree, holder_bound: true };
+        let (adult, minor) = (&adult, &minor);
+        fn answer<'a>(entries: Vec<(&str, Vec<Candidate<'a>>)>) -> BTreeMap<String, Vec<Candidate<'a>>> {
+            entries.into_iter().map(|(id, credentials)| (id.to_string(), credentials)).collect()
+        }
+        both.check(&answer(vec![("id", vec![card(adult)]), ("diploma", vec![paper])])).unwrap();
+        for (wrong, why) in [
+            (vec![("id", vec![card(adult)])], "one missing"),
+            (vec![("id", vec![card(minor)]), ("diploma", vec![paper])], "another value"),
+            (vec![("id", vec![paper]), ("diploma", vec![paper])], "another type"),
+            (vec![("id", vec![Candidate { claims: paper.claims, ..card(adult) }]), ("diploma", vec![paper])], "the claim withheld"),
+            (vec![("id", vec![Candidate { holder_bound: false, ..card(adult) }]), ("diploma", vec![paper])], "no key binding"),
+            (vec![("id", vec![card(adult); 2]), ("diploma", vec![paper])], "two for one"),
+            (vec![("id", vec![card(adult)]), ("diploma", vec![paper]), ("more", vec![paper])], "one not asked for"),
+        ] {
+            assert!(both.check(&answer(wrong)).is_err(), "{why}");
+        }
+        let either = query(json!({ "credentials": [id, diploma], "credential_sets": [{ "options": [["id"], ["diploma"]] }] }));
+        either.validate().unwrap();
+        either.check(&answer(vec![("diploma", vec![paper])])).unwrap();
+        assert!(either.check(&BTreeMap::new()).is_err());
+
+        for (bad, why) in [
+            (json!({ "credentials": [id, id] }), "the same id twice"),
+            (json!({ "credentials": [{ "id": "x", "format": "dc+sd-jwt" }] }), "any type"),
+            (json!({ "credentials": [{ "id": "x", "format": "ldp_vc" }] }), "a format we don't check"),
+            (json!({ "credentials": [{ "id": "x", "format": "mso_mdoc", "meta": { "doctype_value": "d" } }] }), "an mdoc without claims"),
+            (json!({ "credentials": [id], "credential_sets": [{ "options": [["other"]] }] }), "an unknown id in a set"),
+            (json!({ "credentials": [{ "id": "x", "format": "dc+sd-jwt", "meta": { "vct_values": ["v"] }, "trusted_authorities": [] }] }), "authorities"),
+            (json!({ "credentials": [{ "id": "x", "format": "dc+sd-jwt", "meta": { "vct_values": ["v"] }, "claims": [{ "path": ["age"], "value": [18] }] }] }), "a misspelt constraint"),
+        ] {
+            assert!(DcqlQuery::to_ask(&bad).is_err(), "{why}");
+        }
+    }
 
     fn path(v: Value) -> ClaimPath {
         serde_json::from_value(v).unwrap()
