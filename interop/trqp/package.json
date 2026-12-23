@@ -1,0 +1,19 @@
+{
+  "name": "owt-trqp-interop",
+  "private": true,
+  "license": "Apache-2.0",
+  "description": "A TRQP 2.0 trust registry (the @cognitiveproof/cawg-trqp stack consent-a-tron's registry runs, with an in-memory store) that the Rust agent's tests drive",
+  "type": "module",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "registry": "node registry.mjs"
+  },
+  "dependencies": {
+    "@cognitiveproof/cawg-trqp": "0.17.1",
+    "@cognitiveproof/cawg-trqp-plugin-admin": "0.1.1",
+    "@cognitiveproof/cawg-trqp-plugin-types": "0.1.1",
+    "express": "4.21.2"
+  }
+}

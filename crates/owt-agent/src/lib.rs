@@ -8,6 +8,7 @@
 //! - Credentials as holder: Issue Credential 2.0 with SD-JWT VC, Present Proof 2.0 with DCQL (see `owt-vc`)
 //! - CAWG Certificate Enrollment 1.0 as the applicant: X.509 signing certificates for keys the wallet holds
 //! - CAWG Sign-off 1.0 as the wallet: identity assertions for C2PA manifests, consent, delegations
+//! - ToIP TRQP 2.0 over HTTPS: trust registries' answers about issuers
 //! - HTTP and WebSocket transports (inbound HTTP for an agent with an endpoint)
 //!
 //! No AnonCreds. Built to sit behind a Tauri app: [`Agent`] is `Clone + Send + Sync`, events are a broadcast
@@ -24,6 +25,7 @@ pub mod ld;
 pub mod mediation;
 pub mod protocols;
 pub mod signoff;
+pub mod trqp;
 pub mod status;
 pub mod store;
 pub mod transport;
@@ -32,6 +34,7 @@ pub mod vault;
 pub use backup::{BackupStatus, RecoveryKey};
 pub use cawg::{Enrollment, EnrollmentState, SigningCertificate};
 pub use signoff::{Grant, Signoff, SignoffState};
+pub use trqp::{IssuerTrust, IssuerTrustState, TrustFramework};
 pub use oid4vci::{OpenIdOffer, OpenIdOfferState};
 pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
 pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};

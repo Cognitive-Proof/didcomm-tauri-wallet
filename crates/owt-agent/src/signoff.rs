@@ -114,6 +114,9 @@ pub struct Signoff {
     /// The consent credential to cosign (issuer proof applied), and the private agreement behind its digest.
     pub consent: Option<Value>,
     pub agreement: Option<Value>,
+    /// What trust registries say about the consent credential's issuer (see [`crate::trqp`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub consent_issuer: Option<crate::trqp::IssuerTrust>,
     /// `delegated`: the delegation we sign under, as relayed.
     pub delegation: Option<Value>,
     pub state: SignoffState,
@@ -161,6 +164,7 @@ impl Signoff {
             "thumbnail": self.thumbnail.as_ref().map(|(t, b)| format!("data:{t};base64,{b}")),
             "consent": self.consent,
             "agreement": self.agreement,
+            "consent_issuer": self.consent_issuer,
             "delegation": self.delegation,
             "state": self.state,
             "blocker": self.blocker,
@@ -260,6 +264,7 @@ impl Agent {
             thumbnail: None,
             consent: None,
             agreement: None,
+            consent_issuer: None,
             delegation: None,
             state: SignoffState::Connecting,
             blocker: None,
@@ -543,6 +548,11 @@ impl Agent {
         updated.agreement = json_attachment(message, "agreement");
         updated.delegation = json_attachment(message, "delegation");
         let checked = check_request(&updated, message);
+        if checked.is_ok() {
+            if let Some(question) = updated.consent.as_ref().and_then(owt_vc::trqp::w3c_issuer_question) {
+                updated.consent_issuer = self.issuer_trust(&question).await;
+            }
+        }
         let blocker = checked.is_ok().then(|| self.certificate_for(&updated).err().map(|Refusal(_, m)| m)).flatten();
         match checked {
             Ok(()) => {

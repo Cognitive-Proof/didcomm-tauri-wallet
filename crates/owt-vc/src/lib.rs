@@ -23,6 +23,7 @@ pub mod pex;
 pub mod sdjwt;
 pub mod status;
 pub mod time;
+pub mod trqp;
 pub mod w3c;
 pub mod x509;
 

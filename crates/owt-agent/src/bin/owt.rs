@@ -72,6 +72,14 @@ commands:
   revoke-grant <grant> [reason] revoke a delegation we granted
   check-grant <grant>           reconnect to a grant's requester to receive notices it kept
   untrust <sha256>              stop trusting a certificate
+  frameworks                    list the governance frameworks whose trust registries (TRQP) you trust
+  framework <authority-id> [registry-url] [label]
+                                trust a framework's registry (a did:web authority's DID document can name it)
+  untrust-framework <authority-id>
+                                stop trusting a framework's registry
+  issuers                       ask the trusted registries about every held credential's issuer
+  trqp <authorization|recognition> <entity-id> <authority-id> <action> <resource> [time] [registry-url]
+                                ask a trust registry directly (TRQP 2.0 over HTTPS)
   security                      how the wallet file opens (keychain, passphrase)
   passphrase [remove]           set or change the wallet's passphrase (a way in without the keychain), or remove it
   keychain [remove]             keep the wallet key in the OS keychain, or take it out (the passphrase stays)
@@ -292,7 +300,7 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         }
         "credentials" => {
             for c in agent.credentials() {
-                println!("{}  {:?}  {}  from {}{}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c));
+                println!("{}  {:?}  {}  from {}{}{}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c), issuer_text(&c));
                 println!("          {}", serde_json::Value::Object(c.claims));
             }
         }
@@ -496,6 +504,47 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             let id = find_id("grant", agent.grants().into_iter().map(|g| g.id), id)?;
             agent.check_grant_notices(&id).await?;
             println!("asked");
+        }
+        "frameworks" => {
+            for f in agent.trust_frameworks() {
+                println!("{}  registry {}  asks `{}`{}{}", f.authority_id, f.endpoint, f.action, f.label.map(|l| format!("  ({l})")).unwrap_or_default(), f.governance.map(|g| format!("  governance {g}")).unwrap_or_default());
+            }
+        }
+        "framework" => {
+            let [authority, more @ ..] = rest.as_slice() else { bail!("framework <authority-id> [registry-url] [label]") };
+            let (endpoint, label) = match more {
+                [url, label @ ..] if url.starts_with("http") => (Some(*url), label.join(" ")),
+                label => (None, label.join(" ")),
+            };
+            let f = agent.add_trust_framework(authority, endpoint, Some(&label)).await?;
+            println!("trusting {} (registry {})", f.authority_id, f.endpoint);
+        }
+        "untrust-framework" => {
+            let [authority] = rest.as_slice() else { bail!("untrust-framework <authority-id>") };
+            agent.remove_trust_framework(authority)?;
+            println!("no longer trusted");
+        }
+        "issuers" => {
+            let authorized = agent.check_credential_issuers().await?;
+            for c in agent.credentials() {
+                println!("{}  {}  from {}{}", &c.id[..8], c.credential_type, Agent::short_did(&c.issuer), issuer_text(&c));
+            }
+            println!("{authorized} authorized");
+        }
+        "trqp" => {
+            let [kind, entity, authority, action, resource, more @ ..] = rest.as_slice() else {
+                bail!("trqp <authorization|recognition> <entity-id> <authority-id> <action> <resource> [time] [registry-url]")
+            };
+            let kind = match *kind {
+                "authorization" | "authorize" => owt_vc::trqp::QueryKind::Authorization,
+                "recognition" | "recognize" => owt_vc::trqp::QueryKind::Recognition,
+                other => bail!("{other}: authorization or recognition"),
+            };
+            let time = more.iter().find(|m| !m.starts_with("http")).copied();
+            let endpoint = more.iter().find(|m| m.starts_with("http")).copied();
+            let query = owt_vc::trqp::Query::new(*entity, *authority, *action, *resource).at(time);
+            let answer = agent.trqp_query(kind, &query, endpoint).await?;
+            println!("{}", serde_json::to_string_pretty(&answer)?);
         }
         "untrust" => {
             let [prefix] = rest.as_slice() else { bail!("untrust <sha256>") };
@@ -706,6 +755,21 @@ async fn connect_mediator(agent: &Agent, url: &str) -> anyhow::Result<()> {
 }
 
 /// A credential's last status check, for listings.
+fn issuer_trust_text(t: &owt_agent::IssuerTrust) -> String {
+    use owt_agent::IssuerTrustState::*;
+    let state = match t.state {
+        Authorized => format!("issuer authorized by {}", t.authority_id.as_deref().unwrap_or("?")),
+        NotAuthorized => "issuer NOT AUTHORIZED".to_string(),
+        UntrustedFramework => "untrusted framework".to_string(),
+        Unavailable => "issuer unchecked".to_string(),
+    };
+    format!("  [{state}{}]", t.message.as_deref().filter(|_| t.state != Authorized).map(|m| format!(": {m}")).unwrap_or_default())
+}
+
+fn issuer_text(c: &owt_agent::CredentialSummary) -> String {
+    c.issuer_trust.as_ref().map(issuer_trust_text).unwrap_or_default()
+}
+
 fn status_text(c: &owt_agent::CredentialSummary) -> String {
     use owt_vc::status::Status;
     let Some(checked) = &c.status else { return String::new() };

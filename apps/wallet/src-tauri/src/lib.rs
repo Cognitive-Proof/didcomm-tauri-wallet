@@ -450,6 +450,35 @@ async fn revoke_certificate(wallet: State<'_, Wallet>, id: String, invitation: S
     agent(&wallet).await?.revoke_certificate(&id, &invitation, &reason).await.map(|e| e.public()).map_err(err)
 }
 
+/// Governance frameworks whose trust registries (TRQP) the user trusts.
+#[tauri::command]
+async fn trust_frameworks(wallet: State<'_, Wallet>) -> CmdResult<Vec<owt_agent::TrustFramework>> {
+    Ok(agent(&wallet).await?.trust_frameworks())
+}
+
+/// Trust a framework's registry; without `endpoint`, a did:web authority's DID document must name it.
+#[tauri::command]
+async fn add_trust_framework(wallet: State<'_, Wallet>, authority_id: String, endpoint: Option<String>, label: Option<String>) -> CmdResult<owt_agent::TrustFramework> {
+    agent(&wallet).await?.add_trust_framework(&authority_id, endpoint.as_deref(), label.as_deref()).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remove_trust_framework(wallet: State<'_, Wallet>, authority_id: String) -> CmdResult<()> {
+    agent(&wallet).await?.remove_trust_framework(&authority_id).map_err(err)
+}
+
+/// Ask the trusted registries about every held credential's issuer; returns how many are authorized.
+#[tauri::command]
+async fn check_credential_issuers(wallet: State<'_, Wallet>) -> CmdResult<usize> {
+    agent(&wallet).await?.check_credential_issuers().await.map_err(err)
+}
+
+/// Ask a trust registry directly (`kind`: authorization or recognition).
+#[tauri::command]
+async fn trqp_query(wallet: State<'_, Wallet>, kind: owt_agent::trqp::QueryKind, query: owt_agent::trqp::Query, endpoint: Option<String>) -> CmdResult<owt_agent::trqp::Answer> {
+    agent(&wallet).await?.trqp_query(kind, &query, endpoint.as_deref()).await.map_err(err)
+}
+
 /// CAWG sign-off requests, newest last.
 #[tauri::command]
 async fn signoffs(wallet: State<'_, Wallet>) -> CmdResult<Vec<Value>> {
@@ -559,6 +588,11 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             enrollments,
             enroll_certificate,
             submit_enrollment_code,
+            trust_frameworks,
+            add_trust_framework,
+            remove_trust_framework,
+            check_credential_issuers,
+            trqp_query,
             signoffs,
             approve_signoff,
             decline_signoff,

@@ -187,12 +187,40 @@ OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 ca
 Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over
 `crates/owt-vc/tests/jsonld_fixtures.json`, including the documents both must refuse.
 
+## Trust registries: TRQP
+
+The wallet asks trust registries about issuers with the ToIP Trust Registry Query Protocol 2.0 over HTTPS
+(`crates/owt-vc/src/trqp.rs` for the queries and answers, `crates/owt-agent/src/trqp.rs` for the client):
+
+- You trust governance frameworks by their `authority_id` (Settings → Trust registries, or `owt framework`). For a
+  did:web authority the wallet finds the registry in its DID document (a `TrustRegistryQueryProtocol` service, as
+  consent-a-tron's registry publishes it, plus any `GovernanceFramework`); otherwise you give the registry's URL
+- When a credential arrives, and on "Check issuers now" / `owt issuers` (and at every start), the wallet asks
+  `POST /authorization`: may the issuer `issue` this type (the most specific `type`, or the `vct`) as of when it was
+  issued (`context.time`)? A credential that names its `governanceFramework` is judged by that framework's
+  registry alone, and only if you trust it; otherwise each trusted framework is asked and one yes is enough. So
+  revoking an issuer doesn't undo what it issued while authorized. Consent credentials in sign-off requests get the
+  same check
+- The verdict (authorized, not authorized, untrusted framework, registry unavailable) shows with the credential and
+  the consent. It is advice: it doesn't stop a credential from being kept or presented
+- `owt trqp authorization|recognition …` asks a registry directly. Answers must echo the query; problem details
+  (RFC 7807) are shown as the registry gives them. mdocs are left to their X.509 issuer trust
+
+The tests run against `interop/trqp`, a registry built from the same packages as consent-a-tron's
+(`@cognitiveproof/cawg-trqp` and its admin plugin, in memory):
+
+```bash
+(cd interop/trqp && npm install)             # once
+cargo test -p owt-agent --test trqp_interop
+```
+
 ## Run
 
 ```bash
 cargo test                                   # unit tests (incl. RFC 7518 vectors) + Credo interop
 (cd interop/credo && npm install)            # once, for the interop tests (Node 22+)
-OWT_REQUIRE_INTEROP=1 cargo test             # fail instead of skip when Credo isn't installed
+(cd interop/trqp && npm install)             # once, for the trust registry tests
+OWT_REQUIRE_INTEROP=1 cargo test             # fail instead of skip when Credo or the registry isn't installed
 CREDO_LOG=Debug cargo test --test credo_interop -- --nocapture   # with Credo's logs
 ```
 
@@ -347,6 +375,8 @@ the Credo peer isn't installed.
   together.
 - **CAWG enrollment**: the `agent` profile (a service's did:web key), the `presentation` proofing method, P-256 keys,
   delivery through our mediator when the socket drops, and exporting the certificate and key.
+- **TRQP**: the DIDComm and TSP bindings (not specified yet), registries named by a credential but not trusted,
+  bearer-token authentication, and acting on a verdict beyond showing it.
 - **CAWG Sign-off**: `withdraw` of a cosigned consent (did-com-o-tron doesn't take it yet), choosing among several
   fitting certificates in the app (the CLI can), notices while the wallet is away other than by reconnecting (no
   mediator delivery), and building manifests ourselves: the wallet signs what a requester assembles.

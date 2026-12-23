@@ -197,6 +197,23 @@
           </form>
         </div>
         <div class="panel">
+          <h3>Trust registries</h3>
+          <p class="muted">Governance frameworks whose trust registries you trust (ToIP TRQP). The wallet asks them whether a credential's issuer was authorized to issue it, and shows the answer with the credential and with consents you are asked to cosign. A credential that names its framework is judged only by that framework's registry.</p>
+          <ul id="framework-list" class="list compact"></ul>
+          <form id="framework-form">
+            <label for="framework-authority">Framework (authority DID or URI)</label>
+            <input id="framework-authority" class="mono" placeholder="did:web:registry.example">
+            <label for="framework-endpoint">Registry URL (optional for a did:web whose DID document names it)</label>
+            <input id="framework-endpoint" class="mono" placeholder="https://registry.example">
+            <label for="framework-label">Name (optional)</label>
+            <input id="framework-label" placeholder="The Guild">
+            <div class="actions">
+              <button type="button" id="check-issuers">Check issuers now</button>
+              <button type="submit" class="primary">Trust</button>
+            </div>
+          </form>
+        </div>
+        <div class="panel">
           <h3>Backup</h3>
           <p class="muted">A backup holds the whole wallet: its keys, connections and credentials. It opens with a recovery key you write down and keep apart from the backup.</p>
           <p id="backup-status"></p>

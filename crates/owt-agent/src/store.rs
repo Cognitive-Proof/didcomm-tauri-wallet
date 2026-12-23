@@ -151,6 +151,9 @@ pub struct CredentialRecord {
     /// Its last status check, if it has a status (revocation, suspension).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub status: Option<crate::status::CredentialStatus>,
+    /// What trust registries said about its issuer, at the last check (see [`crate::trqp`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer_trust: Option<crate::trqp::IssuerTrust>,
 }
 
 impl CredentialRecord {
@@ -299,6 +302,9 @@ pub struct WalletData {
     /// CAWG certificate enrollments and the signing certificates they got (see [`crate::cawg`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub enrollments: Vec<crate::cawg::Enrollment>,
+    /// Governance frameworks whose trust registries the user trusts (see [`crate::trqp`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub trust_frameworks: Vec<crate::trqp::TrustFramework>,
     /// CAWG Sign-off exchanges (see [`crate::signoff`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub signoffs: Vec<crate::signoff::Signoff>,

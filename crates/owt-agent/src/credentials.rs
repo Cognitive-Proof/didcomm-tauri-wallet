@@ -50,6 +50,8 @@ pub struct CredentialSummary {
     pub has_status: bool,
     /// Its last status check.
     pub status: Option<crate::status::CredentialStatus>,
+    /// What trust registries said about its issuer.
+    pub issuer_trust: Option<crate::trqp::IssuerTrust>,
 }
 
 impl StoredCredential {
@@ -104,6 +106,7 @@ impl From<&CredentialRecord> for CredentialSummary {
             received_at: r.received_at,
             has_status: crate::status::references(&r.credential).is_ok_and(|refs| !refs.is_empty()),
             status: r.status.clone(),
+            issuer_trust: r.issuer_trust.clone(),
         }
     }
 }
@@ -517,6 +520,7 @@ impl Agent {
             credential: StoredCredential::SdJwt(vc),
             received_at: now_seconds(),
             status: None,
+            issuer_trust: None,
         };
         self.store_credential(connection_id, &exchange, record).await
     }
@@ -524,6 +528,7 @@ impl Agent {
     /// Keep a credential an exchange brought, finish the exchange, and acknowledge it.
     pub(crate) async fn store_credential(&self, connection_id: &str, exchange: &CredentialExchange, mut record: CredentialRecord) -> Result<()> {
         record.status = self.status_of(&record).await;
+        record.issuer_trust = self.issuer_trust_of(&record).await;
         {
             let mut store = self.store();
             store.data.credentials.push(record.clone());

@@ -65,6 +65,8 @@ pub enum AgentEvent {
     CredentialReceived { credential: crate::credentials::CredentialSummary },
     /// A held credential's status changed (it was revoked, suspended, or valid again).
     CredentialStatusChanged { credential: crate::credentials::CredentialSummary },
+    /// What trust registries say about a held credential's issuer changed (see [`crate::trqp`]).
+    CredentialIssuerChecked { credential: crate::credentials::CredentialSummary },
     /// An OpenID4VCI offer came in or changed (as [`crate::oid4vci::OpenIdOffer::public`] shows it).
     OpenIdOfferUpdated { offer: Value },
     /// An OpenID4VP request came in or changed (as [`crate::oid4vp::OpenIdRequest::public`] shows it).

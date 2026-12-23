@@ -4,6 +4,8 @@
 //! agent against it. Needs Node 22+ and `npm install` in `interop/credo`; without them the tests are skipped,
 //! unless OWT_REQUIRE_INTEROP=1 makes that a failure.
 
+mod common;
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -793,6 +795,63 @@ async fn credo_issues_json_ld_credential_and_verifies_presentation() {
     assert_eq!(presentation["type"], json!(["VerifiablePresentation", "PresentationSubmission"]));
     assert_eq!(presentation["presentation_submission"]["descriptor_map"][0]["path"], "$.verifiableCredential[0]");
     assert_eq!(presentation["proof"]["domain"], "credo.example");
+    credo.assert_no_failures().await;
+}
+
+/// Credo issues `ld_credential` with this issuance date; the wallet accepts it.
+async fn offer_ld(agent: &Agent, events: &mut broadcast::Receiver<AgentEvent>, credo: &Credo, connection: &Value, issuer: &str, issued: &str) -> owt_agent::CredentialSummary {
+    let mut credential = ld_credential(issuer);
+    credential["issuanceDate"] = json!(issued);
+    credo.call("POST", "/offer-ld-credential", json!({ "connectionId": connection["id"], "credential": credential, "proofType": "Ed25519Signature2018" })).await;
+    let offer = next_event(events, |e| match e {
+        AgentEvent::CredentialOffered { exchange } => Some(exchange.clone()),
+        _ => None,
+    })
+    .await;
+    agent.accept_credential_offer(&offer.id).await.unwrap();
+    credential_received(events).await
+}
+
+/// Trust registries (TRQP) on the issuers of credentials Credo issues: asked when a credential arrives, as of the
+/// time it was issued, so a revocation later doesn't undo it and a grant later doesn't cover what came before.
+#[tokio::test]
+async fn trust_registry_checks_issuers_of_held_credentials() {
+    use owt_agent::IssuerTrustState;
+    let Some(credo) = Credo::start().await else { return };
+    let Some(registry) = common::registry::Registry::start().await else { return };
+    let (agent, mut events, _, credo_connection) = connected(&credo).await;
+    let issuer = issuer_did(&credo).await;
+    agent.add_trust_framework(&registry.authority, None, None).await.unwrap();
+    let grant = registry.grant(&issuer, "issue", "IdentityCredential").await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+
+    let now = owt_vc::time::format_datetime(owt_didcomm::message::now_seconds() as i64);
+    let current = offer_ld(&agent, &mut events, &credo, &credo_connection, &issuer, &now).await;
+    let trust = current.issuer_trust.clone().unwrap();
+    assert_eq!(trust.state, IssuerTrustState::Authorized, "{trust:?}");
+    assert_eq!(trust.authority_id.as_deref(), Some(registry.authority.as_str()));
+    assert_eq!((trust.resource.as_str(), trust.time.as_deref()), ("IdentityCredential", Some(now.as_str())));
+    let earlier = offer_ld(&agent, &mut events, &credo, &credo_connection, &issuer, "2026-01-01T00:00:00Z").await;
+    assert_eq!(earlier.issuer_trust.unwrap().state, IssuerTrustState::NotAuthorized, "issued before it was authorized");
+
+    // Revoked from now: what it issued while authorized stays authorized; a type it never had is not
+    registry.revoke(&grant).await;
+    let sd_jwt = issue_identity(&agent, &mut events, &credo, &credo_connection).await;
+    let sd_trust = sd_jwt.issuer_trust.unwrap();
+    assert_eq!((sd_trust.state, sd_trust.resource.as_str()), (IssuerTrustState::NotAuthorized, VCT));
+    assert_eq!(agent.check_credential_issuers().await.unwrap(), 1);
+    let by_id = |id: &str| agent.credentials().into_iter().find(|c| c.id == id).unwrap().issuer_trust;
+    assert_eq!(by_id(&current.id).unwrap().state, IssuerTrustState::Authorized);
+
+    // A registry that can't be reached
+    agent.add_trust_framework("urn:example:gone", Some("http://127.0.0.1:1"), None).await.unwrap();
+    agent.remove_trust_framework(&registry.authority).unwrap();
+    agent.check_credential_issuers().await.unwrap();
+    assert_eq!(by_id(&current.id).unwrap().state, IssuerTrustState::Unavailable);
+    // No framework trusted: no verdict
+    agent.remove_trust_framework("urn:example:gone").unwrap();
+    agent.check_credential_issuers().await.unwrap();
+    assert!(by_id(&current.id).is_none());
     credo.assert_no_failures().await;
 }
 

@@ -213,6 +213,8 @@ async function enter(status) {
   await takeLinks()
   // Revocation: check the credentials that have a status, in the background
   invoke('check_credential_statuses').then(refreshCredentials, () => {})
+  // Trust registries: ask about the issuers again, in the background
+  invoke('check_credential_issuers').then(refreshCredentials, () => {})
 }
 
 // ---- Tabs
@@ -768,6 +770,24 @@ function statusLine(c) {
   )
 }
 
+// What trust registries said about an issuer
+function issuerTrustLine(t) {
+  if (!t) return null
+  const by = t.authority_id ?? ''
+  const text = {
+    authorized: `Issuer authorized by ${by} to ${t.action} ${t.resource}`,
+    'not-authorized': 'Issuer not authorized by your trust registries',
+    'untrusted-framework': `Issuer governed by a framework you don't trust (${by})`,
+    unavailable: 'Issuer not checked: the trust registry could not be asked',
+  }[t.state] ?? t.state
+  return el(
+    'div',
+    {},
+    el('div', { cls: t.state === 'not-authorized' ? 'warn' : 'small', text: `${text} · checked ${when(t.checked_at)}` }),
+    t.message && t.state !== 'authorized' ? el('div', { cls: 'muted small', text: t.message }) : null,
+  )
+}
+
 async function refreshCredentials() {
   state.credentials = await invoke('credentials')
   $('credential-list').replaceChildren(
@@ -783,6 +803,7 @@ async function refreshCredentials() {
           scalarClaims(c.claims, c.format),
           el('div', { cls: 'muted small', text: `Received ${when(c.received_at)}` }),
           statusLine(c),
+          issuerTrustLine(c.issuer_trust),
           el(
             'div',
             { cls: 'actions' },
@@ -1001,6 +1022,7 @@ function signoffCard(s) {
       ['AI training', terms.aiTraining],
       ['Digital replica', terms.digitalReplica],
     ]))
+    parts.push(issuerTrustLine(s.consent_issuer) ?? el('div', { cls: 'muted small', text: `Consent issued by ${shortDid(s.consent.issuer?.id ?? s.consent.issuer)}, which no trust registry of yours vouches for` }))
     if (s.agreement) parts.push(el('div', { cls: 'actions' }, button('Private terms', async () => showDetail('Private terms (only their digest goes in the manifest)', JSON.stringify(s.agreement.agreement, null, 2)))))
   }
   if (s.state === 'request-received') {
@@ -1111,8 +1133,52 @@ $('trust-file').addEventListener('click', async () => {
   }
 })
 
+async function refreshFrameworks() {
+  const list = $('framework-list')
+  list.replaceChildren()
+  for (const f of await invoke('trust_frameworks')) {
+    list.append(
+      el(
+        'li',
+        {},
+        el('div', {}, el('div', { text: f.label ? `${f.label} (${f.authority_id})` : f.authority_id }), el('div', { cls: 'muted small mono', text: `Registry ${f.endpoint}${f.governance ? ` · governance ${f.governance}` : ''} · added ${when(f.added_at)}` })),
+        button('Remove', async () => {
+          await invoke('remove_trust_framework', { authorityId: f.authority_id })
+          await refreshFrameworks()
+        }, 'danger'),
+      ),
+    )
+  }
+  if (!list.children.length) list.append(el('li', { cls: 'muted', text: 'None yet.' }))
+}
+$('framework-form').addEventListener('submit', async (e) => {
+  e.preventDefault()
+  const authorityId = $('framework-authority').value.trim()
+  if (!authorityId) return
+  try {
+    const f = await invoke('add_trust_framework', { authorityId, endpoint: $('framework-endpoint').value.trim() || null, label: $('framework-label').value.trim() || null })
+    notify(`Trusting ${f.authority_id}'s registry at ${f.endpoint}`)
+    $('framework-authority').value = $('framework-endpoint').value = $('framework-label').value = ''
+    await refreshFrameworks()
+    await invoke('check_credential_issuers')
+    await refreshCredentials()
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+$('check-issuers').addEventListener('click', async () => {
+  try {
+    const authorized = await invoke('check_credential_issuers')
+    notify(`${authorized} credential issuer${authorized === 1 ? '' : 's'} authorized`)
+    await refreshCredentials()
+  } catch (err) {
+    notify(String(err), true)
+  }
+})
+
 async function refreshSettings() {
   await refreshTrusted()
+  await refreshFrameworks()
   const status = await invoke('status')
   state.status = status
   const m = status.mediation
@@ -1339,6 +1405,11 @@ listen('agent-event', ({ payload: event }) => {
       const g = event.grant
       if (g.revoked) notify(`Delegation revoked ${g.revoked}`)
       else if (g.notices?.length) notify(`An agent signed under your delegation: ${g.notices[g.notices.length - 1].manifest_label}`)
+      break
+    }
+    case 'credential-issuer-checked': {
+      const t = event.credential.issuer_trust
+      if (t?.state === 'not-authorized') notify(`The issuer of your ${event.credential.credential_type} is not authorized by your trust registries`, true)
       break
     }
     case 'problem-report':

@@ -493,3 +493,44 @@ fn signing_certificate_from_a_cawg_ca() {
     assert_eq!(revoked["certificate"]["revoked"], "keyCompromise");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Trust registries (TRQP) from the window: a framework found from its did:web authority, a direct query, removal.
+#[test]
+fn trust_registries() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../interop/trqp");
+    if !dir.join("node_modules/@cognitiveproof/cawg-trqp").exists() {
+        assert_ne!(std::env::var("OWT_REQUIRE_INTEROP").as_deref(), Ok("1"), "interop/trqp is not installed: run npm install there");
+        eprintln!("SKIPPED: run `npm install` in interop/trqp");
+        return;
+    }
+    /// Stops the registry however the test ends.
+    struct Stop(std::process::Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut registry = Stop(std::process::Command::new("node").arg("registry.mjs").current_dir(&dir).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn().unwrap());
+    let mut line = String::new();
+    std::io::BufRead::read_line(&mut std::io::BufReader::new(registry.0.stdout.take().unwrap()), &mut line).unwrap();
+    let ready: Value = serde_json::from_str(&line).unwrap();
+    let (url, authority) = (ready["url"].as_str().unwrap(), ready["authority"].as_str().unwrap());
+
+    let dir = std::env::temp_dir().join(format!("owt-app-trqp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, w) = app(&dir.join("wallet.owt"));
+    ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
+    let added = ok(&w, "add_trust_framework", json!({ "authorityId": authority, "endpoint": null, "label": "Guild" }));
+    assert_eq!(added["endpoint"], url);
+    assert_eq!(ok(&w, "trust_frameworks", json!({}))[0]["label"], "Guild");
+    let query = json!({ "entity_id": "did:web:peer.example", "authority_id": authority, "action": "govern", "resource": "consent" });
+    let answer = ok(&w, "trqp_query", json!({ "kind": "recognition", "query": query, "endpoint": null }));
+    assert_eq!(answer["yes"], true);
+    assert_eq!(ok(&w, "check_credential_issuers", json!({})), 0);
+    ok(&w, "remove_trust_framework", json!({ "authorityId": authority }));
+    assert_eq!(ok(&w, "trust_frameworks", json!({})), json!([]));
+    drop(registry);
+    let _ = std::fs::remove_dir_all(&dir);
+}

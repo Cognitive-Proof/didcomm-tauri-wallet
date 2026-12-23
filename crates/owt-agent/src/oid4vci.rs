@@ -742,8 +742,10 @@ impl Agent {
             credential,
             received_at: now_seconds(),
             status: None,
+            issuer_trust: None,
         };
         record.status = self.status_of(&record).await;
+        record.issuer_trust = self.issuer_trust_of(&record).await;
         {
             let mut store = self.store();
             store.data.holder_keys.push(holder);

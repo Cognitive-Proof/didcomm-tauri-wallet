@@ -332,6 +332,7 @@ impl Agent {
             credential: StoredCredential::JsonLd(vc),
             received_at: now_seconds(),
             status: None,
+            issuer_trust: None,
         };
         self.store_credential(connection_id, &exchange, record).await
     }
