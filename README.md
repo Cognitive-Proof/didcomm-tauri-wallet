@@ -262,11 +262,20 @@ issuer.set_status(&session.issuances[0], State::Revoked).await?;
 - Call `refresh_lists` regularly, or lists expire and verifiers refuse what they cover. Call `delete_expired` too
 - Give each transaction code to its holder by another way than the link. Limiting the rate of requests is the service's
 - Neither credentials nor, once issued, their claims are kept
-- Not built: refresh tokens, deferred and batch issuance, encrypted responses, key attestations
+- Over OpenID4VCI also:
+  - Batches, if `batch_size` is above 1: copies of a credential for a key each, revoked apart. They still have the same
+    claims and time of issue
+  - Deferred issuance: offer an `Order::later("badge")`, and `provide` its claims, or `withdraw`, when you know them. The
+    session is `Deferred` while the wallet waits, for up to 30 days unless configured
+  - Refresh tokens, for wallets that wait for a deferred credential, and only bound to their key (DPoP). They don't renew
+    credentials that were issued: we don't keep the claims
+  - Encrypted requests and responses (`ECDH-ES` with P-256), if the wallet wants them or with `require_encryption`. Our key
+    for requests is in the agent's storage, and is not rotated
+- Not built: key attestations, renewing credentials
 
 `tests/issuance.rs` has our own wallet take each kind, our verifier refuse it once revoked, and wallets that do it wrong:
-wrong or used codes, stolen tokens, stale nonces, proofs by another key. `tests/credo_interop.rs` has Credo take each kind
-over both transports and verify it. Credo then refuses revoked SD-JWT VCs and mdocs. It has no support for the status of
+wrong or used codes, stolen tokens, stale nonces, proofs by another key, encryption that isn't. `tests/credo_interop.rs` has Credo take each kind
+over both transports and verify it, also in batches, deferred with a refreshed token, and encrypted. Credo then refuses revoked SD-JWT VCs and mdocs. It has no support for the status of
 JSON-LD credentials: with status checks on, as in its DIDComm exchanges, it refuses any that has a status. Offer Credo
 holders JSON-LD credentials over DIDComm without one. Of `vc+jwt`, it doesn't check the status either.
 

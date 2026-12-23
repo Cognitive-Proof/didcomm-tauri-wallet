@@ -11,7 +11,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::credential::{Holder, Issuance, Issued};
+use crate::credential::{Holder, Issued};
 use crate::openid::OpenIdSession;
 use crate::{Inner, Issuer};
 
@@ -23,12 +23,23 @@ const ISSUE_TIME: u64 = 300;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Order {
     pub kind: String,
-    pub claims: Value,
+    /// None: to come, by [`Issuer::provide`].
+    pub claims: Option<Value>,
 }
 
 impl Order {
     pub fn new(kind: impl Into<String>, claims: Value) -> Self {
-        Self { kind: kind.into(), claims }
+        Self { kind: kind.into(), claims: Some(claims) }
+    }
+
+    /// For a credential whose claims aren't known yet: someone has to look into it first, say. Over OpenID4VCI only, where
+    /// the wallet can come back for it.
+    pub fn later(kind: impl Into<String>) -> Self {
+        Self { kind: kind.into(), claims: None }
+    }
+
+    pub(crate) fn given(&self) -> Result<&Value> {
+        self.claims.as_ref().ok_or_else(|| problem(format!("there are no claims for '{}' yet", self.kind)))
     }
 }
 
@@ -42,6 +53,9 @@ pub enum SessionState {
     Offered,
     /// The holder asked for it, and it is being made.
     Issuing,
+    /// The holder asked for something whose claims are to come ([`Order::later`]), and comes back for it: the service is to
+    /// [`Issuer::provide`] them, or to [`Issuer::withdraw`]. It stays so until the wallet has got it.
+    Deferred,
     /// All that was offered was issued.
     Issued,
     /// And the holder's wallet says that it took it.
@@ -62,6 +76,7 @@ pub struct Session {
     /// The DIDComm connection it was made on. None: over OpenID4VCI.
     pub connection_id: Option<String>,
     pub created_at: u64,
+    /// Until when the holder can get what is offered. It moves when their wallet redeems an OpenID4VCI offer.
     pub expires_at: u64,
     /// The kinds of the credentials offered.
     pub kinds: Vec<String>,
@@ -74,7 +89,7 @@ pub struct Session {
 impl Session {
     /// Whether everything was issued, or won't be.
     pub fn is_finished(&self) -> bool {
-        !matches!(self.state, SessionState::Proposed { .. } | SessionState::Offered | SessionState::Issuing)
+        !matches!(self.state, SessionState::Proposed { .. } | SessionState::Offered | SessionState::Issuing | SessionState::Deferred)
     }
 }
 
@@ -83,18 +98,36 @@ impl Session {
 pub(crate) struct Line {
     /// Its claims are gone once it was issued.
     pub order: Order,
-    /// Asked for: by one request only.
+    /// Asked for, and issued or being made: for one request only.
     pub taken: bool,
-    /// The issued credential's, or that of the entries it is to have.
-    pub issuance: Option<String>,
+    /// Asked for before there were claims, and not issued yet.
+    pub deferred: Option<Deferred>,
+    /// Those of the issued copies, or that of the entries it is to have.
+    pub issuances: Vec<String>,
     pub issued: bool,
     /// Whether the wallet kept it, if it said so.
     pub kept: Option<bool>,
 }
 
+/// What a wallet waits for.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Deferred {
+    /// What the wallet asks by.
+    pub transaction: String,
+    pub holders: Vec<Holder>,
+}
+
+/// What a request for a credential got.
+pub(crate) enum Taken {
+    /// The credential, for the request to issue.
+    Now,
+    /// A transaction, to ask again by.
+    Later(String),
+}
+
 impl From<Order> for Line {
     fn from(order: Order) -> Self {
-        Self { order, taken: false, issuance: None, issued: false, kept: None }
+        Self { order, taken: false, deferred: None, issuances: vec![], issued: false, kept: None }
     }
 }
 
@@ -140,9 +173,39 @@ impl SessionRecord {
         self.expires_at <= now_seconds()
     }
 
+    /// The state that follows from the lines, while the session stands.
+    pub fn settle(&mut self) {
+        if !matches!(self.state, SessionState::Offered | SessionState::Issuing | SessionState::Deferred) {
+            return;
+        }
+        self.state = if self.lines.iter().all(|line| line.issued) {
+            SessionState::Issued
+        } else if self.lines.iter().any(|line| line.taken && !line.issued) {
+            SessionState::Issuing
+        } else if self.lines.iter().any(|line| line.deferred.is_some()) {
+            SessionState::Deferred
+        } else {
+            SessionState::Offered
+        };
+    }
+
+    /// Once nothing more will be issued.
+    pub fn forget_claims(&mut self) {
+        self.lines.iter_mut().for_each(|line| line.order.claims = None);
+    }
+
+    fn stands(&self) -> Result<()> {
+        match &self.state {
+            _ if self.is_over() => Err(problem("this offer has expired")),
+            SessionState::Offered | SessionState::Issuing | SessionState::Deferred => Ok(()),
+            SessionState::Failed { reason } => Err(problem(format!("this is no longer offered: {reason}"))),
+            _ => Err(problem("this was already asked for, or is no longer offered")),
+        }
+    }
+
     pub fn session(&self) -> Session {
         let expired = match self.state {
-            SessionState::Proposed { .. } | SessionState::Offered => self.is_over(),
+            SessionState::Proposed { .. } | SessionState::Offered | SessionState::Deferred => self.is_over(),
             // Asked for in time: only what was cut short, by a restart say, never ends
             SessionState::Issuing => self.expires_at + ISSUE_TIME <= now_seconds(),
             _ => false,
@@ -156,7 +219,7 @@ impl SessionRecord {
             created_at: self.created_at,
             expires_at: self.expires_at,
             kinds: self.lines.iter().map(|line| line.order.kind.clone()).collect(),
-            issuances: self.lines.iter().filter(|line| line.issued).filter_map(|line| line.issuance.clone()).collect(),
+            issuances: self.lines.iter().filter(|line| line.issued).flat_map(|line| line.issuances.clone()).collect(),
             state: if expired { SessionState::Expired } else { self.state.clone() },
         }
     }
@@ -195,53 +258,73 @@ impl Inner {
         Err(AgentError::Conflict)
     }
 
-    /// Take a line of a session for the request that came in. Of several requests at once, one gets it.
-    pub async fn take(&self, agent: &Agent, id: &str, line: usize) -> Result<SessionRecord> {
+    /// Take a line of a session for the request that came in, for `holders`. Of several requests at once, one gets it.
+    pub async fn take(&self, agent: &Agent, id: &str, line: usize, holders: &[Holder]) -> Result<(SessionRecord, Taken)> {
         let take = |record: &mut SessionRecord| {
-            if record.lines[line].taken || !matches!(record.state, SessionState::Offered | SessionState::Issuing) {
-                return Err(problem("this credential was already asked for, or is no longer offered"));
+            record.stands()?;
+            let line = &mut record.lines[line];
+            if line.taken || line.deferred.is_some() {
+                return Err(problem("this credential was already asked for"));
             }
-            if record.is_over() {
-                return Err(problem("this offer has expired"));
-            }
-            record.lines[line].taken = true;
-            record.state = SessionState::Issuing;
-            Ok(())
+            let taken = if line.order.claims.is_some() {
+                line.taken = true;
+                Taken::Now
+            } else {
+                let transaction = random();
+                line.deferred = Some(Deferred { transaction: transaction.clone(), holders: holders.to_vec() });
+                Taken::Later(transaction)
+            };
+            record.settle();
+            Ok(taken)
         };
-        Ok(self.change(agent, id, take).await?.0)
+        self.change(agent, id, take).await
+    }
+
+    /// Take a deferred line, and for whom it is, if its claims came.
+    pub async fn collect(&self, agent: &Agent, id: &str, line: usize) -> Result<Option<(SessionRecord, Vec<Holder>)>> {
+        let collect = |record: &mut SessionRecord| {
+            record.stands()?;
+            let line = &mut record.lines[line];
+            let deferred = line.deferred.as_ref().filter(|_| !line.taken).ok_or_else(|| problem("this credential is being handed over"))?;
+            if line.order.claims.is_none() {
+                return Ok(None);
+            }
+            let holders = deferred.holders.clone();
+            line.taken = true;
+            record.settle();
+            Ok(Some(holders))
+        };
+        let (record, holders) = self.change(agent, id, collect).await?;
+        Ok(holders.map(|holders| (record, holders)))
     }
 
     /// Record that a taken line was issued.
-    pub async fn issued(&self, agent: &Agent, id: &str, line: usize, issuance: &Issuance) -> Result<()> {
+    pub async fn issued(&self, agent: &Agent, id: &str, line: usize, issuances: Vec<String>) -> Result<()> {
         let issued = |record: &mut SessionRecord| {
             let line = &mut record.lines[line];
-            line.order.claims = Value::Null;
-            line.issuance = Some(issuance.id.clone());
+            line.order.claims = None;
+            line.deferred = None;
+            line.issuances = issuances.clone();
             line.issued = true;
-            if record.lines.iter().all(|line| line.issued) {
-                record.state = SessionState::Issued;
-            } else if record.lines.iter().all(|line| line.issued || !line.taken) {
-                record.state = SessionState::Offered;
-            }
+            record.settle();
             Ok(())
         };
         self.change(agent, id, issued).await.map(drop)
     }
 
-    /// Issue a taken line of a session to `holder`.
-    pub async fn issue_line(&self, agent: &Agent, record: &SessionRecord, line: usize, holder: &Holder) -> Result<Issued> {
+    /// Issue a taken line of a session: a copy to each of `holders`.
+    pub async fn issue_line(&self, agent: &Agent, record: &SessionRecord, line: usize, holders: &[Holder]) -> Result<Vec<Issued>> {
         let order = &record.lines[line].order;
-        let issued = self.issue(agent, self.kind(&order.kind)?, &order.claims, Some(holder)).await?;
-        self.issued(agent, &record.id, line, &issued.issuance).await?;
+        let holders: Vec<Option<&Holder>> = holders.iter().map(Some).collect();
+        let issued = self.issue(agent, self.kind(&order.kind)?, order.given()?, &holders).await?;
+        self.issued(agent, &record.id, line, issued.iter().map(|issued| issued.issuance.id.clone()).collect()).await?;
         Ok(issued)
     }
 
     pub async fn end(&self, agent: &Agent, id: &str, state: SessionState) -> Result<Session> {
         let end = |record: &mut SessionRecord| {
             record.state = state.clone();
-            for line in &mut record.lines {
-                line.order.claims = Value::Null;
-            }
+            record.forget_claims();
             Ok(())
         };
         Ok(self.change(agent, id, end).await?.0.session())
@@ -252,6 +335,26 @@ impl Issuer {
     pub async fn session(&self, id: &str) -> Result<Session> {
         let stored: Option<Stored<SessionRecord>> = self.agent.storage().load(id).await?;
         stored.map(|s| s.value.session()).ok_or_else(|| AgentError::NotFound(format!("issuance session {id}")))
+    }
+
+    /// The claims for an [`Order::later`]. A wallet that waits gets the credential when it asks next; one that didn't ask yet
+    /// gets it at once. Can't be changed afterwards.
+    pub async fn provide(&self, id: &str, kind: &str, claims: Value) -> Result<Session> {
+        let ours = self.inner.kind(kind)?;
+        let provide = |record: &mut SessionRecord| {
+            record.stands()?;
+            let line = record.lines.iter_mut().find(|line| line.order.kind == kind).ok_or_else(|| problem(format!("'{kind}' is not offered here")))?;
+            if line.issued || line.order.claims.is_some() {
+                return Err(problem(format!("there are claims for '{kind}' already")));
+            }
+            match &line.deferred {
+                None => self.inner.check_claims(ours, &claims)?,
+                Some(Deferred { holders, .. }) => holders.iter().try_for_each(|holder| self.inner.check_claims_for(ours, &claims, Some(holder)))?,
+            }
+            line.order.claims = Some(claims.clone());
+            Ok(())
+        };
+        Ok(self.inner.change(&self.agent, id, provide).await?.0.session())
     }
 
     /// The session once everything was issued, or won't be. A wallet may still say whether it took it.

@@ -3,7 +3,8 @@
 //! - Over DIDComm, on an [`Agent`]'s connections: Issue Credential 2.0, for SD-JWT VCs and JSON-LD credentials
 //!   ([`Issuer::offer_by_didcomm`])
 //! - Over OpenID4VCI 1.0, by a link or QR code: for SD-JWT VCs, JSON-LD credentials and mdocs, with a pre-authorized code
-//!   (and a transaction code) or after the user signs in ([`Issuer::offer_by_openid`])
+//!   (and a transaction code) or after the user signs in ([`Issuer::offer_by_openid`]), at once or later, one or several
+//!   copies ([`openid`])
 //! - Directly, to a holder's key or to nobody's: these, and W3C credentials as `vc+jwt` ([`Issuer::issue`])
 //!
 //! What can be issued is set up front, as [`CredentialKind`]s: the format, who signs, and whether it can be revoked. A
@@ -15,7 +16,8 @@
 //! [`Issuer::refresh_lists`] regularly, at least a few times within a list's validity: it signs lists anew before they
 //! expire, and publishes what couldn't be earlier.
 //!
-//! What is not kept: the credentials, and the claims once a credential was issued. Only its hash is.
+//! What is not kept: the credentials, and the claims once a credential was issued. Only its hash is. The keys for nonces and
+//! for encrypted requests are in the agent's storage, and not with the [`KeyManager`].
 
 mod credential;
 mod issue_credential;
@@ -73,6 +75,7 @@ pub(crate) struct Inner {
     confirmed: Mutex<HashMap<String, Instant>>,
     lists: Option<lists::Lists>,
     nonces: openid::Nonces,
+    request_key: openid::RequestKey,
     events: broadcast::Sender<Session>,
 }
 
@@ -95,7 +98,8 @@ impl Issuer {
         kinds::check(&config, &publics)?;
         let lists = config.lists.as_ref().map(|lists| lists::Lists::new(agent, lists)).transpose()?;
         let nonces = openid::Nonces::load(agent).await?;
-        let inner = Arc::new(Inner { config, publics, confirmed: Default::default(), lists, nonces, events: broadcast::channel(256).0 });
+        let request_key = openid::RequestKey::load(agent).await?;
+        let inner = Arc::new(Inner { config, publics, confirmed: Default::default(), lists, nonces, request_key, events: broadcast::channel(256).0 });
         let issuer = Self { agent: agent.clone(), inner };
         agent.register(Arc::new(issue_credential::IssueCredential(issuer.inner.clone())));
         Ok(issuer)

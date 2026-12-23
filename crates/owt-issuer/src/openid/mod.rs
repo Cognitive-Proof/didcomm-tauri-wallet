@@ -7,12 +7,24 @@
 //!   ([`Issuer::approve_sign_in`]).
 //!
 //! Tokens are bound to a key of the wallet (DPoP, RFC 9449), unless [`OpenIdConfig::allow_bearer`]. Authorization requests
-//! are pushed (RFC 9126) with PKCE, by [`Client`]s that are registered. There are no refresh tokens, no deferred issuance,
-//! no batches and no encrypted responses.
+//! are pushed (RFC 9126) with PKCE, by [`Client`]s that are registered.
+//!
+//! - **Batches**: a wallet may ask for several copies of a credential at once, each for another key, if
+//!   [`OpenIdConfig::batch_size`] says so. It can then show each copy once, so that verifiers can't tell by its key and
+//!   signature that it is the same holder's. Each copy is an [`Issuance`](crate::Issuance) of its own.
+//! - **Deferred issuance**: an [`Order::later`] has no claims yet. The wallet is told to come back, the session becomes
+//!   [`SessionState::Deferred`], and the service says what to issue with [`Issuer::provide`], or that it won't with
+//!   [`Issuer::withdraw`].
+//! - **Refresh tokens** let the wallet come back after its access token has expired, for up to
+//!   [`OpenIdConfig::collect_within`]. So only who waits for a deferred credential gets one, and only with DPoP: it is good
+//!   with the wallet's key alone. It is not for renewing a credential that was issued: that takes a new offer.
+//! - **Encryption** of requests and responses, on top of TLS, is up to the wallet, unless
+//!   [`OpenIdConfig::require_encryption`].
 //!
 //! The endpoints are open to anyone: limit how often one address may call them, in front of the service.
 
 mod credential;
+mod encryption;
 mod oauth;
 mod proof;
 
@@ -22,19 +34,21 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use owt_agent::error::problem;
-use owt_agent::storage::Tags;
-use owt_agent::{AgentError, Result};
+use owt_agent::storage::{Entity, Stored, Tags};
+use owt_agent::{Agent, AgentError, Result};
 use owt_didcomm::encoding::b64url_encode;
 use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use std::time::Duration;
 use url::Url;
 
 use crate::kinds::{all_types, CredentialKind, Format};
 use crate::session::{random, Order, Session, SessionRecord, SessionState, Via};
-use crate::{is_fault, Issuer};
+use crate::{fault, is_fault, Issuer};
 
+pub(crate) use encryption::RequestKey;
 pub use oauth::SignIn;
 pub(crate) use oauth::SignInRecord;
 pub(crate) use proof::Nonces;
@@ -64,11 +78,30 @@ pub struct OpenIdConfig {
     pub clients: Vec<Client>,
     /// Take wallets without DPoP. Whoever gets hold of a token can then use it.
     pub allow_bearer: bool,
+    /// How many copies of a credential a wallet may ask for at once. 1: no batches.
+    pub batch_size: usize,
+    /// How long a wallet may take to come for a credential that was deferred, from when it got its first token. This is also
+    /// the time the service has to provide the claims. Wallets without DPoP only have an access token's lifetime.
+    pub collect_within: Duration,
+    /// How often a wallet should ask whether a deferred credential is ready.
+    pub poll_every: Duration,
+    /// Refuse to answer wallets that can't take credentials encrypted.
+    pub require_encryption: bool,
 }
 
 impl OpenIdConfig {
     pub fn new(url: &str) -> Result<Self> {
-        Ok(Self { url: our_url(url)?, name: None, login_url: None, clients: vec![], allow_bearer: false })
+        Ok(Self {
+            url: our_url(url)?,
+            name: None,
+            login_url: None,
+            clients: vec![],
+            allow_bearer: false,
+            batch_size: 1,
+            collect_within: Duration::from_secs(30 * 24 * 60 * 60),
+            poll_every: Duration::from_secs(60),
+            require_encryption: false,
+        })
     }
 
     /// The credential issuer identifier.
@@ -118,6 +151,9 @@ pub struct OpenIdOffer {
 pub(crate) struct OpenIdSession {
     code: Option<String>,
     token: Option<String>,
+    /// When the access token expires.
+    token_until: u64,
+    refresh: Option<String>,
     tx_code: Option<String>,
     /// How often a transaction code was tried.
     tries: u32,
@@ -140,12 +176,28 @@ struct SignedIn {
 impl OpenIdSession {
     pub fn tags(&self) -> Tags {
         let tag = |name, hash: &Option<String>| hash.clone().map(|hash| (name, hash));
-        [tag("code", &self.code), tag("token", &self.token)].into_iter().flatten().collect()
+        [tag("code", &self.code), tag("token", &self.token), tag("refresh", &self.refresh)].into_iter().flatten().collect()
     }
 }
 
 fn hash(secret: &str) -> String {
     b64url_encode(Sha256::digest(secret))
+}
+
+/// What is stored once for all processes with this storage: made now, if there is none.
+async fn first_of<E: Entity>(agent: &Agent, make: impl Fn() -> E) -> Result<E> {
+    for _ in 0..2 {
+        let made = Stored::new(make());
+        if let Some(stored) = agent.storage().load::<E>(&made.value.id()).await? {
+            return Ok(stored.value);
+        }
+        match agent.storage().commit(vec![made.put()?]).await {
+            // Another process was first: take its own
+            Ok(()) | Err(AgentError::Conflict) => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(fault(format!("no {}", E::KIND)))
 }
 
 impl Issuer {
@@ -219,7 +271,10 @@ impl Issuer {
             if orders[..i].iter().any(|other| other.kind == order.kind) {
                 return Err(problem(format!("'{}' is offered twice at once", order.kind)));
             }
-            self.inner.check_claims(self.openid_kind(&order.kind)?, &order.claims)?;
+            let kind = self.openid_kind(&order.kind)?;
+            if let Some(claims) = &order.claims {
+                self.inner.check_claims(kind, claims)?;
+            }
         }
         Ok(())
     }
@@ -236,6 +291,7 @@ impl Issuer {
             .route(&format!("{path}/token"), post(oauth::token))
             .route(&format!("{path}/nonce"), post(credential::nonce))
             .route(&format!("{path}/credential"), post(credential::credential))
+            .route(&format!("{path}/deferred_credential"), post(credential::deferred))
             .route(&format!("{path}/notification"), post(credential::notification));
         if !path.is_empty() {
             // Where drafts had it

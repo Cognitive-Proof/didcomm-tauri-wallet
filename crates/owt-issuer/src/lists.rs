@@ -220,25 +220,36 @@ fn shuffled(size: u32) -> Vec<u32> {
 }
 
 impl Inner {
-    /// The next free entry of a list for each use, and what records that they are taken.
-    pub(crate) async fn next_entries(&self, agent: &Agent, lists: &Lists, uses: &[ListUse]) -> Result<(Vec<Place>, Vec<Write>)> {
-        let (mut places, mut writes) = (vec![], vec![]);
+    /// The next free entries of lists: one for each use, for each of so many `copies` of a credential. And what records that
+    /// they are taken.
+    pub(crate) async fn next_entries(&self, agent: &Agent, lists: &Lists, uses: &[ListUse], copies: usize) -> Result<(Vec<Vec<Place>>, Vec<Write>)> {
+        let (mut places, mut writes) = (vec![vec![]; copies], vec![]);
         for used in uses {
             // The oldest first: a new one is made before the last is full
-            let open = agent.storage().select::<ListRecord>(&vec![used.tag()]).await?.into_iter().next();
-            let mut list = match open {
-                Some(list) => list,
-                None => self.new_list(agent, lists, used).await?,
-            };
-            let ListRecord { id, taken, .. } = list.value.clone();
-            let chunk: Option<Stored<TableChunk>> = agent.storage().load(&TableChunk::id_of(&id, taken / CHUNK)).await?;
-            let entries = chunk.and_then(|chunk| STANDARD.decode(&chunk.value.entries).ok()).unwrap_or_default();
-            let at = (taken % CHUNK) as usize * 4;
-            let index = entries.get(at..at + 4).ok_or_else(|| fault(format!("the table of the status list {id} is damaged")))?;
-            let index = u32::from_be_bytes(index.try_into().expect("4 bytes"));
-            list.value.taken += 1;
-            writes.push(list.put()?);
-            places.push(Place { uri: lists.uri(&id), entry: Entry { list: id, index }, kind: used.kind.clone() });
+            let mut open = agent.storage().select::<ListRecord>(&vec![used.tag()]).await?.into_iter();
+            let mut current: Option<Stored<ListRecord>> = None;
+            for places in &mut places {
+                let mut list = match current.take() {
+                    Some(list) if list.value.taken < list.value.size => list,
+                    full => {
+                        writes.extend(full.map(|list| list.put()).transpose()?);
+                        match open.next() {
+                            Some(list) => list,
+                            None => self.new_list(agent, lists, used).await?,
+                        }
+                    }
+                };
+                let ListRecord { id, taken, .. } = list.value.clone();
+                let chunk: Option<Stored<TableChunk>> = agent.storage().load(&TableChunk::id_of(&id, taken / CHUNK)).await?;
+                let entries = chunk.and_then(|chunk| STANDARD.decode(&chunk.value.entries).ok()).unwrap_or_default();
+                let at = (taken % CHUNK) as usize * 4;
+                let index = entries.get(at..at + 4).ok_or_else(|| fault(format!("the table of the status list {id} is damaged")))?;
+                let index = u32::from_be_bytes(index.try_into().expect("4 bytes"));
+                list.value.taken += 1;
+                places.push(Place { uri: lists.uri(&id), entry: Entry { list: id, index }, kind: used.kind.clone() });
+                current = Some(list);
+            }
+            writes.extend(current.map(|list| list.put()).transpose()?);
         }
         Ok((places, writes))
     }

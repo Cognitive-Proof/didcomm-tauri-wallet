@@ -25,11 +25,25 @@ use crate::{invalid, Inner, Issuer};
 const MDOC_VALIDITY: u64 = 90 * 24 * 60 * 60;
 
 /// Whom a credential is for: who holds this key.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Holder {
+    #[serde(with = "as_jwk")]
     key: PublicKey,
     /// Its DID URL, if that is how the holder named it.
     kid: Option<String>,
+}
+
+mod as_jwk {
+    use super::PublicKey;
+    use serde::{de::Error, Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(key: &PublicKey, serializer: S) -> Result<S::Ok, S::Error> {
+        key.to_jwk().serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<PublicKey, D::Error> {
+        PublicKey::from_jwk(&serde_json::Value::deserialize(deserializer)?).map_err(D::Error::custom)
+    }
 }
 
 impl Holder {
@@ -139,7 +153,7 @@ impl Issuer {
     /// Issue a credential, to whom the caller gives it. An SD-JWT VC without a holder is good for whoever has it; an mdoc
     /// needs one; a W3C credential names the holder as its subject, if there is one and it names none.
     pub async fn issue(&self, kind: &str, claims: &Value, holder: Option<&Holder>) -> Result<Issued> {
-        self.inner.issue(&self.agent, self.inner.kind(kind)?, claims, holder).await
+        Ok(self.inner.issue(&self.agent, self.inner.kind(kind)?, claims, &[holder]).await?.remove(0))
     }
 
     pub async fn issuance(&self, id: &str) -> Result<Issuance> {
@@ -149,31 +163,38 @@ impl Issuer {
 }
 
 impl Inner {
-    pub(crate) async fn issue(&self, agent: &Agent, kind: &CredentialKind, claims: &Value, holder: Option<&Holder>) -> Result<Issued> {
-        let make = |places: Vec<Place>| async move {
-            let unsigned = self.prepare(kind, claims, holder, &places, now_seconds())?;
-            let credential = self.sign(agent, &kind.signer, unsigned).await?;
-            let mut issuance = Issuance::new(kind, places.into_iter().map(|place| place.entry).collect());
-            issuance.issued(&credential);
-            Ok(Issued { credential, issuance })
+    /// Issue a copy of a credential to each of `holders`: all, or if anything fails, none.
+    pub(crate) async fn issue(&self, agent: &Agent, kind: &CredentialKind, claims: &Value, holders: &[Option<&Holder>]) -> Result<Vec<Issued>> {
+        let make = |copies: Vec<Vec<Place>>| async move {
+            let mut all = vec![];
+            for (holder, places) in holders.iter().zip(copies) {
+                let unsigned = self.prepare(kind, claims, *holder, &places, now_seconds())?;
+                let credential = self.sign(agent, &kind.signer, unsigned).await?;
+                let mut issuance = Issuance::new(kind, places.into_iter().map(|place| place.entry).collect());
+                issuance.issued(&credential);
+                all.push(Issued { credential, issuance });
+            }
+            Ok(all)
         };
-        self.with_entries(agent, kind, make, |issued| Ok(vec![Stored::new(issued.issuance.clone()).put()?])).await
+        let record = |all: &Vec<Issued>| all.iter().map(|issued| Stored::new(issued.issuance.clone()).put()).collect();
+        self.with_entries(agent, kind, holders.len(), make, record).await
     }
 
-    /// Do `make` with a status list entry for a credential of `kind`, and store what `record` makes of it along with the
-    /// entry's being taken. If either fails, the entry is still free.
+    /// Do `make` with status list entries for each of so many `copies` of a credential of `kind`, and store what `record` makes
+    /// of it along with the entries' being taken. If either fails, they are still free.
     pub(crate) async fn with_entries<T, F: std::future::Future<Output = Result<T>>>(
         &self,
         agent: &Agent,
         kind: &CredentialKind,
-        make: impl Fn(Vec<Place>) -> F,
+        copies: usize,
+        make: impl Fn(Vec<Vec<Place>>) -> F,
         record: impl Fn(&T) -> Result<Vec<Write>>,
     ) -> Result<T> {
         let uses = kind.lists(self.public(&kind.signer));
         let lists = match &self.lists {
             Some(lists) if !uses.is_empty() => lists,
             _ => {
-                let made = make(vec![]).await?;
+                let made = make(vec![vec![]; copies]).await?;
                 agent.storage().commit(record(&made)?).await?;
                 return Ok(made);
             }
@@ -181,7 +202,7 @@ impl Inner {
         // One at a time here, so that only another process can take the entry meanwhile
         let _turn = lists.turn().await;
         for _ in 0..MAX_ATTEMPTS {
-            let (places, mut writes) = self.next_entries(agent, lists, &uses).await?;
+            let (places, mut writes) = self.next_entries(agent, lists, &uses, copies).await?;
             let made = make(places).await?;
             writes.extend(record(&made)?);
             match agent.storage().commit(writes).await {
@@ -359,9 +380,14 @@ impl Inner {
             (Format::JsonLd { .. } | Format::Jwt { .. }, Some(_)) => None,
             _ => Some(Holder { key: self.public(&kind.signer).clone(), kid: Some(did_key_url(self.public(&kind.signer))) }),
         };
+        self.check_claims_for(kind, claims, holder.as_ref())
+    }
+
+    /// Refuse claims that no credential of this kind could be made of for `holder`.
+    pub(crate) fn check_claims_for(&self, kind: &CredentialKind, claims: &Value, holder: Option<&Holder>) -> Result<()> {
         let place = |kind: ListKind| Place { uri: "https://status.example/list".into(), entry: Entry { list: String::new(), index: 0 }, kind };
         let places: Vec<Place> = kind.lists(self.public(&kind.signer)).into_iter().map(|used| place(used.kind)).collect();
-        self.prepare(kind, claims, holder.as_ref(), &places, now_seconds()).map(drop)
+        self.prepare(kind, claims, holder, &places, now_seconds()).map(drop)
     }
 }
 

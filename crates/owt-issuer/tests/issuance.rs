@@ -14,7 +14,7 @@ use owt_didcomm::did::LocalResolver;
 use owt_didcomm::encoding::b64url_encode;
 use owt_didcomm::jws::sign_jwt_with;
 use owt_didcomm::message::now_seconds;
-use owt_didcomm::{Attachment, Ed25519KeyPair, Message, P256KeyPair, SigningKey};
+use owt_didcomm::{jwe, Attachment, Ed25519KeyPair, Message, P256KeyPair, SigningKey};
 use owt_holder::oid4vci::LoopbackRedirect;
 use owt_holder::oid4vp::TrustUse;
 use owt_holder::{AgentEvent, OpenIdOfferState};
@@ -114,6 +114,7 @@ impl World {
         ];
         let mut openid = OpenIdConfig::new(&format!("{url}/issuer")).unwrap();
         openid.name = Some("Test issuer".into());
+        openid.batch_size = 3;
         openid.login_url = Some(format!("{url}/login?theme=dark").parse().unwrap());
         openid.clients = vec![Client { id: "open-wallet".into(), redirect_uris: vec!["http://127.0.0.1/sign-in".into()] }];
         let mut config = IssuerConfig::new(keys.clone(), kinds);
@@ -620,6 +621,8 @@ async fn credentials_are_for_the_token_and_a_fresh_proof_once() {
         (json!({ "credential_configuration_id": "mdl", "proofs": { "jwt": [proof] } }), "unknown_credential_configuration"),
         (json!({ "credential_configuration_id": "identity" }), "invalid_proof"),
         (json!({ "credential_configuration_id": "identity", "proofs": { "jwt": [proof, proof] } }), "invalid_proof"),
+        (json!({ "credential_configuration_id": "identity", "proofs": { "jwt": [] } }), "invalid_proof"),
+        (json!({ "credential_configuration_id": "identity", "proofs": { "jwt": [proof, 1] } }), "invalid_proof"),
         (json!({ "credential_identifier": "identity", "proofs": { "jwt": [proof] } }), "unknown_credential_identifier"),
         (json!({ "proofs": { "jwt": [proof] } }), "invalid_credential_request"),
         (json!([]), "invalid_credential_request"),
@@ -757,6 +760,304 @@ async fn offers_and_tokens_end() {
     assert_eq!(world.issuer.delete_expired(Duration::from_secs(3600)).await.unwrap(), 0);
     assert_eq!(world.issuer.delete_expired(Duration::ZERO).await.unwrap(), 2);
     assert!(world.issuer.session(&late.session.id).await.is_err());
+}
+
+/// The proofs of so many keys.
+async fn proofs(wallet: &mut Http<'_>, count: usize) -> Vec<(Value, String)> {
+    let mut all = vec![];
+    for _ in 0..count {
+        wallet.holder = Ed25519KeyPair::generate().into();
+        all.push((json!({ "kid": did_key_url(&wallet.holder.public()) }), wallet.proof(AS_IS).await));
+    }
+    all
+}
+
+#[tokio::test]
+async fn copies_are_for_a_key_each_and_revoked_apart() {
+    let world = World::new().await;
+    let mut wallet = Http::new(&world);
+    let metadata: Value = world.http.get(format!("{}/.well-known/openid-credential-issuer/issuer", world.url)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(metadata["batch_credential_issuance"], json!({ "batch_size": 3 }));
+    let offer = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions::default()).await.unwrap();
+    let token = wallet.redeem(&offer).await;
+    let all = proofs(&mut wallet, 4).await;
+    let ask = |proofs: Vec<&str>| json!({ "credential_configuration_id": "identity", "proofs": { "jwt": proofs } });
+    let jwts: Vec<&str> = all.iter().map(|(_, jwt)| jwt.as_str()).collect();
+    assert_eq!(error(&wallet.post("credential", &token, AS_IS, &ask(jwts.clone())).await), (400, "invalid_proof"), "too many");
+    // One bad proof spoils it all
+    let stale = wallet.proof(|_, claims| claims["nonce"] = json!("old")).await;
+    assert_eq!(error(&wallet.post("credential", &token, AS_IS, &ask(vec![jwts[0], &stale])).await), (400, "invalid_nonce"));
+
+    // The list ends within the batch, and the key manager fails: then nothing was used up
+    world.issuer.issue("identity", &json!({}), None).await.unwrap();
+    let storage = world.agent.storage();
+    let mut list = storage.find("status-list", &Tags::new()).await.unwrap().remove(0);
+    let first = list.id.clone();
+    list.value["taken"] = json!(MIN_LIST_SIZE - 2);
+    storage.commit(vec![Write::Put(list)]).await.unwrap();
+    world.keys.down.store(true, Ordering::SeqCst);
+    assert_eq!(error(&wallet.post("credential", &token, AS_IS, &ask(jwts[..2].to_vec())).await), (500, "server_error"));
+    world.keys.down.store(false, Ordering::SeqCst);
+    assert_eq!(world.state(&offer.session.id).await, SessionState::Offered);
+    assert_eq!(storage.get("status-list", &first).await.unwrap().unwrap().value["taken"], MIN_LIST_SIZE - 2);
+
+    let (status, body) = wallet.post("credential", &token, AS_IS, &ask(jwts[..3].to_vec())).await;
+    assert_eq!(status, 200, "{body}");
+    let copies: Vec<Value> = body["credentials"].as_array().unwrap().iter().map(|c| c["credential"].clone()).collect();
+    assert_eq!(copies.len(), 3);
+    for (copy, (key, _)) in copies.iter().zip(&all) {
+        let vc = SdJwt::parse(copy.as_str().unwrap()).unwrap().verify_with(&LocalResolver, &[], now_seconds()).unwrap();
+        assert_eq!((&vc.claims["cnf"], vc.claims["given_name"].as_str()), (key, Some("Ann")));
+    }
+    let places: Vec<_> = copies.iter().map(place).collect();
+    assert_eq!(places.iter().collect::<HashSet<_>>().len(), 3);
+    assert_eq!(places.iter().filter(|(uri, _)| uri.ends_with(&first)).count(), 2, "{places:?}");
+
+    let session = world.issuer.session(&offer.session.id).await.unwrap();
+    assert_eq!((session.state, session.issuances.len()), (SessionState::Issued, 3));
+    world.issuer.set_status(&session.issuances[1], State::Revoked).await.unwrap();
+    for (copy, status) in copies.iter().zip([Status::Valid, Status::Revoked, Status::Valid]) {
+        assert_eq!(world.published(copy).await, status);
+    }
+    assert_eq!(error(&wallet.post("credential", &token, AS_IS, &ask(jwts[3..].to_vec())).await), (400, "credential_request_denied"), "once");
+    let note = json!({ "notification_id": body["notification_id"], "event": "credential_accepted" });
+    assert_eq!(wallet.post("notification", &token, AS_IS, &note).await.0, 204);
+    assert_eq!(world.state(&offer.session.id).await, SessionState::Accepted);
+}
+
+#[tokio::test]
+async fn deferred_credentials_wait_for_the_service() {
+    let world = World::with(|config| config.lifetime = Duration::from_secs(2)).await;
+    let mut wallet = Http::new(&world);
+    let mut sessions = world.issuer.subscribe();
+    let orders = vec![Order::later("identity"), mdl(), Order::later("diploma")];
+    let offer = world.issuer.offer_by_openid(orders, OpenIdOptions::default()).await.unwrap();
+    let id = offer.session.id.as_str();
+    let (_, tokens) = wallet.token(&[("grant_type", GRANT), ("pre-authorized_code", &code(&offer))]).await;
+    let (token, refresh) = (tokens["access_token"].as_str().unwrap().to_string(), tokens["refresh_token"].as_str().unwrap().to_string());
+
+    let all = proofs(&mut wallet, 2).await;
+    let ask = |kind: &str| json!({ "credential_configuration_id": kind, "proofs": { "jwt": [all[0].1, all[1].1] } });
+    let (status, body) = wallet.post("credential", &token, AS_IS, &ask("identity")).await;
+    assert_eq!((status, body["interval"].as_u64(), body.get("credentials")), (202, Some(60), None), "{body}");
+    let transaction = json!({ "transaction_id": body["transaction_id"] });
+    let heard = tokio::time::timeout(TIMEOUT, sessions.recv()).await.unwrap().unwrap();
+    assert_eq!((heard.id.as_str(), &heard.state), (id, &SessionState::Deferred));
+    assert_eq!(error(&wallet.post("credential", &token, AS_IS, &ask("identity")).await), (400, "credential_request_denied"), "it has a transaction");
+    // What else was offered isn't held up
+    assert_eq!(wallet.ask(&token, "mdl", all[0].1.clone()).await.0, 200);
+    assert_eq!(world.state(id).await, SessionState::Deferred);
+
+    let poll = |body: Value| {
+        let (wallet, token) = (&wallet, &token);
+        async move { wallet.post("deferred_credential", token, AS_IS, &body).await }
+    };
+    let (status, body) = poll(transaction.clone()).await;
+    assert_eq!((status, &body["transaction_id"]), (202, &transaction["transaction_id"]));
+    assert_eq!(error(&poll(json!({ "transaction_id": "other" })).await), (400, "invalid_transaction_id"));
+    assert_eq!(error(&poll(json!({})).await), (400, "invalid_credential_request"));
+
+    // Later, with a new token for the old one
+    tokio::time::sleep(Duration::from_millis(2100)).await;
+    assert_eq!(error(&poll(transaction.clone()).await), (401, "invalid_token"));
+    let form = [("grant_type", "refresh_token"), ("refresh_token", refresh.as_str())];
+    let thief = Http::new(&world);
+    assert_eq!(error(&thief.token(&form).await), (400, "invalid_grant"));
+    assert_eq!(error(&wallet.form("token", None, &form).await), (400, "invalid_dpop_proof"));
+    assert_eq!(error(&wallet.token(&[form[0], ("refresh_token", &token)]).await), (400, "invalid_grant"));
+    assert_eq!(error(&wallet.token(&[form[0], form[1], ("scope", "mdl")]).await), (400, "invalid_scope"));
+    let (status, body) = wallet.token(&form).await;
+    assert_eq!((status, body["refresh_token"].as_str(), body["expires_in"].as_u64()), (200, Some(refresh.as_str()), Some(2)), "{body}");
+    let token = body["access_token"].as_str().unwrap().to_string();
+    // And that one doesn't outlast the next
+    let (_, body) = wallet.token(&form).await;
+    assert_eq!(error(&wallet.post("deferred_credential", &token, AS_IS, &transaction).await), (401, "invalid_token"));
+    let token = body["access_token"].as_str().unwrap().to_string();
+
+    let provide = |kind: &'static str, claims: Value| world.issuer.provide(id, kind, claims);
+    assert!(provide("identity", json!({ "iss": "did:example:other" })).await.is_err());
+    assert!(provide("mdl", json!({})).await.is_err(), "that was issued");
+    assert!(provide("certified", json!({})).await.is_err(), "that isn't offered");
+    let session = provide("identity", json!({ "given_name": "Ann" })).await.unwrap();
+    assert_eq!((session.state, session.issuances.len()), (SessionState::Deferred, 1));
+    assert!(provide("identity", json!({ "given_name": "Bob" })).await.is_err(), "once");
+
+    // It is handed over once, and if it can't be, it is still there
+    let poll = || wallet.post("deferred_credential", &token, AS_IS, &transaction);
+    world.keys.down.store(true, Ordering::SeqCst);
+    assert_eq!(error(&poll().await), (500, "server_error"));
+    world.keys.down.store(false, Ordering::SeqCst);
+    assert_eq!(world.state(id).await, SessionState::Deferred);
+    let (a, b, c) = tokio::join!(poll(), poll(), poll());
+    let (got, denied): (Vec<_>, Vec<_>) = [a, b, c].into_iter().partition(|answer| answer.0 == 200);
+    assert_eq!((got.len(), denied.len()), (1, 2), "{denied:?}");
+    for (copy, (key, _)) in got[0].1["credentials"].as_array().unwrap().iter().zip(&all) {
+        let vc = SdJwt::parse(copy["credential"].as_str().unwrap()).unwrap().verify_with(&LocalResolver, &[], now_seconds()).unwrap();
+        assert_eq!((&vc.claims["cnf"], vc.claims["given_name"].as_str()), (key, Some("Ann")));
+    }
+    assert_eq!(error(&poll().await), (400, "invalid_transaction_id"));
+
+    // Provided for before the wallet asks: then it needn't wait
+    assert_eq!(world.state(id).await, SessionState::Offered);
+    provide("diploma", diploma(None).claims.unwrap()).await.unwrap();
+    assert_eq!(wallet.ask(&token, "diploma", all[1].1.clone()).await.0, 200);
+    let session = world.issuer.session(id).await.unwrap();
+    assert_eq!((session.state, session.issuances.len()), (SessionState::Issued, 4));
+    assert_eq!(error(&wallet.token(&form).await), (400, "invalid_grant"), "there is nothing left to get");
+}
+
+#[tokio::test]
+async fn deferred_credentials_can_be_refused_and_end() {
+    let world = World::with(|config| {
+        config.lifetime = Duration::from_secs(1);
+        let openid = config.openid.as_mut().unwrap();
+        (openid.allow_bearer, openid.collect_within) = (true, Duration::from_secs(4));
+    })
+    .await;
+    let wallet = Http::new(&world);
+    let defer = |bearer: bool| {
+        let (world, wallet) = (&world, &wallet);
+        async move {
+            let offer = world.issuer.offer_by_openid(vec![Order::later("diploma")], OpenIdOptions::default()).await.unwrap();
+            let dpop = if bearer { None } else { Some(wallet.dpop("token", None, AS_IS).await) };
+            let (_, tokens) = wallet.form("token", dpop, &[("grant_type", GRANT), ("pre-authorized_code", &code(&offer))]).await;
+            (offer.session.id, tokens)
+        }
+    };
+    // A refresh token is no good without a key
+    let (bearer, tokens) = defer(true).await;
+    assert!(tokens["access_token"].is_string() && tokens.get("refresh_token").is_none());
+
+    let (id, tokens) = defer(false).await;
+    let token = tokens["access_token"].as_str().unwrap();
+    let (status, body) = wallet.ask(token, "diploma", wallet.proof(AS_IS).await).await;
+    assert_eq!(status, 202, "{body}");
+    let transaction = json!({ "transaction_id": body["transaction_id"] });
+    // About someone else than who waits
+    let other = diploma(Some(&did_key(&Ed25519KeyPair::generate().public()))).claims.unwrap();
+    assert!(world.issuer.provide(&id, "diploma", other).await.is_err());
+    world.issuer.withdraw(&id, "no such student").await.unwrap();
+    let form = [("grant_type", "refresh_token"), ("refresh_token", tokens["refresh_token"].as_str().unwrap())];
+    let (status, body) = wallet.token(&form).await;
+    assert_eq!(status, 200, "to be told: {body}");
+    let answer = wallet.post("deferred_credential", body["access_token"].as_str().unwrap(), AS_IS, &transaction).await;
+    assert_eq!(error(&answer), (400, "credential_request_denied"));
+    assert!(answer.1["error_description"].as_str().unwrap().contains("no such student"));
+    assert!(world.issuer.provide(&id, "diploma", diploma(None).claims.unwrap()).await.is_err());
+
+    let (late, _) = defer(false).await;
+    tokio::time::sleep(Duration::from_millis(1100)).await;
+    assert_eq!((world.state(&bearer).await, world.state(&late).await), (SessionState::Expired, SessionState::Offered));
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(world.state(&late).await, SessionState::Expired);
+    assert_eq!(error(&wallet.token(&form).await), (400, "invalid_grant"));
+    assert!(world.issuer.provide(&late, "diploma", diploma(None).claims.unwrap()).await.is_err());
+    // Not where a wallet can't come back
+    let peer = Peer::new(&world).await;
+    assert!(world.issuer.offer_by_didcomm(&peer.theirs, Order::later("identity"), None).await.is_err());
+}
+
+#[tokio::test]
+async fn requests_and_responses_can_be_encrypted() {
+    for required in [false, true] {
+        let world = World::with(move |config| config.openid.as_mut().unwrap().require_encryption = required).await;
+        let wallet = Http::new(&world);
+        let metadata: Value = world.http.get(format!("{}/.well-known/openid-credential-issuer/issuer", world.url)).send().await.unwrap().json().await.unwrap();
+        for which in ["credential_request_encryption", "credential_response_encryption"] {
+            assert_eq!(metadata[which]["encryption_required"], required);
+        }
+        let ours = metadata["credential_request_encryption"]["jwks"]["keys"][0].clone();
+        assert!(ours.get("d").is_none() && ours["kid"].is_string());
+        let key = P256KeyPair::generate();
+        let mut jwk = key.public().to_jwk();
+        (jwk["alg"], jwk["kid"], jwk["use"]) = (json!("ECDH-ES"), json!("mine"), json!("enc"));
+        let encryption = json!({ "jwk": jwk, "enc": "A256GCM" });
+
+        let offer = world.issuer.offer_by_openid(vec![identity(), Order::later("diploma")], OpenIdOptions::default()).await.unwrap();
+        let token = wallet.redeem(&offer).await;
+        let request = |kind: &str, proof: String, encryption: Option<&Value>| {
+            let mut request = json!({ "credential_configuration_id": kind, "proofs": { "jwt": [proof] } });
+            if let Some(encryption) = encryption {
+                request["credential_response_encryption"] = encryption.clone();
+            }
+            request
+        };
+        let send = |endpoint: &'static str, body: String| {
+            let (world, wallet, token) = (&world, &wallet, &token);
+            async move {
+                let dpop = wallet.dpop(endpoint, Some(token), AS_IS).await;
+                let request = world.http.post(wallet.at(endpoint)).header("Authorization", format!("DPoP {token}")).header("DPoP", dpop);
+                request.header("content-type", "application/jwt").body(body).send().await.unwrap()
+            }
+        };
+        let kid = |kid: &Value| json!({ "kid": kid }).as_object().unwrap().clone();
+        let seal = |body: &Value| jwe::ecdh_es_compact(body.to_string().as_bytes(), &ours, "A128GCM", &kid(&ours["kid"])).unwrap();
+        let refused = |response: reqwest::Response, expected: &'static str| async move {
+            assert_eq!(response.status(), 400);
+            assert_eq!(response.json::<Value>().await.unwrap()["error"], expected);
+        };
+
+        // What was asked for in the open could have been changed on the way
+        let open = wallet.post("credential", &token, AS_IS, &request("identity", wallet.proof(AS_IS).await, Some(&encryption))).await;
+        assert_eq!(error(&open), (400, "invalid_encryption_parameters"));
+        let plain = request("identity", wallet.proof(AS_IS).await, None);
+        if required {
+            assert_eq!(error(&wallet.post("credential", &token, AS_IS, &plain).await), (400, "invalid_encryption_parameters"));
+            refused(send("credential", seal(&plain)).await, "invalid_encryption_parameters").await;
+        }
+        let edits: [fn(&mut Value); 7] = [
+            |e| e["enc"] = json!("A128CBC-HS256"),
+            |e| e["jwk"]["alg"] = json!("RSA-OAEP"),
+            |e| e["jwk"]["x"] = json!("AQ"),
+            |e| e["jwk"]["d"] = json!("AQ"),
+            |e| e["jwk"]["use"] = json!("sig"),
+            |e| e["zip"] = json!("DEF"),
+            |e| *e = json!("yes"),
+        ];
+        for edit in edits {
+            let mut wrong = encryption.clone();
+            edit(&mut wrong);
+            let request = request("identity", wallet.proof(AS_IS).await, Some(&wrong));
+            refused(send("credential", seal(&request)).await, "invalid_encryption_parameters").await;
+        }
+        let good = request("identity", wallet.proof(AS_IS).await, Some(&encryption));
+        let text = good.to_string();
+        let elsewhere = P256KeyPair::generate().public().to_jwk();
+        let mut zipped = kid(&ours["kid"]);
+        zipped.insert("zip".into(), json!("DEF"));
+        for wrong in [
+            text.clone(),
+            jwe::ecdh_es_compact(text.as_bytes(), &elsewhere, "A128GCM", &Default::default()).unwrap(),
+            jwe::ecdh_es_compact(text.as_bytes(), &ours, "A128GCM", &kid(&json!("old"))).unwrap(),
+            jwe::ecdh_es_compact(text.as_bytes(), &ours, "A128GCM", &zipped).unwrap(),
+        ] {
+            refused(send("credential", wrong).await, "invalid_encryption_parameters").await;
+        }
+        refused(send("credential", jwe::ecdh_es_compact(b"[]", &ours, "A128GCM", &Default::default()).unwrap()).await, "invalid_credential_request").await;
+        assert_eq!(world.state(&offer.session.id).await, SessionState::Offered);
+
+        let opened = |response: reqwest::Response, status: u16| {
+            let key = &key;
+            async move {
+                assert_eq!((response.status().as_u16(), response.headers()["content-type"].to_str().unwrap()), (status, "application/jwt"));
+                let body = response.text().await.unwrap();
+                let header = owt_didcomm::encoding::b64url_decode(body.split('.').next().unwrap()).unwrap();
+                let header: Value = serde_json::from_slice(&header).unwrap();
+                assert_eq!((header["kid"].as_str(), header["enc"].as_str()), (Some("mine"), Some("A256GCM")));
+                serde_json::from_slice::<Value>(&key.decrypt(&body).unwrap()).unwrap()
+            }
+        };
+        let body = opened(send("credential", seal(&good)).await, 200).await;
+        place(&body["credentials"][0]["credential"]);
+        // Also when it is deferred, and when it comes
+        let deferred = opened(send("credential", seal(&request("diploma", wallet.proof(AS_IS).await, Some(&encryption)))).await, 202).await;
+        let poll = json!({ "transaction_id": deferred["transaction_id"], "credential_response_encryption": encryption });
+        assert_eq!(opened(send("deferred_credential", seal(&poll)).await, 202).await["transaction_id"], deferred["transaction_id"]);
+        world.issuer.provide(&offer.session.id, "diploma", diploma(None).claims.unwrap()).await.unwrap();
+        let body = opened(send("deferred_credential", seal(&poll)).await, 200).await;
+        assert!(body["credentials"][0]["credential"]["proof"].is_object());
+        assert_eq!(world.state(&offer.session.id).await, SessionState::Issued);
+    }
 }
 
 // --- A wallet over DIDComm that does as it is told -----------------------------------------------------------------
@@ -941,7 +1242,7 @@ async fn claims_that_are_ours_to_set_are_refused() {
     }
     assert!(world.issuer.offer_by_openid(vec![identity(), identity()], OpenIdOptions::default()).await.is_err());
     assert!(world.issuer.offer_by_openid(vec![], OpenIdOptions::default()).await.is_err());
-    assert!(world.issuer.issue("mdl", &mdl().claims, None).await.is_err(), "an mdoc needs a holder");
+    assert!(world.issuer.issue("mdl", &mdl().claims.unwrap(), None).await.is_err(), "an mdoc needs a holder");
 }
 
 #[tokio::test]

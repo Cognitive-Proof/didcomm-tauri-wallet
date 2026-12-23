@@ -72,7 +72,8 @@ impl Issuer {
             return Err(problem("this proposal has expired"));
         }
         let subject = |credential: &Value| credential.pointer("/credentialSubject/id").cloned();
-        if subject(&order.claims).is_none() || subject(&order.claims) != subject(credential) {
+        let ours = subject(order.given()?);
+        if ours.is_none() || ours != subject(credential) {
             return Err(problem("the credential is not about the subject of the proposal"));
         }
         stored.value.lines = vec![order.into()];
@@ -84,14 +85,21 @@ impl Issuer {
         Ok(session)
     }
 
-    /// Take an offer back, or turn a proposal down, if no credential was asked for yet. A peer on a connection is told.
+    /// Take an offer back, or turn a proposal down, if no credential was asked for yet; or don't issue what was deferred. A
+    /// peer on a connection is told, and so is a wallet that comes back for a deferred credential.
     pub async fn withdraw(&self, id: &str, reason: &str) -> Result<Session> {
         let withdraw = |record: &mut SessionRecord| {
-            if !matches!(record.state, SessionState::Proposed { .. } | SessionState::Offered) || record.lines.iter().any(|line| line.taken) {
+            let may = match record.state {
+                SessionState::Proposed { .. } | SessionState::Offered => record.lines.iter().all(|line| !line.taken),
+                // What else was offered may have been issued
+                SessionState::Deferred => true,
+                _ => false,
+            };
+            if !may {
                 return Err(problem("it is too late to withdraw this offer"));
             }
             record.state = SessionState::Failed { reason: reason.into() };
-            record.lines.iter_mut().for_each(|line| line.order.claims = Value::Null);
+            record.forget_claims();
             Ok(())
         };
         let record = self.inner.change(&self.agent, id, withdraw).await?.0;
@@ -115,28 +123,30 @@ impl Issuer {
         let order = session.value.lines[0].order.clone();
         let Via::DidComm { thread, nonce, .. } = session.value.via.clone() else { return Err(problem("not made over DIDComm")) };
         let kind = inner.kind(&order.kind)?;
-        inner.check_claims(kind, &order.claims)?;
+        let claims = order.given()?;
+        inner.check_claims(kind, claims)?;
         let attachment = match &kind.format {
             Format::SdJwt { disclosable, .. } => {
-                let offer = sd_jwt_offer(kind, disclosable, inner.sd_jwt_claims(kind, &order.claims, now)?, &order.claims, &nonce)?;
+                let offer = sd_jwt_offer(kind, disclosable, inner.sd_jwt_claims(kind, claims, now)?, claims, &nonce)?;
                 self.agent.storage().commit(vec![session.put()?]).await?;
                 attach(FORMAT_SD_JWT_OFFER, offer)
             }
             Format::JsonLd { proof_type, .. } if supported_proof_type(proof_type) => {
                 // The holder is to get exactly what was offered: so its status list entries are taken now
                 let offered = std::sync::Mutex::new(Value::Null);
-                let make = |places: Vec<crate::lists::Place>| {
-                    let made = inner.complete(kind, &order.claims, None, &places, now);
+                let make = |mut copies: Vec<Vec<crate::lists::Place>>| {
+                    let places = copies.remove(0);
+                    let made = inner.complete(kind, claims, None, &places, now);
                     async move { Ok((made?, Issuance::new(kind, places.into_iter().map(|place| place.entry).collect()))) }
                 };
                 let record = |(credential, issuance): &(Value, Issuance)| {
                     let mut session = session.clone();
-                    session.value.lines[0].order.claims = credential.clone();
-                    session.value.lines[0].issuance = Some(issuance.id.clone());
+                    session.value.lines[0].order.claims = Some(credential.clone());
+                    session.value.lines[0].issuances = vec![issuance.id.clone()];
                     *offered.lock().unwrap() = credential.clone();
                     Ok(vec![session.put()?, Stored::new(issuance.clone()).put()?])
                 };
-                inner.with_entries(&self.agent, kind, make, record).await?;
+                inner.with_entries(&self.agent, kind, 1, make, record).await?;
                 attach(FORMAT_LD_DETAIL, ld_detail(proof_type, &offered.into_inner().unwrap()))
             }
             _ => return Err(problem(format!("'{}' can't be issued over DIDComm", kind.id))),
@@ -230,14 +240,14 @@ impl IssueCredential {
         let line = &record.lines[0];
         let kind = self.0.kind(&line.order.kind)?;
         let attachment = if let Some(holder) = holder {
-            let issued = self.0.issue_line(agent, record, 0, holder).await?;
-            attach(FORMAT_SD_JWT_CREDENTIAL, json!({ "credential": issued.credential }))
+            let issued = self.0.issue_line(agent, record, 0, std::slice::from_ref(holder)).await?;
+            attach(FORMAT_SD_JWT_CREDENTIAL, json!({ "credential": issued[0].credential }))
         } else {
-            let unsigned = self.0.prepare_ld(kind, &line.order.claims, now_seconds())?;
+            let unsigned = self.0.prepare_ld(kind, line.order.given()?, now_seconds())?;
             let credential = self.0.sign(agent, &kind.signer, unsigned).await?;
-            let id = line.issuance.as_deref().unwrap_or_default();
+            let id = line.issuances.first().map(String::as_str).unwrap_or_default();
             let issuance = agent.storage().update::<Issuance>(id, |issuance| issuance.issued(&credential)).await?;
-            self.0.issued(agent, &record.id, 0, &issuance).await?;
+            self.0.issued(agent, &record.id, 0, vec![issuance.id]).await?;
             attach(FORMAT_LD_CREDENTIAL, credential)
         };
         Ok(Message::new(ISSUE_CREDENTIAL_ISSUE, json!({})).attach(attachment))
@@ -259,7 +269,7 @@ impl IssueCredential {
         let Via::DidComm { nonce, .. } = &record.via else { return Ok(Outcome::NotMine) };
         let checked = match &self.0.kind(&record.lines[0].order.kind)?.format {
             Format::JsonLd { proof_type, .. } => attached(message, FORMAT_LD_DETAIL).and_then(|detail| {
-                if detail.get("credential") == Some(&record.lines[0].order.claims) && detail["options"]["proofType"] == json!(proof_type) {
+                if detail.get("credential") == record.lines[0].order.claims.as_ref() && detail["options"]["proofType"] == json!(proof_type) {
                     Ok(None)
                 } else {
                     Err(problem("the credential asked for is not the one offered"))
@@ -275,8 +285,8 @@ impl IssueCredential {
                 return Ok(refuse(&reason));
             }
         };
-        let record = match self.0.take(agent, &record.id, 0).await {
-            Ok(record) => record,
+        let record = match self.0.take(agent, &record.id, 0, &[]).await {
+            Ok((record, _)) => record,
             // Another copy of this request got it
             Err(AgentError::Protocol(_)) => return Ok(Outcome::Done),
             Err(error) => return Err(error),

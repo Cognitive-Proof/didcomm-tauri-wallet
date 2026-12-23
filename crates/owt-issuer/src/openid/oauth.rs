@@ -217,10 +217,13 @@ impl Issuer {
             return Err(Refusal::new("invalid_dpop_proof", "a DPoP proof is required"));
         }
         let grant = required(&form, "grant_type")?;
+        if grant == "refresh_token" {
+            return self.refresh(&form, jkt).await;
+        }
         let code = match grant {
             PRE_AUTHORIZED => required(&form, "pre-authorized_code")?,
             "authorization_code" => required(&form, "code")?,
-            _ => return Err(Refusal::new("unsupported_grant_type", "only an authorization code or a pre-authorized code")),
+            _ => return Err(Refusal::new("unsupported_grant_type", "only an authorization code, a pre-authorized code or a refresh token")),
         };
         let bad = || Refusal::new("invalid_grant", "the code is not known, was used, or has expired");
         let found = self.agent.storage().select::<SessionRecord>(&vec![("code", hash(code))]).await.map_err(Refusal::of("server_error"))?;
@@ -244,6 +247,7 @@ impl Issuer {
         }
         let token = random();
         let lifetime = self.inner.config.lifetime.as_secs();
+        let refresh = random();
         let exchange = |record: &mut SessionRecord| {
             let Via::OpenId(openid) = &mut record.via else { return Err(problem("not over OpenID4VCI")) };
             // Another request may have used it since, or used up the tries
@@ -253,12 +257,52 @@ impl Issuer {
             openid.tx_code = None;
             openid.token = Some(hash(&token));
             openid.jkt = jkt.clone();
-            record.expires_at = now_seconds() + lifetime;
-            Ok(())
+            openid.token_until = now_seconds() + lifetime;
+            record.expires_at = openid.token_until;
+            // For who has to come back. Without a key that it is bound to, it would be good for whoever finds it
+            let refreshes = jkt.is_some() && record.lines.iter().any(|line| line.order.claims.is_none());
+            if refreshes {
+                openid.refresh = Some(hash(&refresh));
+                record.expires_at = now_seconds() + config.collect_within.as_secs().max(lifetime);
+            }
+            Ok(refreshes)
         };
-        self.inner.change(&self.agent, &record.id, exchange).await.map_err(Refusal::of("invalid_grant"))?;
-        let token_type = if jkt.is_some() { "DPoP" } else { "Bearer" };
-        Ok(Json(json!({ "access_token": token, "token_type": token_type, "expires_in": lifetime })).into_response())
+        let (_, refreshes) = self.inner.change(&self.agent, &record.id, exchange).await.map_err(Refusal::of("invalid_grant"))?;
+        let mut answer = json!({ "access_token": token, "token_type": if jkt.is_some() { "DPoP" } else { "Bearer" }, "expires_in": lifetime });
+        if refreshes {
+            answer["refresh_token"] = json!(refresh);
+        }
+        Ok(Json(answer).into_response())
+    }
+
+    /// A new access token, in place of the last one, for a wallet that waits for a credential.
+    async fn refresh(&self, form: &Parameters, jkt: Option<String>) -> Answer {
+        let given = required(form, "refresh_token")?;
+        let bad = || problem("the refresh token is not known, has nothing left to get, or has expired");
+        let found = self.agent.storage().select::<SessionRecord>(&vec![("refresh", hash(given))]).await.map_err(Refusal::of("server_error"))?;
+        let record = found.into_iter().next().map(|s| s.value).ok_or_else(|| Refusal::of("invalid_grant")(bad()))?;
+        if form.contains_key("scope") {
+            return Err(Refusal::new("invalid_scope", "a refreshed token is good for what the last one was: leave out scope"));
+        }
+        let token = random();
+        let lifetime = self.inner.config.lifetime.as_secs();
+        let renew = |record: &mut SessionRecord| {
+            // A session that was withdrawn is still told about
+            let over = record.is_over() || record.lines.iter().all(|line| line.issued);
+            let Via::OpenId(openid) = &mut record.via else { return Err(bad()) };
+            if over || jkt.is_none() || openid.jkt != jkt {
+                return Err(bad());
+            }
+            if form.get("client_id").is_some_and(|id| openid.signed_in.as_ref().is_some_and(|client| client.client_id != *id)) {
+                return Err(problem("the refresh token was given to another client"));
+            }
+            openid.token = Some(hash(&token));
+            openid.token_until = record.expires_at.min(now_seconds() + lifetime);
+            Ok(openid.token_until.saturating_sub(now_seconds()))
+        };
+        let (_, expires_in) = self.inner.change(&self.agent, &record.id, renew).await.map_err(Refusal::of("invalid_grant"))?;
+        // The same refresh token again: a new one could get lost on the way, and this one is of no use to others
+        Ok(Json(json!({ "access_token": token, "token_type": "DPoP", "expires_in": expires_in, "refresh_token": given })).into_response())
     }
 
     async fn check_tx_code(&self, id: &str, openid: &OpenIdSession, given: Option<&str>) -> std::result::Result<(), Refusal> {
@@ -290,7 +334,7 @@ impl Issuer {
 
     fn server_metadata(&self) -> Result<Value> {
         let config = self.openid()?;
-        let mut grants = vec![PRE_AUTHORIZED];
+        let mut grants = vec![PRE_AUTHORIZED, "refresh_token"];
         let mut metadata = json!({
             "issuer": config.issuer(),
             "token_endpoint": config.at("token"),

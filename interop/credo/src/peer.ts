@@ -15,7 +15,7 @@
 // DCQL presentations (Present Proof 2.0), issuing and verifying automatically.
 //
 // With `--holder` it leaves credential offers to the test (/accept-offer), and takes them from OpenID4VCI links too
-// (/oid4vci/accept, /oid4vci/sign-in). /verify checks what it got, as a verifier would; /trust and /map-host say whose
+// (/oid4vci/accept, /oid4vci/sign-in, /oid4vci/collect). /verify checks what it got, as a verifier would; /trust and /map-host say whose
 // certificates it trusts, and where hosts of the test's are.
 //
 // With `--mediator` it is a mediator instead: WebSocket inbound, Coordinate Mediation 2.0 granted automatically, and
@@ -770,7 +770,33 @@ const routes: Record<string, Handler> = {
   'POST /oid4vci/accept': async (body) => {
     const api = agent.modules.openid4vc.holder
     const offer = await api.resolveCredentialOffer(String(body.offer))
-    return takeCredentials(offer, await api.requestToken({ resolvedCredentialOffer: offer, txCode: (body.txCode as string | null) ?? undefined }), String(body.binding))
+    const token = await api.requestToken({ resolvedCredentialOffer: offer, txCode: (body.txCode as string | null) ?? undefined })
+    return takeCredentials(offer, token, String(body.binding), undefined, Number(body.copies ?? 1), body.encrypted === true)
+  },
+  // Come back for what was deferred, with a new access token if there is a refresh token
+  'POST /oid4vci/collect': async (body) => {
+    const api = agent.modules.openid4vc.holder
+    const { offer, token, deferred, encrypted } = waiting.get(String(body.offer))!
+    const fresh = token.refreshToken
+      ? await api.refreshToken({ refreshToken: token.refreshToken, issuerMetadata: offer.metadata, dpop: token.dpop })
+      : token
+    const credentials = []
+    let dpop = fresh.dpop
+    const still = []
+    for (const one of deferred) {
+      const taken = await api.requestDeferredCredentials({
+        ...one,
+        issuerMetadata: offer.metadata,
+        accessToken: fresh.accessToken,
+        dpop,
+        credentialResponseEncryption: encrypted ? 'required' : undefined,
+      })
+      dpop = taken.dpop
+      still.push(...taken.deferredCredentials)
+      credentials.push(...(await acceptCredentials(offer, fresh.accessToken, taken.credentials, dpop)))
+    }
+    waiting.set(String(body.offer), { offer, token: { ...token, ...fresh } as Token, deferred: still, encrypted })
+    return { credentials, deferred: still.length, refreshed: fresh.accessToken !== token.accessToken }
   },
   // The same after signing in: where to send the user, then the URL they came back to
   'POST /oid4vci/sign-in': async (body) => {
@@ -798,7 +824,7 @@ const routes: Record<string, Handler> = {
     })
     return takeCredentials(offer, token, String(body.binding), clientId)
   },
-  // Verifier: a credential this agent keeps (`id`), or a vc+jwt. Checks its status, where Credo can
+  // Verifier: a credential this agent keeps (`id`, and which `copy` of an SD-JWT VC), or a vc+jwt. Checks its status, where Credo can
   'POST /verify': async (body) => {
     if (body.vcJwt) {
       const { isValid, error } = await agent.w3cV2Credentials.verifyCredential({ credential: String(body.vcJwt) } as never)
@@ -806,7 +832,7 @@ const routes: Record<string, Handler> = {
     }
     const record = kept.get(String(body.id))
     if (record instanceof credoCore.SdJwtVcRecord) {
-      const result = await agent.sdJwtVc.verify({ sdJwtVc: record.firstCredential.compact })
+      const result = await agent.sdJwtVc.verify({ sdJwtVc: record.credentialInstances[Number(body.copy ?? 0)].compactSdJwtVc })
       return { isValid: result.isValid, error: result.isValid ? null : String(result.error) }
     }
     if (record instanceof credoCore.MdocRecord) {
@@ -851,33 +877,45 @@ function keep(record: unknown) {
   return { id, claims: credential.prettyClaims ?? credential.issuerSignedNamespaces ?? credential.toJson?.() }
 }
 
-/** Ask for everything a token is good for, and tell the issuer that we took it. */
-async function takeCredentials(offer: Offer, token: Token, binding: string, clientId?: string) {
+type Taken = Awaited<ReturnType<Holder['requestCredentials']>>
+const waiting = new Map<string, { offer: Offer; token: Token; deferred: Taken['deferredCredentials']; encrypted: boolean }>()
+
+/** Ask for everything a token is good for, in so many copies, and tell the issuer that we took it. */
+async function takeCredentials(offer: Offer, token: Token, binding: string, clientId?: string, copies = 1, encrypted = false) {
   const api = agent.modules.openid4vc.holder
+  const each = <T>(make: () => Promise<T>) => Promise.all(Array.from({ length: copies }, make))
   const taken = await api.requestCredentials({
     resolvedCredentialOffer: offer,
     ...token,
     clientId,
+    credentialResponseEncryption: encrypted ? 'required' : undefined,
     credentialBindingResolver: async ({ credentialFormat, supportsJwk }) =>
       supportsJwk && (binding === 'jwk' || credentialFormat === 'mso_mdoc')
-        ? { method: 'jwk', keys: [await newHolderKey('P-256')] }
-        : { method: 'did', didUrls: [await newHolderDid('Ed25519')] },
+        ? { method: 'jwk', keys: await each(() => newHolderKey('P-256')) }
+        : { method: 'did', didUrls: await each(() => newHolderDid('Ed25519')) },
   })
+  const credentials = await acceptCredentials(offer, token.accessToken, taken.credentials, taken.dpop)
+  if (taken.deferredCredentials.length === 0) return { credentials }
+  const id = crypto.randomUUID()
+  waiting.set(id, { offer, token: { ...token, dpop: taken.dpop }, deferred: taken.deferredCredentials, encrypted })
+  return { credentials, waiting: id }
+}
+
+async function acceptCredentials(offer: Offer, accessToken: string, taken: Taken['credentials'], dpop: Taken['dpop']) {
   const credentials = []
-  let dpop = taken.dpop
-  for (const { record, credentialConfigurationId, notificationId } of taken.credentials) {
+  for (const { record, credentialConfigurationId, notificationId } of taken) {
     if (notificationId) {
-      await api.sendNotification({
+      await agent.modules.openid4vc.holder.sendNotification({
         metadata: offer.metadata,
         notificationId,
-        accessToken: token.accessToken,
+        accessToken,
         notificationEvent: 'credential_accepted' as never,
         dpop,
       })
     }
-    credentials.push({ kind: credentialConfigurationId, ...keep(record) })
+    credentials.push({ kind: credentialConfigurationId, copies: record.credentialInstances.length, ...keep(record) })
   }
-  return { credentials }
+  return credentials
 }
 
 const openidIssuers = new Map<string, string>()

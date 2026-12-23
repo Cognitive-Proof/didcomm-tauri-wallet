@@ -5,8 +5,8 @@
 
 use axum::http::HeaderMap;
 use hmac::{Hmac, Mac};
-use owt_agent::storage::{Entity, Stored};
-use owt_agent::{Agent, AgentError, Result};
+use owt_agent::storage::Entity;
+use owt_agent::{Agent, Result};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode};
 use owt_didcomm::jws::Jwt;
 use owt_didcomm::message::now_seconds;
@@ -17,10 +17,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
-use super::{hash, one_header, Refusal, HOLDER_ALGS};
+use super::{first_of, hash, one_header, Refusal, HOLDER_ALGS};
 use crate::credential::Holder;
 use crate::issue_credential::holder_named;
 use crate::fault;
+use crate::session::random;
 
 /// How long a nonce is good for, in seconds.
 const NONCE_LIFETIME: u64 = 300;
@@ -50,20 +51,8 @@ impl Entity for NonceKey {
 
 impl Nonces {
     pub async fn load(agent: &Agent) -> Result<Self> {
-        for _ in 0..2 {
-            if let Some(stored) = agent.storage().load::<NonceKey>("key").await? {
-                let key = b64url_decode(&stored.value.key)?.try_into().map_err(|_| fault("the key for nonces is damaged"))?;
-                return Ok(Self(key));
-            }
-            let mut key = [0u8; 32];
-            OsRng.fill_bytes(&mut key);
-            match agent.storage().commit(vec![Stored::new(NonceKey { key: b64url_encode(key) }).put()?]).await {
-                // Another process was first: take its key
-                Ok(()) | Err(AgentError::Conflict) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Err(fault("no key for nonces"))
+        let NonceKey { key } = first_of(agent, || NonceKey { key: random() }).await?;
+        Ok(Self(b64url_decode(&key)?.try_into().map_err(|_| fault("the key for nonces is damaged"))?))
     }
 
     fn mac(&self, purpose: Purpose, body: &[u8]) -> Hmac<Sha256> {
@@ -93,7 +82,7 @@ impl Nonces {
 }
 
 /// A JWK's thumbprint (RFC 7638): of the members that make the key.
-fn thumbprint(key: &PublicKey) -> String {
+pub(super) fn thumbprint(key: &PublicKey) -> String {
     b64url_encode(Sha256::digest(jcs(&key.to_jwk())))
 }
 

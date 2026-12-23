@@ -38,6 +38,10 @@ struct World {
 impl World {
     /// An issuer whose lists and certificates Credo knows.
     async fn new(credo: &Credo) -> Self {
+        Self::with(credo, |_| {}).await
+    }
+
+    async fn with(credo: &Credo, change: impl FnOnce(&mut OpenIdConfig)) -> Self {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
         let hosts = Hosts::parse(&format!("status.example={url}")).unwrap();
@@ -68,6 +72,8 @@ impl World {
         let mut openid = OpenIdConfig::new(&format!("{url}/issuer")).unwrap();
         openid.login_url = Some(format!("{url}/login").parse().unwrap());
         openid.clients = vec![Client { id: "credo".into(), redirect_uris: vec!["http://127.0.0.1/back".into()] }];
+        openid.batch_size = 4;
+        change(&mut openid);
         let mut config = IssuerConfig::new(keys, kinds);
         config.lists = Some(ListConfig::new("https://status.example/lists"));
         config.openid = Some(openid);
@@ -160,6 +166,56 @@ async fn credo_takes_credentials_over_openid4vci() {
         assert_eq!(taken.len(), kinds.len());
         for (kind, issuance) in session.kinds.iter().zip(&session.issuances) {
             let credential = taken.iter().find(|c| c["kind"] == json!(kind)).unwrap();
+            good_until_revoked(&credo, &world, kind, &credential["id"], issuance).await;
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credo_takes_several_copies_at_once() {
+    let Some(credo) = Credo::start_holder().await else { return };
+    let world = World::new(&credo).await;
+    for binding in ["did", "jwk"] {
+        let offer = world.issuer.offer_by_openid(vec![order("es256"), order("mdl")], OpenIdOptions::default()).await.unwrap();
+        let taken = credo.call("POST", "/oid4vci/accept", json!({ "offer": offer.link, "binding": binding, "copies": 4 })).await;
+        let taken = taken["credentials"].as_array().unwrap();
+        assert!(taken.len() == 2 && taken.iter().all(|c| c["copies"] == 4), "{taken:?}");
+        let session = world.accepted(&offer.session.id).await;
+        assert_eq!(session.issuances.len(), 8);
+        assert_eq!(verify(&credo, &taken[1]["id"]).await["isValid"], true);
+        // One of them revoked is that one alone
+        world.issuer.set_status(&session.issuances[2], State::Revoked).await.unwrap();
+        for copy in 0..4 {
+            let result = credo.call("POST", "/verify", json!({ "id": taken[0]["id"], "copy": copy })).await;
+            assert_eq!(result["isValid"], copy != 2, "{binding} {copy}: {result}");
+        }
+    }
+}
+
+/// Credo comes back for what was deferred, with a refreshed token; everything encrypted, because Credo wants it so or we do.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn credo_comes_back_for_deferred_credentials_and_takes_them_encrypted() {
+    let Some(credo) = Credo::start_holder().await else { return };
+    for (wanted, required) in [(false, false), (true, false), (false, true)] {
+        let world = World::with(&credo, |openid| openid.require_encryption = required).await;
+        let orders = vec![Order::later("eddsa"), order("mdl"), Order::later("ld")];
+        let offer = world.issuer.offer_by_openid(orders, OpenIdOptions::default()).await.unwrap();
+        let taken = credo.call("POST", "/oid4vci/accept", json!({ "offer": offer.link, "binding": "did", "encrypted": wanted })).await;
+        assert_eq!(taken["credentials"].as_array().unwrap().len(), 1, "{taken}");
+        assert_eq!(world.issuer.session(&offer.session.id).await.unwrap().state, SessionState::Deferred);
+
+        let collect = || credo.call("POST", "/oid4vci/collect", json!({ "offer": taken["waiting"] }));
+        world.issuer.provide(&offer.session.id, "eddsa", order("eddsa").claims.unwrap()).await.unwrap();
+        let first = collect().await;
+        assert_eq!((first["deferred"].as_u64(), first["refreshed"].as_bool()), (Some(1), Some(true)), "{first}");
+        world.issuer.provide(&offer.session.id, "ld", order("ld").claims.unwrap()).await.unwrap();
+        let second = collect().await;
+        assert_eq!(second["deferred"], 0, "{second}");
+
+        let session = world.accepted(&offer.session.id).await;
+        let all = [&first["credentials"][0], &taken["credentials"][0], &second["credentials"][0]];
+        for ((kind, issuance), credential) in session.kinds.iter().zip(&session.issuances).zip(all) {
+            assert_eq!(credential["kind"], json!(kind));
             good_until_revoked(&credo, &world, kind, &credential["id"], issuance).await;
         }
     }
