@@ -217,7 +217,7 @@ cargo test -p owt-agent --test trqp_interop
 ## Run
 
 ```bash
-cargo test                                   # unit tests (incl. RFC 7518 vectors) + Credo interop
+cargo test                                   # unit tests, saved wallets (incl. RFC 7518 vectors) + Credo interop
 (cd interop/credo && npm install)            # once, for the interop tests (Node 22+)
 (cd interop/trqp && npm install)             # once, for the trust registry tests
 OWT_REQUIRE_INTEROP=1 cargo test             # fail instead of skip when Credo or the registry isn't installed
@@ -392,7 +392,8 @@ the Credo peer isn't installed.
   use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
-- **DID methods**: did:peer:2/4 and did:key only, no did:web or did:webvh.
+- **DID methods**: did:peer:2/4 and did:key; did:web only for the issuers of `ecdsa-sd-2023` credentials and for trust
+  registries' authorities. No did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - Mobile builds (Tauri iOS/Android) of the app.
 

@@ -12,7 +12,6 @@ use owt_didcomm::message::now_seconds;
 use owt_vc::trqp::{self, IssuerQuestion};
 pub use owt_vc::trqp::{Answer, Query, QueryKind};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
 
 use crate::agent::{Agent, AgentEvent};
 use crate::credentials::{problem, CredentialSummary};
@@ -84,7 +83,7 @@ impl Agent {
     pub async fn add_trust_framework(&self, authority_id: &str, endpoint: Option<&str>, label: Option<&str>) -> Result<TrustFramework> {
         let authority_id = authority_id.trim();
         Query::new("x:x", authority_id, "x", "x").validate(QueryKind::Authorization).map_err(|e| problem(e.to_string()))?;
-        let document = if authority_id.starts_with("did:web:") { Some(self.did_web_document(authority_id).await.map_err(|e| e.to_string())) } else { None };
+        let document = if authority_id.starts_with("did:web:") { Some(self.inner.web.users_did_web_document(authority_id).await.map_err(|e| e.to_string())) } else { None };
         let endpoint = match endpoint.map(str::trim).filter(|e| !e.is_empty()) {
             Some(e) => e.trim_end_matches('/').to_string(),
             None => {
@@ -131,7 +130,7 @@ impl Agent {
             None => match self.trust_frameworks().into_iter().find(|f| f.authority_id == query.authority_id) {
                 Some(f) => f.endpoint,
                 None if query.authority_id.starts_with("did:web:") => {
-                    let doc = self.did_web_document(&query.authority_id).await?;
+                    let doc = self.inner.web.users_did_web_document(&query.authority_id).await?;
                     let found = trqp::registry_endpoints(&query.authority_id, &doc).map_err(|e| problem(e.to_string()))?;
                     found.into_iter().next().ok_or_else(|| problem(format!("{}'s DID document names no trust registry", query.authority_id)))?
                 }
@@ -165,24 +164,6 @@ impl Agent {
             return Err((Some(status), format!("the trust registry refused the query: {}", trqp::problem_text(status, &body))));
         }
         trqp::parse_answer(kind, query, &body).map_err(|e| (Some(status), e.to_string()))
-    }
-
-    /// A did:web document, over https (http for a loopback host).
-    async fn did_web_document(&self, did: &str) -> Result<Value> {
-        let mut url = trqp::did_web_document_url(did).map_err(|e| problem(e.to_string()))?;
-        let host = url.trim_start_matches("https://").split(['/', ':']).next().unwrap_or_default().to_string();
-        if matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
-            url = url.replacen("https://", "http://", 1);
-        }
-        let response = self.inner.http.get(&url).send().await.map_err(|e| problem(format!("{did}'s DID document could not be fetched from {url}: {e}")))?;
-        if !response.status().is_success() {
-            return Err(problem(format!("{did}'s DID document could not be fetched from {url}: HTTP {}", response.status())));
-        }
-        let bytes = response.bytes().await.map_err(|e| problem(e.to_string()))?;
-        if bytes.len() > MAX_ANSWER_BYTES {
-            return Err(problem(format!("{did}'s DID document is too large")));
-        }
-        serde_json::from_slice(&bytes).map_err(|_| problem(format!("{did}'s DID document is not JSON")))
     }
 
     /// What registries say about the issuer of a question; `None` when no registry has a say (the credential names

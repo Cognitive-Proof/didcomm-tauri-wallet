@@ -56,6 +56,15 @@ impl Hosts {
         }
         Ok(url)
     }
+
+    /// As [`Self::locate`], for a URL from the user: one on this machine that isn't mapped is fetched over http.
+    fn locate_users(&self, url: Url) -> Result<Url> {
+        if matches!(url.host_str(), Some("localhost" | "127.0.0.1")) && !self.0.contains_key(&authority(&url)) {
+            let http = url.as_str().replacen("https://", "http://", 1);
+            return Url::parse(&http).map_err(|_| problem(format!("{http} is not a URL")));
+        }
+        self.locate(url.as_str())
+    }
 }
 
 /// `host`, or `host:port` when the port isn't the scheme's own.
@@ -97,7 +106,11 @@ impl Web {
     }
 
     pub async fn get(&self, url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
-        let mut response = self.client.get(self.hosts.locate(url)?).header(reqwest::header::ACCEPT, accept).send().await?;
+        self.fetch(self.hosts.locate(url)?, accept, max_bytes).await
+    }
+
+    async fn fetch(&self, url: Url, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let mut response = self.client.get(url.clone()).header(reqwest::header::ACCEPT, accept).send().await?;
         if !response.status().is_success() {
             return Err(problem(format!("{url} answered {}", response.status())));
         }
@@ -113,13 +126,23 @@ impl Web {
 
     /// The DID document of a did:web.
     pub async fn did_web(&self, did: &str) -> Result<DidDoc> {
-        let url = did_web_url(did)?;
-        let body = self.get(url.as_str(), "application/did+json, application/did+ld+json, application/json", MAX_DID_DOCUMENT_BYTES).await?;
+        let document = self.did_web_document(self.hosts.locate(did_web_url(did)?.as_str())?, did).await?;
+        DidDoc::from_json(did, &document).map_err(AgentError::from)
+    }
+
+    /// The DID document of a did:web that the user named, as JSON. On this machine it may be served over plain http, for
+    /// local registries; a DID that a peer names never is, unless [`Hosts`] maps it.
+    pub async fn users_did_web_document(&self, did: &str) -> Result<Value> {
+        self.did_web_document(self.hosts.locate_users(did_web_url(did)?)?, did).await
+    }
+
+    async fn did_web_document(&self, url: Url, did: &str) -> Result<Value> {
+        let body = self.fetch(url.clone(), "application/did+json, application/did+ld+json, application/json", MAX_DID_DOCUMENT_BYTES).await?;
         let document: Value = serde_json::from_slice(&body).map_err(|_| problem(format!("{url} is not JSON")))?;
         if document.get("id").and_then(Value::as_str) != Some(did) {
             return Err(problem(format!("the DID document at {url} is not that of {did}")));
         }
-        DidDoc::from_json(did, &document).map_err(AgentError::from)
+        Ok(document)
     }
 }
 
@@ -134,6 +157,12 @@ mod tests {
         assert_eq!(hosts.locate("https://localhost:4102/x").unwrap().as_str(), "http://127.0.0.1:4102/x");
         assert_eq!(hosts.locate("https://b.example/x").unwrap().as_str(), "https://b.example/x");
         assert!(hosts.locate("http://b.example/x").is_err());
+        // Plain http on this machine is for what the user names
+        let users = |did: &str| hosts.locate_users(did_web_url(did).unwrap()).unwrap().to_string();
+        assert_eq!(hosts.locate("https://localhost:4005/x").unwrap().as_str(), "https://localhost:4005/x");
+        assert_eq!(users("did:web:localhost%3A4005"), "http://localhost:4005/.well-known/did.json");
+        assert_eq!(users("did:web:localhost%3A4102"), "http://127.0.0.1:4102/.well-known/did.json");
+        assert_eq!(users("did:web:b.example"), "https://b.example/.well-known/did.json");
         for bad in ["a.example=https://b.example", "a.example=http://b.example", "a.example"] {
             assert!(Hosts::parse(bad).is_err(), "{bad}");
         }

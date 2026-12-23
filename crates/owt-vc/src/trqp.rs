@@ -182,23 +182,6 @@ pub fn problem_text(status: u16, body: &[u8]) -> String {
 
 // ---- discovery
 
-/// Where a did:web document is: `did:web:host[%3Aport][:path…]` → `https://host[:port]/path…/did.json`, or
-/// `/.well-known/did.json` without a path.
-pub fn did_web_document_url(did: &str) -> Result<String> {
-    let rest = did.strip_prefix("did:web:").ok_or_else(|| invalid(format!("{did} is not a did:web")))?;
-    let rest = rest.split(['#', '?']).next().unwrap_or_default();
-    let mut parts = rest.split(':');
-    let host = parts.next().unwrap_or_default().replace("%3A", ":").replace("%3a", ":");
-    if host.is_empty() || host.contains(['/', '@']) {
-        return Err(invalid(format!("{did} has no host")));
-    }
-    let path: Vec<String> = parts.map(|p| p.replace("%2F", "/")).collect();
-    if path.iter().any(|p| p.is_empty() || p == ".." || p == ".") {
-        return Err(invalid(format!("{did} has an invalid path")));
-    }
-    Ok(if path.is_empty() { format!("https://{host}/.well-known/did.json") } else { format!("https://{host}/{}/did.json", path.join("/")) })
-}
-
 fn service_endpoints(doc: &Value, types: &[&str]) -> Vec<String> {
     let has_type = |s: &Value| match &s["type"] {
         Value::String(t) => types.contains(&t.as_str()),
@@ -318,10 +301,6 @@ mod tests {
 
     #[test]
     fn discovery() {
-        assert_eq!(did_web_document_url("did:web:localhost%3A4005").unwrap(), "https://localhost:4005/.well-known/did.json");
-        assert_eq!(did_web_document_url("did:web:example.com:guild:registry").unwrap(), "https://example.com/guild/registry/did.json");
-        assert!(did_web_document_url("did:web:example.com:..:x").is_err());
-        assert!(did_web_document_url("did:key:z6Mk").is_err());
         let doc = json!({
             "id": "did:web:localhost%3A4005",
             "service": [
