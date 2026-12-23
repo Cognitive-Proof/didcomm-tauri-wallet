@@ -71,7 +71,7 @@ impl Servers {
         let code = loop {
             let outbox: Vec<Value> = self.get(format!("{}/api/outbox", self.ca)).await.as_array().cloned().unwrap();
             let code = outbox.iter().filter(|m| m["to"] == email.as_str()).find_map(|m| {
-                m["body"].as_str()?.split(|c: char| !c.is_ascii_digit()).find(|r| r.len() == 6).map(str::to_string)
+                m["body"].as_str()?.replace(&email, "").split(|c: char| !c.is_ascii_digit()).find(|r| r.len() == 6).map(str::to_string)
             });
             if let Some(code) = code {
                 break code;

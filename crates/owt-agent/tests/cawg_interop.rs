@@ -47,7 +47,7 @@ async fn code_for(ca: &str, email: &str, not: Option<&str>) -> String {
         let outbox: Vec<Value> = reqwest::get(format!("{ca}/api/outbox")).await.unwrap().json().await.unwrap();
         let code = outbox.iter().filter(|m| m["to"] == email).find_map(|m| {
             let body = m["body"].as_str()?;
-            let digits: String = body.split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6)?.to_string();
+            let digits: String = body.replace(email, "").split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6)?.to_string();
             Some(digits)
         });
         if let Some(code) = code.filter(|c| Some(c.as_str()) != not) {

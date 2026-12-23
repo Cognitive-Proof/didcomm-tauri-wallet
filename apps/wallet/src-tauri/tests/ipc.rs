@@ -436,7 +436,7 @@ fn signing_certificate_from_a_cawg_ca() {
         let code = poll("the emailed code", || {
             let outbox: Vec<Value> = http.get(format!("{ca}/api/outbox")).send().unwrap().json().unwrap();
             outbox.iter().filter(|m| m["to"] == email.as_str()).find_map(|m| {
-                m["body"].as_str()?.split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6).map(str::to_string)
+                m["body"].as_str()?.replace(&email, "").split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6).map(str::to_string)
             })
         });
         ok(&w, "submit_enrollment_code", json!({ "id": id, "code": code }));
