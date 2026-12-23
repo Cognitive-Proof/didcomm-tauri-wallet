@@ -15,6 +15,9 @@
 //! `OWT_SIGNOFF_ASSET` names the JPEG to sign (default: did-com-o-tron's fixtures/sample.jpg beside this checkout).
 //! Without the two URLs the tests skip.
 
+#[path = "common/saved.rs"]
+mod saved;
+
 use std::time::Duration;
 
 use owt_agent::oid4vp::TrustUse;
@@ -237,6 +240,7 @@ async fn delegation_notices_and_revocation() {
         .send().await.unwrap();
     assert!(!response.status().is_success());
     assert!(agent.revoke_grant(&grant.id, None).await.is_err(), "already revoked");
+    saved::save("cawg", &agent);
 }
 
 #[tokio::test]

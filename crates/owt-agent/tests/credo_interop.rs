@@ -5,6 +5,8 @@
 //! unless OWT_REQUIRE_INTEROP=1 makes that a failure.
 
 mod common;
+#[path = "common/saved.rs"]
+mod saved;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -235,6 +237,7 @@ async fn credo_accepts_rust_invitation() {
     assert_eq!(message.content, "thanks, rust");
     // The invitation was single use
     assert!(agent.invitations()[0].used);
+    saved::save("inviter", &agent);
     credo.assert_no_failures().await;
 }
 
@@ -375,6 +378,7 @@ async fn mediated_wallet_picks_up_messages() {
     let received = credo.wait_for_received(|r| r["kind"] == "basic-message").await;
     assert_eq!(received["content"], "straight to credo");
 
+    saved::save("mediated", &agent);
     // Nothing left at the mediator
     assert_eq!(agent.pickup().await.unwrap(), 0);
     credo.assert_no_failures().await;
@@ -842,6 +846,8 @@ async fn trust_registry_checks_issuers_of_held_credentials() {
     assert_eq!(agent.check_credential_issuers().await.unwrap(), 1);
     let by_id = |id: &str| agent.credentials().into_iter().find(|c| c.id == id).unwrap().issuer_trust;
     assert_eq!(by_id(&current.id).unwrap().state, IssuerTrustState::Authorized);
+
+    saved::save("credo-didcomm", &agent);
 
     // A registry that can't be reached
     agent.add_trust_framework("urn:example:gone", Some("http://127.0.0.1:1"), None).await.unwrap();
@@ -1845,4 +1851,5 @@ async fn mdoc_openid() {
     let session = openid_session(&credo, created["sessionId"].as_str().unwrap(), &["ResponseVerified","Error"]).await;
     assert_eq!(session["state"], "ResponseVerified", "{session}");
     assert_eq!(session["dcql"]["presentations"]["pid"][0]["claims"], json!({(pid):{(pid):{"age_over_18":true}}}));
+    saved::save("credo-openid-mdoc", &agent);
 }

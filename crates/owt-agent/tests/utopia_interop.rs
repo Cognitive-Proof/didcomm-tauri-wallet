@@ -9,6 +9,9 @@
 //! Without them the tests are skipped, unless OWT_REQUIRE_UTOPIA=1 makes that a failure. The mediated tests also use the
 //! Credo mediator of `interop/credo`; OWT_UTOPIA_MEDIATOR (a mediator's invitation) runs one through that mediator too.
 
+#[path = "common/saved.rs"]
+mod saved;
+
 use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -230,6 +233,7 @@ async fn takes_a_card_and_shows_what_is_asked() {
     let Some(service) = Service::start().await else { return };
     let agent = service.wallet().await;
     card_and_login(&service, &agent).await;
+    saved::save("utopia", &agent);
 }
 
 /// As the hospital does it: the card is asked for, then a result is given to its holder on the same connection. Then
