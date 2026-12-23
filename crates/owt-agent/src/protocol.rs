@@ -8,9 +8,9 @@ use owt_didcomm::Message;
 use serde_json::{json, Value};
 
 use crate::agent::{Agent, AgentEvent};
-use crate::error::Result;
+use crate::error::{AgentError, Result};
 use crate::protocols::{self, *};
-use crate::store::BasicMessageRecord;
+use crate::records::BasicMessageRecord;
 
 /// A message on a connection: its sender is authenticated, and is the connection's peer.
 #[derive(Clone, Debug)]
@@ -117,12 +117,12 @@ impl Protocol for BasicMessages {
             created_time: message.created_time,
             thid: message.thid.clone(),
         };
-        {
-            let mut store = agent.store();
-            store.data.basic_messages.push(record.clone());
-            store.save()?;
+        match agent.storage().insert(record.clone()).await {
+            Ok(()) => agent.emit(AgentEvent::BasicMessageReceived { message: record }),
+            // Delivered again
+            Err(AgentError::Conflict) => tracing::debug!(id = record.id, "we have this message"),
+            Err(error) => return Err(error),
         }
-        agent.emit(AgentEvent::BasicMessageReceived { message: record });
         Ok(Outcome::Done)
     }
 }

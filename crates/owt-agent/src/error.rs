@@ -15,6 +15,9 @@ pub enum AgentError {
     Send(String),
     #[error("storage: {0}")]
     Storage(String),
+    /// A record changed between reading and writing it: read it again.
+    #[error("storage: changed meanwhile")]
+    Conflict,
     /// The wallet file can't be opened: wrong passphrase, no key in the keychain, or the keychain refused.
     #[error("cannot unlock the wallet: {0}")]
     Unlock(String),
@@ -25,6 +28,10 @@ pub enum AgentError {
 }
 
 pub type Result<T, E = AgentError> = std::result::Result<T, E>;
+
+pub fn problem(message: impl Into<String>) -> AgentError {
+    AgentError::Protocol(message.into())
+}
 
 /// Tauri commands return errors that serialize: as their message.
 impl serde::Serialize for AgentError {

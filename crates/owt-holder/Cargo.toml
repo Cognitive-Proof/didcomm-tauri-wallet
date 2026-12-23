@@ -1,0 +1,46 @@
+[package]
+name = "owt-holder"
+description = "A wallet agent over owt-agent: credentials, mediation, CAWG, and the encrypted wallet file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "owt"
+path = "src/bin/owt.rs"
+
+[dependencies]
+owt-agent.workspace = true
+owt-didcomm.workspace = true
+owt-vc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_json_canonicalizer.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+url.workspace = true
+tokio.workspace = true
+axum.workspace = true
+reqwest.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+sha2.workspace = true
+chacha20poly1305.workspace = true
+rand_core.workspace = true
+zeroize.workspace = true
+argon2.workspace = true
+keyring.workspace = true
+rpassword.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+[target.'cfg(target_os = "ios")'.dependencies]
+keyring = { workspace = true, features = ["apple-native"] }
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { workspace = true, features = ["windows-native"] }
+[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
+keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust"] }

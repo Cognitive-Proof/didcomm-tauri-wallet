@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "apps/wallet/src-tauri"]
+members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "crates/owt-holder", "apps/wallet/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,6 +12,7 @@ rust-version = "1.89"
 owt-didcomm = { path = "crates/owt-didcomm" }
 owt-vc = { path = "crates/owt-vc" }
 owt-agent = { path = "crates/owt-agent" }
+owt-holder = { path = "crates/owt-holder" }
 serde_json_canonicalizer = "0.3"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }

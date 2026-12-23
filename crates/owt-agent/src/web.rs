@@ -1,4 +1,4 @@
-//! Fetching what an issuer publishes on its own host: did:web documents, and the status lists of [`crate::sdvc`]. Over
+//! Fetching what an issuer publishes on its own host: did:web documents, and status lists. Over
 //! https, without redirects (the host is what vouches for the document), and with a limit on size.
 
 use std::collections::BTreeMap;
@@ -8,8 +8,7 @@ use owt_didcomm::did::DidDoc;
 use serde_json::Value;
 use url::Url;
 
-use crate::credentials::problem;
-use crate::error::{AgentError, Result};
+use crate::error::{problem, AgentError, Result};
 
 const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
 
@@ -43,7 +42,7 @@ impl Hosts {
     }
 
     /// Where an https URL is fetched from.
-    pub(crate) fn locate(&self, url: &str) -> Result<Url> {
+    pub fn locate(&self, url: &str) -> Result<Url> {
         let mut url = Url::parse(url).map_err(|_| problem(format!("{url} is not a URL")))?;
         if url.scheme() != "https" {
             return Err(problem(format!("{url} is not an https URL")));
@@ -68,13 +67,13 @@ impl Hosts {
 }
 
 /// `host`, or `host:port` when the port isn't the scheme's own.
-pub(crate) fn authority(url: &Url) -> String {
+pub fn authority(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     url.port().map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
 }
 
 /// The host (and port) of a did:web.
-pub(crate) fn did_web_host(did: &str) -> Result<String> {
+pub fn did_web_host(did: &str) -> Result<String> {
     Ok(authority(&did_web_url(did)?))
 }
 
@@ -94,7 +93,7 @@ fn did_web_url(did: &str) -> Result<Url> {
 }
 
 /// The client for issuers' own documents.
-pub(crate) struct Web {
+pub struct Web {
     client: reqwest::Client,
     pub hosts: Hosts,
 }

@@ -8,9 +8,9 @@
 use std::sync::Mutex;
 use std::time::Duration;
 
-use owt_agent::oid4vci::{self, LoopbackRedirect};
-use owt_agent::protocols::{GOAL_CODE_ISSUE, GOAL_CODE_REQUEST_PROOF};
-use owt_agent::{oid4vp, Agent, OutOfBandInvitation};
+use owt_holder::oid4vci::{self, LoopbackRedirect};
+use owt_holder::protocols::{GOAL_CODE_ISSUE, GOAL_CODE_REQUEST_PROOF};
+use owt_holder::{oid4vp, Agent, OutOfBandInvitation};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tauri::ipc::{InvokeBody, Request};
@@ -58,7 +58,7 @@ pub enum Opened {
     Signoff { signoff: Value },
     /// A service's invitation to receive a credential, or to show one: the wallet connected, and the offer or request
     /// follows as an event.
-    Connected { connection: owt_agent::Connection },
+    Connected { connection: owt_holder::Connection },
 }
 
 /// Open any link the wallet takes: a credential offer, a presentation request, or a sign-in answer.
@@ -78,11 +78,11 @@ async fn open(agent: &Agent, link: &str) -> CmdResult<Opened> {
     } else if oid4vci::is_offer_link(link) {
         let offer = agent.receive_openid_offer(link).await.map_err(err)?;
         Ok(Opened::Offer { offer: offer.public() })
-    } else if let Some(invitation) = OutOfBandInvitation::parse(link).ok().filter(|i| i.goal_code.as_deref() == Some(owt_agent::cawg::GOAL_CODE)) {
+    } else if let Some(invitation) = OutOfBandInvitation::parse(link).ok().filter(|i| i.goal_code.as_deref() == Some(owt_holder::cawg::GOAL_CODE)) {
         Ok(Opened::Enrollment { invitation: link.to_string(), ca: invitation.goal })
     } else if OutOfBandInvitation::parse(link)
         .ok()
-        .is_some_and(|i| matches!(i.goal_code.as_deref(), Some(owt_agent::signoff::GOAL_SIGNOFF | owt_agent::signoff::GOAL_DELEGATE)))
+        .is_some_and(|i| matches!(i.goal_code.as_deref(), Some(owt_holder::signoff::GOAL_SIGNOFF | owt_holder::signoff::GOAL_DELEGATE)))
     {
         let signoff = agent.accept_signoff_invitation(link).await.map_err(err)?;
         Ok(Opened::Signoff { signoff: signoff.public() })

@@ -1,37 +1,35 @@
-//! The wallet agent: DIDs, connections over out-of-band 2.0, and message handling.
+//! The agent: DIDs, connections over out-of-band 2.0, and message handling.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
-use owt_didcomm::did::peer::{create_peer4, peer4_input_doc, peer4_short_form};
+use owt_didcomm::did::peer::{create_peer4, is_peer4_long_form, peer4_input_doc, peer4_short_form};
 use owt_didcomm::did::{did_of, same_did, DidDoc, DidResolver};
 use owt_didcomm::encoding::{b64url_decode, b64url_encode};
 use owt_didcomm::envelope::{pack_authcrypt, unpack, wrap_in_forwards};
 use owt_didcomm::message::{now_seconds, PLAINTEXT_MEDIA_TYPE};
-use owt_didcomm::{Ed25519KeyPair, Message, X25519KeyPair, DIDCOMM_ENCRYPTED_MEDIA_TYPE};
+use owt_didcomm::{Ed25519KeyPair, Message, Unpacked, X25519KeyPair, DIDCOMM_ENCRYPTED_MEDIA_TYPE};
 use serde::Serialize;
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::error::{AgentError, Result};
+use crate::hooks::{Hooks, NoHooks, SocketUse};
 use crate::protocol::{is_of, Inbound, Outcome, Protocol};
 use crate::protocols::{self, *};
-use crate::store::{BasicMessageRecord, Connection, ConnectionRole, ConnectionState, Invitation, OwnDid, Store};
+use crate::records::{canonical_did, BasicMessageRecord, Connection, ConnectionRole, ConnectionState, Invitation, OwnDid, PeerDid};
+use crate::storage::{MemoryStorage, Storage, Stored, MAX_ATTEMPTS};
 use crate::transport::{is_http, is_websocket, WsPool};
-use crate::vault::{SlotKind, Unlock};
 
 /// How long to wait for the reply to a request (mediation, pickup).
 pub const REPLY_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct AgentConfig {
-    /// Where to keep the wallet, encrypted. None keeps it in memory.
-    pub data_file: Option<PathBuf>,
-    /// How to open (or create) the wallet file. None: the OS keychain.
-    pub unlock: Option<Unlock>,
+    pub storage: Arc<dyn Storage>,
+    pub hooks: Arc<dyn Hooks>,
     /// The URL peers send messages to. None: set by `start_http_inbound`, or no endpoint (messages to us then
     /// need a mediator or return routing).
     pub endpoint: Option<String>,
@@ -43,7 +41,13 @@ pub struct AgentConfig {
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default() }
+        Self {
+            storage: Arc::new(MemoryStorage::default()),
+            hooks: Arc::new(NoHooks),
+            endpoint: None,
+            invitation_base_url: "https://owt.invalid/".into(),
+            hosts: Default::default(),
+        }
     }
 }
 
@@ -58,58 +62,28 @@ pub enum AgentEvent {
     TrustPingResponseReceived { connection_id: String, thid: String },
     FeaturesDisclosed { connection_id: String, disclosures: Value },
     ProblemReport { connection_id: Option<String>, body: Value },
-    MediationGranted { routing_did: String },
     /// We moved a connection to a new DID of ours (`from_prior`).
     DidRotated { connection_id: String, from: String, to: String },
     ConnectionDeleted { connection_id: String },
-    /// A credential offer waits for `accept_credential_offer` or `decline_credential_offer`.
-    CredentialOffered { exchange: crate::store::CredentialExchange },
-    CredentialExchangeUpdated { exchange: crate::store::CredentialExchange },
-    CredentialReceived { credential: crate::credentials::CredentialSummary },
-    /// A held credential's status changed (it was revoked, suspended, or valid again).
-    CredentialStatusChanged { credential: crate::credentials::CredentialSummary },
-    /// What trust registries say about a held credential's issuer changed (see [`crate::trqp`]).
-    CredentialIssuerChecked { credential: crate::credentials::CredentialSummary },
-    /// An OpenID4VCI offer came in or changed (as [`crate::oid4vci::OpenIdOffer::public`] shows it).
-    OpenIdOfferUpdated { offer: Value },
-    /// An OpenID4VP request came in or changed (as [`crate::oid4vp::OpenIdRequest::public`] shows it).
-    OpenIdRequestUpdated { request: Value, can_answer: bool },
-    /// A proof request waits for `accept_proof_request` or `decline_proof_request`; `can_answer` says whether the
-    /// wallet holds what it asks for.
-    ProofRequested { exchange: crate::store::ProofExchange, can_answer: bool },
-    ProofExchangeUpdated { exchange: crate::store::ProofExchange },
-    /// A CAWG certificate enrollment changed (as [`crate::cawg::Enrollment::public`] shows it).
-    EnrollmentUpdated { enrollment: Value },
-    /// A CAWG sign-off changed (as [`crate::signoff::Signoff::public`] shows it): a request to approve, or progress.
-    SignoffUpdated { signoff: Value },
-    /// A delegation we granted changed: a notice of an asset signed under it, or a revocation.
-    GrantUpdated { grant: Value },
-    /// Messages a mediator delivered (picked up or live).
-    MessagesDelivered { count: usize },
     TransportClosed { uri: String },
     Unhandled { connection_id: Option<String>, message: Value },
     Error { error: String },
 }
 
 pub(crate) struct Inner {
-    store: Mutex<Store>,
+    storage: Arc<dyn Storage>,
+    pub(crate) hooks: Arc<dyn Hooks>,
     endpoint: RwLock<Option<String>>,
     invitation_base_url: String,
-    pub(crate) http: reqwest::Client,
-    /// For what an issuer publishes on its own host.
-    pub(crate) web: crate::web::Web,
+    http: reqwest::Client,
+    /// For what others publish on their own hosts.
+    web: crate::web::Web,
     pub(crate) ws: WsPool,
     events: broadcast::Sender<AgentEvent>,
     /// Who handles received messages, in order.
     protocols: RwLock<Vec<Arc<dyn Protocol>>>,
     /// Requests waiting for their reply, by thread id.
     pending: Mutex<HashMap<String, oneshot::Sender<Message>>>,
-    /// Whether a task is reopening live delivery.
-    pub(crate) reconnecting: std::sync::atomic::AtomicBool,
-    /// Credential status lists fetched lately.
-    pub(crate) status_lists: crate::status::StatusListCache,
-    /// Connections whose messages go only over the peer's WebSocket, which must stay open (CAWG enrollments).
-    pub(crate) websocket_only: Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Clone)]
@@ -195,50 +169,24 @@ fn route_to(doc: &DidDoc, resolver: &dyn DidResolver, websocket_only: bool) -> R
 }
 
 impl Agent {
-    pub fn open(config: AgentConfig) -> Result<Self> {
-        let store = match &config.data_file {
-            Some(path) => Store::open(path, &config.unlock.clone().unwrap_or_else(Unlock::os_keychain))?,
-            None => Store::in_memory(),
-        };
+    /// An agent that speaks the core protocols; [`Self::register`] adds others.
+    pub fn new(config: AgentConfig) -> Result<Self> {
         let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
         let (events, _) = broadcast::channel(256);
         Ok(Self {
             inner: Arc::new(Inner {
-                store: Mutex::new(store),
+                storage: config.storage,
+                hooks: config.hooks,
                 endpoint: RwLock::new(config.endpoint),
                 invitation_base_url: config.invitation_base_url,
                 http,
                 web: crate::web::Web::new(config.hosts)?,
                 ws: WsPool::default(),
                 events,
-                protocols: RwLock::new(crate::protocol::core().into_iter().chain(crate::wallet::protocols()).collect()),
+                protocols: RwLock::new(crate::protocol::core()),
                 pending: Mutex::new(HashMap::new()),
-                reconnecting: Default::default(),
-                status_lists: Default::default(),
-                websocket_only: Default::default(),
             }),
         })
-    }
-
-    /// The ways the wallet file opens: the keychain, a passphrase, or both (none for a wallet in memory).
-    pub fn unlock_methods(&self) -> Vec<SlotKind> {
-        self.inner.store.lock().unwrap().unlock_methods()
-    }
-
-    /// Lets `unlock` open the wallet too. With a passphrase this sets or changes it; with a key store (the OS
-    /// keychain) it puts the wallet key there.
-    pub fn add_unlock(&self, unlock: &Unlock) -> Result<()> {
-        self.inner.store.lock().unwrap().add_unlock(unlock)
-    }
-
-    /// Stops `kind` from opening the wallet: the other way must remain.
-    pub fn remove_unlock(&self, kind: SlotKind) -> Result<()> {
-        self.inner.store.lock().unwrap().remove_unlock(kind)
-    }
-
-    /// Whether opening found a plaintext wallet from an earlier version and encrypted it.
-    pub fn migrated_from_plaintext(&self) -> bool {
-        self.inner.store.lock().unwrap().migrated_from_plaintext()
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<AgentEvent> {
@@ -249,13 +197,23 @@ impl Agent {
         self.inner.endpoint.read().unwrap().clone()
     }
 
-    pub(crate) fn emit(&self, event: AgentEvent) {
-        tracing::debug!(?event, "agent event");
-        let _ = self.inner.events.send(event);
+    pub fn storage(&self) -> &dyn Storage {
+        &*self.inner.storage
     }
 
-    pub(crate) fn store(&self) -> MutexGuard<'_, Store> {
-        self.inner.store.lock().expect("store lock poisoned")
+    /// The HTTP client messages go out on.
+    pub fn http(&self) -> &reqwest::Client {
+        &self.inner.http
+    }
+
+    pub fn web(&self) -> &crate::web::Web {
+        &self.inner.web
+    }
+
+    pub fn emit(&self, event: AgentEvent) {
+        tracing::debug!(?event, "agent event");
+        self.inner.hooks.event(&event);
+        let _ = self.inner.events.send(event);
     }
 
     /// Listen for DIDComm messages over HTTP on `bind`. Sets our endpoint to it when none was configured.
@@ -271,30 +229,29 @@ impl Agent {
         Ok(addr)
     }
 
-    pub fn connections(&self) -> Vec<Connection> {
-        self.store().data.connections.clone()
+    pub async fn connections(&self) -> Result<Vec<Connection>> {
+        Ok(self.storage().select(&vec![]).await?.into_iter().map(|c| c.value).collect())
     }
 
-    pub fn connection(&self, id: &str) -> Result<Connection> {
-        self.store().connection(id).cloned()
+    pub async fn connection(&self, id: &str) -> Result<Connection> {
+        Ok(self.stored_connection(id).await?.value)
     }
 
-    pub fn basic_messages(&self, connection_id: Option<&str>) -> Vec<BasicMessageRecord> {
-        self.store()
-            .data
-            .basic_messages
-            .iter()
-            .filter(|m| connection_id.is_none_or(|id| m.connection_id == id))
-            .cloned()
-            .collect()
+    async fn stored_connection(&self, id: &str) -> Result<Stored<Connection>> {
+        self.storage().load(id).await?.ok_or_else(|| AgentError::NotFound(format!("connection {id}")))
     }
 
-    pub fn invitations(&self) -> Vec<Invitation> {
-        self.store().data.invitations.clone()
+    pub async fn basic_messages(&self, connection_id: Option<&str>) -> Result<Vec<BasicMessageRecord>> {
+        let tags = connection_id.map(|id| ("connection_id", id.to_string())).into_iter().collect();
+        Ok(self.storage().select(&tags).await?.into_iter().map(|m| m.value).collect())
+    }
+
+    pub async fn invitations(&self) -> Result<Vec<Invitation>> {
+        Ok(self.storage().select(&vec![]).await?.into_iter().map(|i| i.value).collect())
     }
 
     /// A new did:peer:4 of ours with `service` (a URL, or a mediator's routing DID) as its DIDComm v2 endpoint.
-    pub(crate) fn create_did_with_service(&self, store: &mut Store, service: Option<&str>) -> Result<OwnDid> {
+    pub async fn create_did_with_service(&self, service: Option<&str>) -> Result<OwnDid> {
         let authentication = Ed25519KeyPair::generate();
         let key_agreement = X25519KeyPair::generate();
         let doc = peer4_input_doc(&authentication.public(), &key_agreement.public(), service, &[]);
@@ -307,24 +264,16 @@ impl Agent {
             service: service.map(str::to_string),
             created_at: now_seconds(),
         };
-        store.data.dids.push(own.clone());
+        self.storage().insert(own.clone()).await?;
         Ok(own)
     }
 
-    /// A new DID for a connection: reachable through our mediator when we have one (which is then told about it),
-    /// else at our endpoint.
-    async fn create_did(&self) -> Result<OwnDid> {
-        let (own, mediated) = {
-            let mut store = self.store();
-            let routing_did = store.data.mediation.as_ref().map(|m| m.routing_did.clone());
-            let service = routing_did.clone().or_else(|| self.endpoint());
-            let own = self.create_did_with_service(&mut store, service.as_deref())?;
-            store.save()?;
-            (own, routing_did.is_some())
-        };
-        if mediated {
-            self.mediator_keylist_add(&own.did).await?;
-        }
+    /// A new DID for a connection: reachable where our [`Hooks`] say (through our mediator, which is then told about
+    /// it), else at our endpoint.
+    pub async fn create_did(&self) -> Result<OwnDid> {
+        let service = self.inner.hooks.service().or_else(|| self.endpoint());
+        let own = self.create_did_with_service(service.as_deref()).await?;
+        self.inner.hooks.did_created(&own.did).await?;
         Ok(own)
     }
 
@@ -343,9 +292,7 @@ impl Agent {
         let url = format!("{}?_oob={}", self.inner.invitation_base_url, b64url_encode(serde_json::to_vec(&invitation).unwrap()));
         let record =
             Invitation { id, did: own.did, reusable, used: false, goal: goal.map(str::to_string), url, created_at: now_seconds() };
-        let mut store = self.store();
-        store.data.invitations.push(record.clone());
-        store.save()?;
+        self.storage().insert(record.clone()).await?;
         Ok(record)
     }
 
@@ -353,64 +300,78 @@ impl Agent {
     /// which makes the connection on the inviter's side.
     pub async fn accept_invitation(&self, invitation: &str) -> Result<Connection> {
         let invitation = OutOfBandInvitation::parse(invitation)?;
-        // Connecting would use up the CA's single-use invitation
-        if invitation.goal_code.as_deref() == Some(crate::cawg::GOAL_CODE) {
-            return Err(AgentError::Invitation("this is a CA's certificate enrollment invitation: enroll with it (Certificates) instead".into()));
-        }
-        if matches!(invitation.goal_code.as_deref(), Some(crate::signoff::GOAL_SIGNOFF | crate::signoff::GOAL_DELEGATE)) {
-            return Err(AgentError::Invitation("this is a CAWG sign-off invitation: open it as a sign-off request instead".into()));
-        }
         let own = self.create_did().await?;
-        self.connect(&invitation, own).await
-    }
-
-    /// Make the connection for an invitation, with our DID `own`, and send the first message.
-    async fn connect(&self, invitation: &OutOfBandInvitation, own: OwnDid) -> Result<Connection> {
-        let (connection, ping) = self.start_connection(invitation, own)?;
+        let (connection, ping) = self.start_connection(&invitation, own).await?;
         self.send(&connection.id, ping).await?;
         Ok(connection)
     }
 
-    /// `connect`, waiting for the answer to our first message.
-    pub(crate) async fn connect_and_wait(&self, invitation: &OutOfBandInvitation, own: OwnDid) -> Result<Connection> {
-        let (connection, ping) = self.start_connection(invitation, own)?;
+    /// Make the connection for an invitation, with our DID `own`, and wait for the answer to our first message.
+    pub async fn connect_and_wait(&self, invitation: &OutOfBandInvitation, own: OwnDid) -> Result<Connection> {
+        let (connection, ping) = self.start_connection(invitation, own).await?;
         self.send_and_wait(&connection.id, ping).await?;
-        self.connection(&connection.id)
+        self.connection(&connection.id).await
     }
 
     /// Record the connection for an invitation and build the first message (a trust ping).
-    fn start_connection(&self, invitation: &OutOfBandInvitation, own: OwnDid) -> Result<(Connection, Message)> {
+    async fn start_connection(&self, invitation: &OutOfBandInvitation, own: OwnDid) -> Result<(Connection, Message)> {
         if !invitation.accept.is_empty() && !invitation.accept.iter().any(|a| a == "didcomm/v2") {
             return Err(AgentError::Invitation(format!("the inviter does not accept didcomm/v2: {:?}", invitation.accept)));
         }
-        let connection = {
-            let mut store = self.store();
-            // The inviter's DID must resolve, and its long form is what later short forms refer to
-            let doc = owt_didcomm::did::resolve_local(&invitation.from)?;
-            route_to(&doc, &*store, false).map_err(|e| AgentError::Invitation(e.to_string()))?;
-            store.remember_did(&invitation.from);
-            let connection = Connection {
-                id: uuid::Uuid::new_v4().to_string(),
-                our_did: own.did,
-                their_did: invitation.from.clone(),
-                previous_their_dids: vec![],
-                previous_our_dids: vec![],
-                pending_from_prior: None,
-                role: ConnectionRole::Invitee,
-                state: ConnectionState::Requested,
-                invitation_id: Some(invitation.id.clone()),
-                label: invitation.goal.clone(),
-                created_at: now_seconds(),
-            };
-            store.data.connections.push(connection.clone());
-            store.save()?;
-            connection
-        };
-        self.emit(AgentEvent::ConnectionCreated { connection: connection.clone() });
+        // The inviter's DID must resolve, and lead somewhere
+        let doc = owt_didcomm::did::resolve_local(&invitation.from)?;
+        self.with_dids(|known| route_to(&doc, known, false)).await.map_err(|e| AgentError::Invitation(e.to_string()))?;
+        let connection = self.add_connection(invitation, &own).await?;
         // Out-of-band 2.0 has no handshake: our first message, which names the invitation as its parent thread,
         // makes the connection on the inviter's side
         let ping = protocols::trust_ping(true).pthid(invitation.id.clone());
         Ok((connection, ping))
+    }
+
+    /// Record the connection for an invitation, with our DID `own`. The first message is up to the caller.
+    pub async fn add_connection(&self, invitation: &OutOfBandInvitation, own: &OwnDid) -> Result<Connection> {
+        let connection = Connection {
+            id: uuid::Uuid::new_v4().to_string(),
+            our_did: own.did.clone(),
+            their_did: invitation.from.clone(),
+            previous_their_dids: vec![],
+            previous_our_dids: vec![],
+            pending_from_prior: None,
+            role: ConnectionRole::Invitee,
+            state: ConnectionState::Requested,
+            invitation_id: Some(invitation.id.clone()),
+            label: invitation.goal.clone(),
+            created_at: now_seconds(),
+        };
+        self.retry(|| async {
+            // The long form of the inviter's DID is what later short forms refer to
+            let mut writes = vec![Stored::new(connection.clone()).put()?];
+            if let Some(peer) = self.new_peer_did(&invitation.from).await? {
+                writes.push(peer.put()?);
+            }
+            self.storage().commit(writes).await
+        })
+        .await?;
+        self.emit(AgentEvent::ConnectionCreated { connection: connection.clone() });
+        Ok(connection)
+    }
+
+    /// Run a change that reads, then commits, again from the start when another change got in between.
+    async fn retry<T, F: std::future::Future<Output = Result<T>> + Send>(&self, change: impl Fn() -> F + Send + Sync) -> Result<T> {
+        for _ in 0..MAX_ATTEMPTS {
+            match change().await {
+                Err(AgentError::Conflict) => tokio::task::yield_now().await,
+                done => return done,
+            }
+        }
+        Err(AgentError::Conflict)
+    }
+
+    /// The long form of a peer's did:peer:4, if `did` is one we haven't stored yet.
+    async fn new_peer_did(&self, did: &str) -> Result<Option<Stored<PeerDid>>> {
+        let Some(short) = peer4_short_form(did).filter(|_| is_peer4_long_form(did)) else { return Ok(None) };
+        let known = self.storage().load::<PeerDid>(&short).await?.is_some();
+        Ok((!known).then(|| Stored::new(PeerDid { short, long: did.to_string() })))
     }
 
     pub async fn send_basic_message(&self, connection_id: &str, content: &str) -> Result<BasicMessageRecord> {
@@ -424,9 +385,7 @@ impl Agent {
             thid: message.thid.clone(),
         };
         self.send(connection_id, message).await?;
-        let mut store = self.store();
-        store.data.basic_messages.push(record.clone());
-        store.save()?;
+        self.storage().insert(record.clone()).await?;
         Ok(record)
     }
 
@@ -465,17 +424,17 @@ impl Agent {
         let result = async {
             self.send(connection_id, message).await?;
             let deadline = tokio::time::Instant::now() + REPLY_TIMEOUT;
-            let poll_at = self.polled_mediator_for(connection_id);
+            let fetch_from = self.inner.hooks.replies_wait_at(connection_id);
             loop {
-                let wait = if poll_at.is_some() { Duration::from_millis(300) } else { REPLY_TIMEOUT };
+                let wait = if fetch_from.is_some() { Duration::from_millis(300) } else { REPLY_TIMEOUT };
                 match tokio::time::timeout_at(deadline.min(tokio::time::Instant::now() + wait), &mut rx).await {
                     Ok(Ok(reply)) => return Ok(reply),
                     Ok(Err(_)) => break,
                     Err(_) if tokio::time::Instant::now() >= deadline => break,
                     Err(_) => {
-                        if let Some(mediator) = &poll_at {
-                            if let Err(error) = self.pickup_from(mediator).await {
-                                tracing::warn!(%error, "pickup while waiting for a reply failed");
+                        if let Some(place) = &fetch_from {
+                            if let Err(error) = self.inner.hooks.fetch(place).await {
+                                tracing::warn!(%error, "could not fetch while waiting for a reply");
                             }
                         }
                     }
@@ -488,63 +447,46 @@ impl Agent {
         result
     }
 
-    /// The mediator connection to poll for replies on `connection_id`: the one our DID of it routes through,
-    /// unless that mediator pushes messages to us.
-    fn polled_mediator_for(&self, connection_id: &str) -> Option<String> {
-        let store = self.store();
-        let connection = store.connection(connection_id).ok()?;
-        let routing_did = store.own_did(&connection.our_did)?.service.clone()?;
-        let data = &store.data;
-        let mediation = data.mediation.iter().chain(data.retired_mediations.iter()).find(|m| m.routing_did == routing_did)?;
-        let pushes = data.mediation.as_ref().is_some_and(|m| m.connection_id == mediation.connection_id && m.live_delivery);
-        (!pushes).then(|| mediation.connection_id.clone())
-    }
-
-    /// Move a connection to a new DID of ours, reachable as new DIDs are (through our current mediator, or at our
-    /// endpoint). The peer learns it from the `from_prior` our messages carry until it writes to the new DID; a trust
-    /// ping carries it now, and its answer confirms it.
+    /// Move a connection to a new DID of ours, reachable as new DIDs are. The peer learns it from the `from_prior`
+    /// our messages carry until it writes to the new DID; a trust ping carries it now, and its answer confirms it.
     pub async fn rotate_did(&self, connection_id: &str) -> Result<Connection> {
         let new = self.create_did().await?;
-        let (connection, old) = {
-            let mut store = self.store();
-            let old_did = store.connection(connection_id)?.our_did.clone();
-            let old = store.own_did(&old_did).cloned().ok_or_else(|| AgentError::NotFound(format!("our DID {old_did}")))?;
-            let from_prior = owt_didcomm::envelope::sign_from_prior(&old.authentication_kid(), &old.authentication, &new.did)?;
-            let c = store.connection_mut(connection_id)?;
-            c.previous_our_dids.push(std::mem::replace(&mut c.our_did, new.did.clone()));
-            c.pending_from_prior = Some(from_prior);
-            let connection = c.clone();
-            store.save()?;
-            (connection, old)
-        };
-        self.emit(AgentEvent::DidRotated { connection_id: connection.id.clone(), from: old.did.clone(), to: new.did.clone() });
+        let (connection, old_did) = self
+            .retry(|| async {
+                let mut stored = self.stored_connection(connection_id).await?;
+                let c = &mut stored.value;
+                let old = self.own_did(&c.our_did).await?.ok_or_else(|| AgentError::NotFound(format!("our DID {}", c.our_did)))?;
+                let from_prior = owt_didcomm::envelope::sign_from_prior(&old.authentication_kid(), &old.authentication, &new.did)?;
+                c.previous_our_dids.push(std::mem::replace(&mut c.our_did, new.did.clone()));
+                c.pending_from_prior = Some(from_prior);
+                self.storage().commit(vec![stored.put()?]).await?;
+                Ok((stored.value, old.did))
+            })
+            .await?;
+        self.emit(AgentEvent::DidRotated { connection_id: connection.id, from: old_did, to: new.did });
         self.send_and_wait(connection_id, protocols::trust_ping(true)).await?;
-        let connection = self.connection(connection_id)?;
+        let connection = self.connection(connection_id).await?;
         if connection.pending_from_prior.is_some() {
             return Err(AgentError::Send(format!("the peer of {connection_id} answered, but not to our new DID")));
         }
         Ok(connection)
     }
 
-    /// Forget a connection. Our DID of it, if nothing else uses it, comes off our mediators' keylists.
+    /// Forget a connection and its messages.
     pub async fn delete_connection(&self, connection_id: &str) -> Result<()> {
-        let our_dids = {
-            let mut store = self.store();
-            let index = store
-                .data
-                .connections
-                .iter()
-                .position(|c| c.id == connection_id)
-                .ok_or_else(|| AgentError::NotFound(format!("connection {connection_id}")))?;
-            let connection = store.data.connections.remove(index);
-            store.data.basic_messages.retain(|m| m.connection_id != connection_id);
-            store.save()?;
-            std::iter::once(connection.our_did).chain(connection.previous_our_dids).collect::<Vec<_>>()
-        };
+        let connection = self
+            .retry(|| async {
+                let stored = self.stored_connection(connection_id).await?;
+                let messages = self.storage().select::<BasicMessageRecord>(&vec![("connection_id", connection_id.to_string())]).await?;
+                let writes = messages.iter().map(Stored::delete).chain([stored.delete()]).collect();
+                self.storage().commit(writes).await?;
+                Ok(stored.value)
+            })
+            .await?;
         self.emit(AgentEvent::ConnectionDeleted { connection_id: connection_id.to_string() });
-        for did in our_dids {
-            if let Err(error) = self.release_did(&did).await {
-                tracing::warn!(%error, %did, "could not take a DID off the mediator's keylist");
+        for did in std::iter::once(connection.our_did).chain(connection.previous_our_dids) {
+            if let Err(error) = self.inner.hooks.did_released(&did).await {
+                tracing::warn!(%error, %did, "could not let go of a DID");
             }
         }
         Ok(())
@@ -553,40 +495,45 @@ impl Agent {
     /// Authcrypt `message` from our DID of the connection to the peer's, and deliver it to the peer's endpoint,
     /// through the peer's mediator when it has one.
     pub async fn send(&self, connection_id: &str, mut message: Message) -> Result<()> {
-        let (route, packed) = {
-            let store = self.store();
-            let connection = store.connection(connection_id)?;
-            let own = store
-                .own_did(&connection.our_did)
-                .ok_or_else(|| AgentError::NotFound(format!("our DID {}", connection.our_did)))?;
-            let their_doc = store.resolve(&connection.their_did)?;
-            let route = route_to(&their_doc, &*store, self.websocket_only(&store, connection_id))?;
-            message.from = Some(own.did.clone());
-            message.to = Some(vec![connection.their_did.clone()]);
-            if message.from_prior.is_none() {
-                message.from_prior = connection.pending_from_prior.clone();
-            }
-            // Ask for replies on this exchange when our DID has no endpoint (as with the mediator), or over a
-            // WebSocket, which stays open for them
-            if message.return_route.is_none() && (own.service.is_none() || is_websocket(&route.uri)) {
-                message.return_route = Some("all".into());
-            }
-            let packed = pack_authcrypt(&message, &own.key_agreement_kid(), &own.key_agreement, &their_doc)?;
-            let packed = if route.routing_keys.is_empty() {
-                packed
-            } else {
-                wrap_in_forwards(packed, &their_doc.id, &route.routing_keys, &*store)?
-            };
-            (route, packed)
-        };
+        let connection = self.connection(connection_id).await?;
+        let own = self
+            .own_did(&connection.our_did)
+            .await?
+            .ok_or_else(|| AgentError::NotFound(format!("our DID {}", connection.our_did)))?;
+        let websocket_only = self.inner.hooks.websocket_only(connection_id);
+        message.from = Some(own.did.clone());
+        message.to = Some(vec![connection.their_did.clone()]);
+        if message.from_prior.is_none() {
+            message.from_prior = connection.pending_from_prior.clone();
+        }
+        let (route, packed) = self
+            .with_dids(|known| {
+                let mut message = message.clone();
+                let their_doc = known.resolve(&connection.their_did)?;
+                let route = route_to(&their_doc, known, websocket_only)?;
+                // Ask for replies on this exchange when our DID has no endpoint (as with the mediator), or over a
+                // WebSocket, which stays open for them
+                if message.return_route.is_none() && (own.service.is_none() || is_websocket(&route.uri)) {
+                    message.return_route = Some("all".into());
+                }
+                let packed = pack_authcrypt(&message, &own.key_agreement_kid(), &own.key_agreement, &their_doc)?;
+                let packed = if route.routing_keys.is_empty() {
+                    packed
+                } else {
+                    wrap_in_forwards(packed, &their_doc.id, &route.routing_keys, known)?
+                };
+                Ok((route, packed))
+            })
+            .await?;
         tracing::debug!(r#type = %message.type_, uri = %route.uri, hops = route.routing_keys.len(), "sending DIDComm v2 message");
         let payload = serde_json::to_string(&packed).unwrap();
-        if matches!(message.type_.as_str(), PICKUP_STATUS_REQUEST | PICKUP_DELIVERY_REQUEST | PICKUP_MESSAGES_RECEIVED | PICKUP_LIVE_DELIVERY_CHANGE) {
-            if let Some(tx) = self.inner.ws.pickup(connection_id) {
-                return tx.try_send(payload).map_err(|_| AgentError::Send("mediator WebSocket unavailable".into()));
+        let socket_use = self.inner.hooks.socket_use(&message);
+        if socket_use != SocketUse::Never {
+            if let Some(tx) = self.inner.ws.of_connection(connection_id) {
+                return tx.try_send(payload).map_err(|_| AgentError::Send("the connection's WebSocket is unavailable".into()));
             }
-            if message.body.get("socket_nonce").is_some() {
-                return Err(AgentError::Send("mediator WebSocket disconnected".into()));
+            if socket_use == SocketUse::Only {
+                return Err(AgentError::Send("the connection's WebSocket is closed".into()));
             }
         }
         self.deliver(&route.uri, payload).await
@@ -633,82 +580,9 @@ impl Agent {
     }
 
     async fn process(&self, raw: &[u8]) -> Result<()> {
-        let mut events = Vec::new();
-        let (unpacked, connection_id) = {
-            let mut store = self.store();
-            let unpacked = unpack(raw, &*store, &*store)?;
-            let message = &unpacked.message;
-            tracing::debug!(r#type = %message.type_, from = ?message.from, "received DIDComm v2 message");
-            let our_did = unpacked
-                .metadata
-                .recipient_kid
-                .as_deref()
-                .and_then(|kid| store.own_did(did_of(kid)))
-                .map(|d| d.did.clone());
-            let from = message.from.clone().filter(|_| unpacked.metadata.authenticated);
-            if let Some(from) = &from {
-                store.remember_did(from);
-            }
-
-            let mut connection_id = None;
-            if let (Some(our_did), Some(from)) = (&our_did, &from) {
-                // A peer that rotated its DID names the old one in from_prior
-                if let Some(rotation) = &unpacked.metadata.from_prior {
-                    if let Some(c) =
-                        store.data.connections.iter_mut().find(|c| c.is_ours(our_did) && same_did(&c.their_did, &rotation.iss))
-                    {
-                        let old = std::mem::replace(&mut c.their_did, rotation.sub.clone());
-                        c.previous_their_dids.push(old);
-                        events.push(AgentEvent::ConnectionUpdated { connection: c.clone() });
-                    }
-                }
-                connection_id = store
-                    .data
-                    .connections
-                    .iter()
-                    .find(|c| c.is_ours(our_did) && same_did(&c.their_did, from))
-                    .map(|c| c.id.clone());
-
-                // The first message from someone who accepted one of our invitations
-                if connection_id.is_none() {
-                    let invitation = store.data.invitations.iter_mut().find(|i| same_did(&i.did, our_did) && (i.reusable || !i.used));
-                    if let Some(invitation) = invitation {
-                        invitation.used = true;
-                        let connection = Connection {
-                            id: uuid::Uuid::new_v4().to_string(),
-                            our_did: invitation.did.clone(),
-                            their_did: from.clone(),
-                            previous_their_dids: vec![],
-                            previous_our_dids: vec![],
-                            pending_from_prior: None,
-                            role: ConnectionRole::Inviter,
-                            state: ConnectionState::Active,
-                            invitation_id: Some(invitation.id.clone()),
-                            label: None,
-                            created_at: now_seconds(),
-                        };
-                        connection_id = Some(connection.id.clone());
-                        store.data.connections.push(connection.clone());
-                        events.push(AgentEvent::ConnectionCreated { connection });
-                    }
-                }
-                // Hearing back makes a connection we requested active
-                if let Some(id) = &connection_id {
-                    let c = store.connection_mut(id)?;
-                    if c.state == ConnectionState::Requested {
-                        c.state = ConnectionState::Active;
-                        events.push(AgentEvent::ConnectionUpdated { connection: c.clone() });
-                    }
-                    // Writing to our new DID: the peer took our rotation
-                    if c.pending_from_prior.is_some() && same_did(&c.our_did, our_did) {
-                        c.pending_from_prior = None;
-                        events.push(AgentEvent::ConnectionUpdated { connection: c.clone() });
-                    }
-                }
-            }
-            store.save()?;
-            (unpacked, connection_id)
-        };
+        let unpacked = self.with_dids(|known| Ok(unpack(raw, known, known)?)).await?;
+        tracing::debug!(r#type = %unpacked.message.type_, from = ?unpacked.message.from, "received DIDComm v2 message");
+        let (connection_id, events) = self.retry(|| self.find_connection(&unpacked)).await?;
         for event in events {
             self.emit(event);
         }
@@ -726,6 +600,89 @@ impl Agent {
             }
         }
         self.dispatch(unpacked.message, connection_id).await
+    }
+
+    /// The connection a message came on, by its proven sender and the DID of ours it was sent to: made now when it
+    /// answers one of our invitations, and brought up to date with what the message shows.
+    async fn find_connection(&self, unpacked: &Unpacked) -> Result<(Option<String>, Vec<AgentEvent>)> {
+        let Some(from) = unpacked.message.from.as_deref().filter(|_| unpacked.metadata.authenticated) else { return Ok((None, vec![])) };
+        let our_did = match unpacked.metadata.recipient_kid.as_deref() {
+            Some(kid) => self.own_did(did_of(kid)).await?.map(|own| own.did),
+            None => None,
+        };
+        let mut writes = Vec::new();
+        if let Some(peer) = self.new_peer_did(from).await? {
+            writes.push(peer.put()?);
+        }
+        let mut events = Vec::new();
+        let mut connection_id = None;
+        if let Some(our_did) = our_did {
+            let between = |theirs: &str| vec![("our_did", canonical_did(&our_did)), ("their_did", canonical_did(theirs))];
+            let mut connection: Option<Stored<Connection>> = None;
+            let mut changed = false;
+            // A peer that rotated its DID names the old one in from_prior
+            if let Some(rotation) = &unpacked.metadata.from_prior {
+                connection = self.storage().select(&between(&rotation.iss)).await?.into_iter().next();
+                if let Some(c) = connection.as_mut().map(|c| &mut c.value) {
+                    let old = std::mem::replace(&mut c.their_did, rotation.sub.clone());
+                    c.previous_their_dids.push(old);
+                    events.push(AgentEvent::ConnectionUpdated { connection: c.clone() });
+                    changed = true;
+                }
+            }
+            if connection.is_none() {
+                connection = self.storage().select(&between(from)).await?.into_iter().next();
+            }
+            // The first message from someone who accepted one of our invitations
+            if connection.is_none() {
+                let invitations: Vec<Stored<Invitation>> = self.storage().select(&vec![("did", canonical_did(&our_did))]).await?;
+                if let Some(mut invitation) = invitations.into_iter().find(|i| i.value.reusable || !i.value.used) {
+                    // Written even when it was used before: of two first messages at once, one then starts over, and
+                    // finds the connection the other made
+                    invitation.value.used = true;
+                    writes.push(invitation.put()?);
+                    let new = Connection {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        our_did: invitation.value.did.clone(),
+                        their_did: from.to_string(),
+                        previous_their_dids: vec![],
+                        previous_our_dids: vec![],
+                        pending_from_prior: None,
+                        role: ConnectionRole::Inviter,
+                        state: ConnectionState::Active,
+                        invitation_id: Some(invitation.value.id.clone()),
+                        label: None,
+                        created_at: now_seconds(),
+                    };
+                    events.push(AgentEvent::ConnectionCreated { connection: new.clone() });
+                    connection = Some(Stored::new(new));
+                    changed = true;
+                }
+            }
+            if let Some(mut stored) = connection {
+                let c = &mut stored.value;
+                // Hearing back makes a connection we requested active
+                if c.state == ConnectionState::Requested {
+                    c.state = ConnectionState::Active;
+                    events.push(AgentEvent::ConnectionUpdated { connection: c.clone() });
+                    changed = true;
+                }
+                // Writing to our new DID: the peer took our rotation
+                if c.pending_from_prior.is_some() && same_did(&c.our_did, &our_did) {
+                    c.pending_from_prior = None;
+                    events.push(AgentEvent::ConnectionUpdated { connection: c.clone() });
+                    changed = true;
+                }
+                connection_id = Some(c.id.clone());
+                if changed {
+                    writes.push(stored.put()?);
+                }
+            }
+        }
+        if !writes.is_empty() {
+            self.storage().commit(writes).await?;
+        }
+        Ok((connection_id, events))
     }
 
     async fn dispatch(&self, message: Message, connection_id: Option<String>) -> Result<()> {

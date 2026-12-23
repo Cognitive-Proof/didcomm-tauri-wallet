@@ -64,7 +64,7 @@ fn back_up_and_restore_through_the_app() {
     // A peer connects and writes, so there is something to restore
     let invitation = ok(&w, "create_invitation", json!({ "goal": "before the backup", "reusable": false }));
     let peers = tokio::runtime::Runtime::new().unwrap();
-    let peer = owt_agent::Agent::open(Default::default()).unwrap();
+    let peer = owt_holder::Agent::open(Default::default()).unwrap();
     peers.block_on(async {
         peer.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
         let connection = peer.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();

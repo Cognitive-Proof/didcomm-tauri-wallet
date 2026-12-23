@@ -1,21 +1,15 @@
 [package]
 name = "owt-agent"
-description = "A DIDComm v2 wallet agent: connections over out-of-band 2.0, trust ping, basic messages, discover features"
+description = "A DIDComm v2 agent framework: connections, transports, protocols and storage, for wallets and services"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
-[[bin]]
-name = "owt"
-path = "src/bin/owt.rs"
-
 [dependencies]
 owt-didcomm.workspace = true
-owt-vc.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-serde_json_canonicalizer.workspace = true
 thiserror.workspace = true
 uuid.workspace = true
 url.workspace = true
@@ -23,25 +17,7 @@ tokio.workspace = true
 axum.workspace = true
 reqwest.workspace = true
 tracing.workspace = true
-tracing-subscriber.workspace = true
-anyhow.workspace = true
 async-trait.workspace = true
-base64.workspace = true
-sha2.workspace = true
-chacha20poly1305.workspace = true
-rand_core.workspace = true
-zeroize.workspace = true
-argon2.workspace = true
-keyring.workspace = true
-rpassword.workspace = true
 tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }
 
-[target.'cfg(target_os = "macos")'.dependencies]
-keyring = { workspace = true, features = ["apple-native"] }
-[target.'cfg(target_os = "ios")'.dependencies]
-keyring = { workspace = true, features = ["apple-native"] }
-[target.'cfg(target_os = "windows")'.dependencies]
-keyring = { workspace = true, features = ["windows-native"] }
-[target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "openbsd"))'.dependencies]
-keyring = { workspace = true, features = ["sync-secret-service", "crypto-rust"] }

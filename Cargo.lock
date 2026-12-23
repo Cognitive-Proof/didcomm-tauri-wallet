@@ -3846,31 +3846,19 @@ dependencies = [
 name = "owt-agent"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "argon2",
  "async-trait",
  "axum",
- "base64 0.22.1",
- "chacha20poly1305",
  "futures-util",
- "keyring",
  "owt-didcomm",
- "owt-vc",
- "rand_core 0.6.4",
  "reqwest 0.12.28",
- "rpassword",
  "serde",
  "serde_json",
- "serde_json_canonicalizer",
- "sha2 0.10.9",
  "thiserror 2.0.21",
  "tokio",
  "tokio-tungstenite",
  "tracing",
- "tracing-subscriber",
  "url",
  "uuid",
- "zeroize",
 ]
 
 [[package]]
@@ -3895,6 +3883,36 @@ dependencies = [
  "thiserror 2.0.21",
  "uuid",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "owt-holder"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "argon2",
+ "async-trait",
+ "axum",
+ "base64 0.22.1",
+ "chacha20poly1305",
+ "keyring",
+ "owt-agent",
+ "owt-didcomm",
+ "owt-vc",
+ "rand_core 0.6.4",
+ "reqwest 0.12.28",
+ "rpassword",
+ "serde",
+ "serde_json",
+ "serde_json_canonicalizer",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "uuid",
  "zeroize",
 ]
 
@@ -3933,7 +3951,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "image",
- "owt-agent",
+ "owt-holder",
  "qrcode",
  "reqwest 0.12.28",
  "rqrr",

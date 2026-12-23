@@ -55,22 +55,22 @@ pub fn is_http(uri: &str) -> bool {
 #[derive(Default)]
 pub struct WsPool {
     sockets: Mutex<HashMap<String, mpsc::UnboundedSender<String>>>,
-    // Ticket sockets belong to one mediator connection, never to every user of its URL.
-    pickup: Mutex<HashMap<String, mpsc::Sender<String>>>,
+    /// Sockets that belong to one connection, never to every user of their URL: opened with a ticket.
+    of_connections: Mutex<HashMap<String, mpsc::Sender<String>>>,
 }
 
 impl WsPool {
-    pub(crate) fn pickup(&self, id: &str) -> Option<mpsc::Sender<String>> {
-        self.pickup.lock().unwrap().get(id).filter(|tx| !tx.is_closed()).cloned()
+    pub(crate) fn of_connection(&self, id: &str) -> Option<mpsc::Sender<String>> {
+        self.of_connections.lock().unwrap().get(id).filter(|tx| !tx.is_closed()).cloned()
     }
 
-    pub(crate) fn end_pickup(&self, id: &str) {
-        self.pickup.lock().unwrap().remove(id);
+    pub(crate) fn close_of_connection(&self, id: &str) {
+        self.of_connections.lock().unwrap().remove(id);
     }
 
-    pub(crate) async fn open_pickup(&self, agent: &Agent, id: &str, endpoint: &str, token: &str) -> Result<()> {
+    pub(crate) async fn open_of_connection(&self, agent: &Agent, id: &str, endpoint: &str, token: &str) -> Result<()> {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-        let fail = || AgentError::Send("mediator WebSocket handshake failed".into());
+        let fail = || AgentError::Send("WebSocket handshake failed".into());
         let mut url = url::Url::parse(endpoint).map_err(|_| fail())?;
         let scheme = match url.scheme() {
             "https" => "wss",
@@ -89,7 +89,7 @@ impl WsPool {
             tokio_tungstenite::connect_async(request)).await.map_err(|_| fail())?.map_err(|_| fail())?;
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let weak_tx = tx.downgrade();
-        self.pickup.lock().unwrap().insert(id.to_owned(), tx);
+        self.of_connections.lock().unwrap().insert(id.to_owned(), tx);
         let weak = std::sync::Arc::downgrade(&agent.inner);
         let id = id.to_owned();
         tokio::spawn(async move {
@@ -113,14 +113,13 @@ impl WsPool {
             if let (Some(inner), Some(tx)) = (weak.upgrade(), weak_tx.upgrade()) {
                 let agent = Agent { inner };
                 let lost = {
-                    let mut channels = agent.inner.ws.pickup.lock().unwrap();
+                    let mut channels = agent.inner.ws.of_connections.lock().unwrap();
                     let current = channels.get(&id).is_some_and(|v| v.same_channel(&tx));
                     if current { channels.remove(&id); }
                     current
                 };
-                if lost && agent.mediation().is_some_and(|m| m.connection_id == id) {
-                    agent.restart_live_delivery();
-                    agent.emit(AgentEvent::TransportClosed { uri: url.to_string() });
+                if lost {
+                    agent.inner.hooks.connection_socket_lost(&id, url.as_str());
                 }
             }
             let _ = socket.close(None).await;
@@ -171,7 +170,8 @@ impl WsPool {
             }
             tracing::debug!(%uri, "WebSocket closed");
             drop(reader_tx);
-            agent.websocket_closed(&uri);
+            agent.inner.ws.remove(&uri);
+            agent.inner.hooks.socket_closed(&uri);
             agent.emit(AgentEvent::TransportClosed { uri });
         });
         Ok(tx)
@@ -184,5 +184,26 @@ impl WsPool {
 
     pub fn is_open(&self, uri: &str) -> bool {
         self.sockets.lock().unwrap().get(uri).is_some_and(|tx| !tx.is_closed())
+    }
+}
+
+impl Agent {
+    /// Open a WebSocket that carries one connection's messages (see [`crate::hooks::SocketUse`]), at the WebSocket form
+    /// of the peer's `endpoint`, with the `ticket` the peer gave us for it.
+    pub async fn open_connection_socket(&self, connection_id: &str, endpoint: &str, ticket: &str) -> Result<()> {
+        self.inner.ws.open_of_connection(self, connection_id, endpoint, ticket).await
+    }
+
+    pub fn has_connection_socket(&self, connection_id: &str) -> bool {
+        self.inner.ws.of_connection(connection_id).is_some()
+    }
+
+    pub fn close_connection_socket(&self, connection_id: &str) {
+        self.inner.ws.close_of_connection(connection_id);
+    }
+
+    /// Whether the shared WebSocket to `uri` is open.
+    pub fn has_socket(&self, uri: &str) -> bool {
+        self.inner.ws.is_open(uri)
     }
 }

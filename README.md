@@ -12,13 +12,14 @@ It is tested for interop against [Credo](https://github.com/openwallet-foundatio
 | --- | --- |
 | `crates/owt-didcomm` | DIDComm v2 without I/O: messages, JWE authcrypt (`ECDH-1PU+A256KW`, `A256CBC-HS512`) and anoncrypt (`ECDH-ES+A256KW`; `A256CBC-HS512`, `A256GCM`, `XC20P`), JWS (EdDSA), forward wrapping, `from_prior`, did:peer:4, did:peer:2, did:key; also the compact `ECDH-ES` JWE to a P-256 key (`A128GCM`, `A256GCM`) that OpenID4VP responses use |
 | `crates/owt-vc` | Credentials without I/O: SD-JWT VC (`dc+sd-jwt`) verification, selective presentation with a Key Binding JWT, DCQL matching; W3C JSON-LD credentials with Linked Data Proofs (Ed25519Signature2018/2020 over our own JSON-LD expansion and RDFC-1.0 canonicalization, in safe mode, with Credo's bundled contexts), signed presentations, DIF Presentation Exchange matching |
-| `crates/owt-agent` | The agent: wallet store (encrypted at rest, key in the OS keychain or behind a passphrase), connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP transport, events; OpenID4VCI and OpenID4VP as wallet. Also the `owt` CLI |
+| `crates/owt-agent` | The agent framework, for wallets and services: connections over out-of-band 2.0, Trust Ping 2.0, Basic Message 2.0, Discover Features 2.0, problem reports, HTTP and WebSocket transports, events. Other protocols register as a `Protocol`, records go to any `Storage`, and `Hooks` cover how an agent is reached |
+| `crates/owt-holder` | The wallet agent on that framework: the wallet file (encrypted at rest, key in the OS keychain or behind a passphrase) and its backups, using a mediator, holding and presenting credentials over DIDComm, OpenID4VCI and OpenID4VP, CAWG enrollment and sign-off. Also the `owt` CLI |
 | `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers and proof requests (DIDComm and OpenID4VC links), credentials, backups, wallet-file security |
 | `interop/credo` | A Credo peer (also an issuer, verifier or mediator, over DIDComm and OpenID4VC) with a JSON control API that the interop tests drive |
 
 ## What works with Credo
 
-The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these against a live Credo agent:
+The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these against a live Credo agent:
 
 - Rust accepts a Credo out-of-band 2.0 invitation; its first message (a trust ping with the invitation as `pthid`)
   makes the connection on Credo's side
@@ -64,7 +65,7 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
     key and item digests. DCQL requests need a matching `doctype_value` and explicit
     namespace and element paths. The device signs the OpenID4VP transcript for direct_post or direct_post.jwt.
     A referenced token status list must confirm valid status before sharing, subject to the list cache.
-    Run `OWT_REQUIRE_INTEROP=1 cargo test -p owt-agent --test credo_interop mdoc_openid` with the Credo peer installed.
+    Run `OWT_REQUIRE_INTEROP=1 cargo test -p owt-holder --test credo_interop mdoc_openid` with the Credo peer installed.
   - OpenID4VCI: a credential offer link (`openid-credential-offer://` or `haip-vci://`, by value or
     `credential_offer_uri`) is read, with the issuer's and authorization server's metadata, and kept until the user
     accepts. The pre-authorized code flow, with a transaction code when the issuer sends one (a wrong code may be
@@ -109,7 +110,7 @@ The tests in `crates/owt-agent/tests/credo_interop.rs` check each of these again
 
 ## Signing certificates from a CAWG CA
 
-The wallet does the applicant's side of CAWG Certificate Enrollment 1.0 (`crates/owt-agent/src/cawg.rs`), as
+The wallet does the applicant's side of CAWG Certificate Enrollment 1.0 (`crates/owt-holder/src/cawg.rs`), as
 [ca-example-cawg](https://github.com/Cognitive-Proof/ca-example-cawg) runs it: it gets an X.509 certificate for an
 Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509.cose`) in C2PA manifests.
 
@@ -131,7 +132,7 @@ Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509
 Test against a running CA (`cargo run` in its checkout):
 
 ```bash
-OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-agent --test cawg_interop
+OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-holder --test cawg_interop
 ```
 
 ```bash
@@ -142,7 +143,7 @@ OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc signing_ce
 
 With such a certificate the wallet signs CAWG identity assertions for a requester's C2PA manifests, as the wallet in
 CAWG Sign-off 1.0 ([did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron) `docs/protocols`;
-`crates/owt-agent/src/signoff.rs`, with the credential and COSE checks in `crates/owt-vc/src/cawg.rs`):
+`crates/owt-holder/src/signoff.rs`, with the credential and COSE checks in `crates/owt-vc/src/cawg.rs`):
 
 - Invitations with goal code `cawg.signoff` or `cawg.delegate`, from a link, a QR code or the Certificates tab. The
   wallet connects on the requester's WebSocket, pings, and shows the `request`: the asset (thumbnail, hash), the
@@ -177,7 +178,7 @@ PORT=8080 STUB_WALLET=0 cargo run -p api --bin did-com-o-tron
 Then:
 
 ```bash
-OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 cargo test -p owt-agent --test signoff_interop
+OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 cargo test -p owt-holder --test signoff_interop
 ```
 
 ```bash
@@ -190,7 +191,7 @@ Our canonical N-Quads are also checked against jsonld.js (what Credo signs with)
 ## Trust registries: TRQP
 
 The wallet asks trust registries about issuers with the ToIP Trust Registry Query Protocol 2.0 over HTTPS
-(`crates/owt-vc/src/trqp.rs` for the queries and answers, `crates/owt-agent/src/trqp.rs` for the client):
+(`crates/owt-vc/src/trqp.rs` for the queries and answers, `crates/owt-holder/src/trqp.rs` for the client):
 
 - You trust governance frameworks by their `authority_id` (Settings → Trust registries, or `owt framework`). For a
   did:web authority the wallet finds the registry in its DID document (a `TrustRegistryQueryProtocol` service, as
@@ -211,7 +212,7 @@ The tests run against `interop/trqp`, a registry built from the same packages as
 
 ```bash
 (cd interop/trqp && npm install)             # once
-cargo test -p owt-agent --test trqp_interop
+cargo test -p owt-holder --test trqp_interop
 ```
 
 ## Run

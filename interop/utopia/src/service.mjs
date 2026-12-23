@@ -1,4 +1,4 @@
-// A service made with utopia-didcomm-kit, for crates/owt-agent/tests/utopia_interop.rs. It issues and asks as the
+// A service made with utopia-didcomm-kit, for crates/owt-holder/tests/utopia_interop.rs. It issues and asks as the
 // published did:web:citizens.utopia-world.dev, served here, and is driven over a JSON control API on another port.
 // Needs MongoDB: MONGODB_URI, default mongodb://127.0.0.1:27100. Each run uses a database of its own, and drops it.
 import { generateKeyPairSync, randomUUID } from 'node:crypto'
