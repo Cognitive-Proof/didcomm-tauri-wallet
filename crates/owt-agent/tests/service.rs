@@ -267,3 +267,41 @@ async fn a_socket_of_nobody_is_closed() {
     let end = tokio::time::timeout(Duration::from_secs(5), socket.next()).await.expect("the socket closes");
     assert!(matches!(end, None | Some(Err(_)) | Some(Ok(Frame::Close(_)))), "{end:?}");
 }
+
+/// An https server on localhost, its certificate from the CA in `tests/tls`.
+async fn https_server() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio_rustls::rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::{crypto::ring, ServerConfig};
+    let certificate = CertificateDer::from_pem_slice(include_bytes!("tls/server.pem")).unwrap();
+    let key = PrivateKeyDer::from_pem_slice(include_bytes!("tls/server.key")).unwrap();
+    #[allow(deprecated)] // It has no post-quantum algorithms, which a test can do without
+    let config = ServerConfig::builder_with_provider(Arc::new(ring::default_provider())).with_safe_default_protocol_versions().unwrap();
+    let config = config.with_no_client_auth().with_single_cert(vec![certificate], key).unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("https://localhost:{}/", listener.local_addr().unwrap().port());
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            // Who doesn't trust the certificate hangs up
+            let Ok(mut stream) = acceptor.accept(stream).await else { continue };
+            let _ = stream.read(&mut [0; 4096]).await;
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 5\r\nconnection: close\r\n\r\nhello").await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    url
+}
+
+#[tokio::test]
+async fn test_certificates_are_trusted_only_when_named() {
+    let url = https_server().await;
+    let agent = |test_roots| Agent::new(AgentConfig { test_roots, ..Default::default() });
+    assert!(agent(vec![]).unwrap().http().get(&url).send().await.unwrap_err().is_connect());
+    let trusting = agent(vec![include_str!("tls/ca.pem").to_string()]).unwrap();
+    assert_eq!(trusting.http().get(&url).send().await.unwrap().text().await.unwrap(), "hello");
+    // Nor does it open our own network to what a peer names
+    assert!(trusting.web().get(&url, "*/*", 100).await.is_err());
+    assert!(agent(vec!["not a certificate".into()]).is_err());
+}

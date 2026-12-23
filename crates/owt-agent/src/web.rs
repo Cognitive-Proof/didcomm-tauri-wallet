@@ -159,10 +159,21 @@ pub struct Web {
     peers: Mutex<HashMap<String, Kept>>,
 }
 
+/// `client`, trusting these CAs (PEM) too.
+pub(crate) fn trusting(client: reqwest::ClientBuilder, roots: &[String]) -> Result<reqwest::ClientBuilder> {
+    roots.iter().try_fold(client, |client, pem| {
+        let roots = reqwest::Certificate::from_pem_bundle(pem.as_bytes())?;
+        if roots.is_empty() {
+            return Err(problem("a test root is not a certificate in PEM"));
+        }
+        Ok(roots.into_iter().fold(client, |client, root| client.add_root_certificate(root)))
+    })
+}
+
 impl Web {
-    pub fn new(hosts: Hosts) -> Result<Self> {
+    pub fn new(hosts: Hosts, test_roots: &[String]) -> Result<Self> {
         let client = || reqwest::Client::builder().timeout(Duration::from_secs(15)).redirect(reqwest::redirect::Policy::none()).no_proxy();
-        let public = client().dns_resolver(Arc::new(PublicAddresses)).build()?;
+        let public = trusting(client(), test_roots)?.dns_resolver(Arc::new(PublicAddresses)).build()?;
         Ok(Self { public, local: client().build()?, hosts, peers: Mutex::default() })
     }
 
@@ -275,7 +286,7 @@ mod tests {
     async fn nothing_is_fetched_from_our_own_network() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let web = Web::new(Hosts::default()).unwrap();
+        let web = Web::new(Hosts::default(), &[]).unwrap();
         for did in [format!("did:web:localhost%3A{port}"), format!("did:web:127.0.0.1%3A{port}")] {
             assert!(web.did_web(&did).await.is_err(), "{did}");
         }

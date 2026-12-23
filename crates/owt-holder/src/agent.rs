@@ -34,11 +34,14 @@ pub struct AgentConfig {
     pub invitation_base_url: String,
     /// Published hosts served on this machine instead (local runs).
     pub hosts: crate::web::Hosts,
+    /// CAs (PEM) to trust for https besides the public ones, for tests against services with certificates of their own.
+    /// The app doesn't set it.
+    pub test_roots: Vec<String>,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default() }
+        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default(), test_roots: vec![] }
     }
 }
 
@@ -158,6 +161,7 @@ impl Agent {
             endpoint: config.endpoint,
             invitation_base_url: config.invitation_base_url,
             hosts: config.hosts,
+            test_roots: config.test_roots,
             ..Default::default()
         })?;
         for protocol in crate::wallet::protocols(&link) {
