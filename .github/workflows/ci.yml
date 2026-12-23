@@ -16,6 +16,9 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    env:
+      # Linking several test binaries at once with debug info runs an 8 GB machine out of memory
+      CARGO_PROFILE_DEV_DEBUG: "0"
     steps:
       - uses: actions/checkout@v7
       - name: Libraries for Tauri and the keychain
@@ -41,6 +44,6 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # Runs the Credo and trust registry interop tests. Those that need Utopia World's repositories, a CA with
       # did-com-o-tron, or a deployed mediator skip.
-      - run: cargo test --workspace --locked
+      - run: cargo test --workspace --locked -j 2
         env:
           OWT_REQUIRE_INTEROP: "1"
