@@ -168,20 +168,11 @@ impl Agent {
         };
         let mut message = Message::new(ISSUE_CREDENTIAL_REQUEST, json!({})).thid(exchange.thid.clone());
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_UTOPIA_REQUEST, request)]);
-        // Before sending: the credential can be back before `send` is
-        let sent = self.move_credential_exchange(&exchange.id, CredentialExchangeState::OfferReceived, |e| {
-            e.state = CredentialExchangeState::RequestSent;
-            e.holder_key_id = Some(key_id);
-        })?;
-        if let Err(error) = self.send(&exchange.connection_id, message).await {
-            let _ = self.move_credential_exchange(&exchange.id, CredentialExchangeState::RequestSent, |e| e.state = CredentialExchangeState::OfferReceived);
-            return Err(error);
-        }
-        Ok(sent)
+        self.send_credential_request(&exchange, message, Some(key_id)).await
     }
 
     /// Change an exchange that is still in state `from`.
-    fn move_credential_exchange(&self, id: &str, from: CredentialExchangeState, change: impl FnOnce(&mut CredentialExchange)) -> Result<CredentialExchange> {
+    pub(crate) fn move_credential_exchange(&self, id: &str, from: CredentialExchangeState, change: impl FnOnce(&mut CredentialExchange)) -> Result<CredentialExchange> {
         let mut state = from;
         let exchange = self.update_credential_exchange(id, |e| {
             state = e.state;
@@ -192,7 +183,7 @@ impl Agent {
         if state == from { Ok(exchange) } else { Err(problem(format!("the exchange is {state:?}, not {from:?}"))) }
     }
 
-    fn move_proof_exchange(&self, id: &str, from: ProofExchangeState, change: impl FnOnce(&mut ProofExchange)) -> Result<ProofExchange> {
+    pub(crate) fn move_proof_exchange(&self, id: &str, from: ProofExchangeState, change: impl FnOnce(&mut ProofExchange)) -> Result<ProofExchange> {
         let mut state = from;
         let exchange = self.update_proof_exchange(id, |e| {
             state = e.state;
@@ -324,20 +315,7 @@ impl Agent {
         .await?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_UTOPIA_PRESENTATION, presentation)]);
-        let shared = serde_json::to_value(&preview).unwrap_or_default();
-        // Before sending: the verifier's answer can be back before `send` is
-        let sent = self.move_proof_exchange(&exchange.id, ProofExchangeState::RequestReceived, |e| {
-            e.state = ProofExchangeState::PresentationSent;
-            e.shared = Some(shared);
-        })?;
-        if let Err(error) = self.send(&exchange.connection_id, message).await {
-            let _ = self.move_proof_exchange(&exchange.id, ProofExchangeState::PresentationSent, |e| {
-                e.state = ProofExchangeState::RequestReceived;
-                e.shared = None;
-            });
-            return Err(error);
-        }
-        Ok(sent)
+        self.send_presentation(&exchange, message, &preview).await
     }
 
     // --- Status ---------------------------------------------------------------------------------------------------

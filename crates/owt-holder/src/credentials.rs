@@ -452,11 +452,42 @@ impl Agent {
             store.data.holder_keys.push(key);
             store.save()?;
         }
-        self.send(&exchange.connection_id, message).await?;
-        self.update_credential_exchange(exchange_id, |e| {
+        self.send_credential_request(&exchange, message, holder_key_id).await
+    }
+
+    /// Send the request that answers an offer. The exchange says so before it is sent: the credential can be back before
+    /// `send` is.
+    pub(crate) async fn send_credential_request(&self, exchange: &CredentialExchange, message: Message, holder_key_id: Option<String>) -> Result<CredentialExchange> {
+        let sent = self.move_credential_exchange(&exchange.id, CredentialExchangeState::OfferReceived, |e| {
             e.state = CredentialExchangeState::RequestSent;
             e.holder_key_id = holder_key_id;
-        })
+        })?;
+        if let Err(error) = self.send(&exchange.connection_id, message).await {
+            let _ = self.move_credential_exchange(&exchange.id, CredentialExchangeState::RequestSent, |e| {
+                e.state = CredentialExchangeState::OfferReceived;
+                e.holder_key_id = exchange.holder_key_id.clone();
+            });
+            return Err(error);
+        }
+        Ok(sent)
+    }
+
+    /// Send the presentation that answers a request, showing what `preview` says. As with
+    /// [`Self::send_credential_request`], the answer can be back before `send` is.
+    pub(crate) async fn send_presentation(&self, exchange: &ProofExchange, message: Message, preview: &impl Serialize) -> Result<ProofExchange> {
+        let shared = serde_json::to_value(preview).unwrap_or_default();
+        let sent = self.move_proof_exchange(&exchange.id, ProofExchangeState::RequestReceived, |e| {
+            e.state = ProofExchangeState::PresentationSent;
+            e.shared = Some(shared);
+        })?;
+        if let Err(error) = self.send(&exchange.connection_id, message).await {
+            let _ = self.move_proof_exchange(&exchange.id, ProofExchangeState::PresentationSent, |e| {
+                e.state = ProofExchangeState::RequestReceived;
+                e.shared = None;
+            });
+            return Err(error);
+        }
+        Ok(sent)
     }
 
     pub async fn decline_credential_offer(&self, exchange_id: &str, reason: Option<&str>) -> Result<CredentialExchange> {
@@ -711,12 +742,7 @@ impl Agent {
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
-        self.send(&exchange.connection_id, message).await?;
-        let shared = serde_json::to_value(&preview).unwrap();
-        self.update_proof_exchange(exchange_id, |e| {
-            e.state = ProofExchangeState::PresentationSent;
-            e.shared = Some(shared);
-        })
+        self.send_presentation(&exchange, message, &preview).await
     }
 
     /// A DCQL `vp_token`: for each Credential Query, the chosen credential with only the claims asked for, and a
