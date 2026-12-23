@@ -110,9 +110,7 @@ impl WalletKey {
         if jwk.get("alg").and_then(Value::as_str) != Some(ALG) || jwk.get("use").is_some_and(|r#use| r#use != "enc") {
             return Err(wrong(format!("the jwk is not for {ALG}")));
         }
-        if asked.get("zip").is_some() {
-            return Err(wrong("compression is not supported"));
-        }
+        // It may ask for compression, with `zip`: the response's header says that there is none
         let enc = asked.get("enc").and_then(Value::as_str).unwrap_or_default();
         let key = Self { jwk: jwk.clone(), enc: enc.into() };
         // Found out now, and not once there is a credential that can't be handed over

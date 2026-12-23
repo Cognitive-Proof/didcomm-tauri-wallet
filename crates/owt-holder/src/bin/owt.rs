@@ -18,7 +18,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use anyhow::{bail, Context};
-use owt_holder::{backup, Agent, AgentConfig, SlotKind, Unlock};
+use owt_holder::{backup, Agent, AgentConfig, SlotKind, TransactionType, Unlock};
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const HELP: &str = "\
@@ -49,8 +49,10 @@ commands:
   collect [offer]               ask issuers again for the credentials they give later (also done now and then)
   proofs                        list proof requests and exchanges
   preview <id> [query=cred …]   what answering a proof request would share
-  present <id> [query=cred …]   answer a proof request (optionally choosing a credential per DCQL query or
-                                Presentation Exchange input descriptor)
+  present <id> [query=cred …] [--agree]
+                                answer a proof request (optionally choosing a credential per DCQL query or
+                                Presentation Exchange input descriptor); --agree if it also asks you to agree to
+                                something, such as a payment
   decline-proof <id> [reason]   decline a proof request
   trusted                       list the certificates X.509 verifiers are trusted through
   trust <file> [verifiers|issuers|both|signing]
@@ -103,7 +105,7 @@ struct Args {
 }
 
 fn parse_args() -> anyhow::Result<Args> {
-    let mut config = AgentConfig { data_file: Some(PathBuf::from("wallet.owt.json")), hosts: owt_holder::Hosts::from_env(), ..Default::default() };
+    let mut config = AgentConfig { data_file: Some(PathBuf::from("wallet.owt.json")), hosts: owt_holder::Hosts::from_env(), transaction_types: TransactionType::known(), ..Default::default() };
     let mut bind = Some(SocketAddr::from(([127, 0, 0, 1], 7070)));
     let mut mediator = None;
     let mut restore = None;
@@ -607,9 +609,12 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             }
         }
         "preview" | "present" if rest.first().is_some_and(|id| agent.openid_requests().iter().any(|r| r.id.starts_with(id))) => {
-            let [id, picks @ ..] = rest.as_slice() else { bail!("{command} <id> [query=credential …]") };
+            let agreed = rest.contains(&"--agree");
+            let rest: Vec<&str> = rest.iter().copied().filter(|word| *word != "--agree").collect();
+            let [id, picks @ ..] = rest.as_slice() else { bail!("{command} <id> [query=credential …] [--agree]") };
             let id = find_id("request", agent.openid_requests().into_iter().map(|r| r.id), id)?;
             let chosen = choices(agent, picks)?;
+            let request = agent.openid_request(&id)?;
             let preview = agent.openid_request_preview(&id, &chosen)?;
             let shown = preview.iter().map(|(query, shared)| (query.clone(), shared.credential_id.clone())).collect();
             for (query, shared) in preview {
@@ -617,8 +622,14 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
                 for (path, value) in shared.disclosed {
                     println!("    {} = {value}", serde_json::to_string(&path)?);
                 }
+                for place in shared.agrees_to {
+                    println!("    agrees to: {}", transaction_text(&request.transactions[place]));
+                }
             }
             if command == "present" {
+                if !request.transactions.is_empty() && !agreed {
+                    bail!("this agrees to more than sharing (see above): add --agree if you do");
+                }
                 let sent = agent.accept_openid_request(&id, &shown).await?;
                 println!("presentation sent{}", sent.redirect_uri.map(|u| format!("; the verifier continues at {u}")).unwrap_or_default());
             }
@@ -869,4 +880,12 @@ fn print_openid_request(request: &owt_holder::OpenIdRequest) {
         request.dcql_query,
         request.error.as_deref().unwrap_or_default()
     );
+    for transaction in &request.transactions {
+        println!("          asks you to agree to: {}", transaction_text(transaction));
+    }
+}
+
+fn transaction_text(transaction: &owt_holder::Transaction) -> String {
+    let details: Vec<String> = transaction.details.iter().map(|(label, value)| format!("{label}: {value:?}")).collect();
+    format!("{}: {}", transaction.title, details.join(", "))
 }

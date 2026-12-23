@@ -242,6 +242,22 @@ fn app_commands_against_credo() {
         (session["state"] == "ResponseVerified").then_some(())
     });
     assert_eq!(ok(&w, "openid_requests", json!({}))[0]["state"], "presentation-sent");
+    // One to agree to a payment with
+    let payment = json!({
+        "type": "org.waltid.transaction-data.payment-authorization", "credential_ids": ["membership"],
+        "merchant_name": "Shop", "amount": "42.00", "currency": "EUR",
+    });
+    let created = credo.call("POST", "/oid4vp/request", json!({ "dcqlQuery": query, "transactionData": [payment] }));
+    let request = ok(&w, "receive_openid_request", json!({ "link": created["request"] }));
+    assert_eq!(request["transactions"][0]["title"], "Payment");
+    assert_eq!(request["transactions"][0]["details"], json!([["Pay to", "Shop"], ["Amount", "42.00"], ["Currency", "EUR"]]));
+    let preview = ok(&w, "openid_request_preview", json!({ "id": request["id"] }));
+    assert_eq!(preview["membership"]["agrees_to"], json!([0]));
+    ok(&w, "present_openid_request", json!({ "id": request["id"], "chosen": shown(&preview) }));
+    poll("Credo to verify the payment", || {
+        let session = credo.call("POST", "/oid4vp/session", json!({ "id": created["sessionId"] }));
+        (session["transactionData"][0]["decoded"] == payment).then_some(())
+    });
 
     // A file on disk, encrypted; opens again only with the passphrase
     drop(w);

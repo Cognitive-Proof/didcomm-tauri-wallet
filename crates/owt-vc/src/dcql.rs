@@ -247,9 +247,10 @@ impl CredentialQuery {
     pub fn match_credential(&self, candidate: &Candidate<'_>) -> Option<Match> {
         if self.format == MDOC_FORMAT {
             use crate::path::PathElement::Key;
-            let claims = self.claims.as_ref()?;
+            // No claims: just the document, without any of its elements (OpenID4VP, 6.4.1)
+            let malformed = |claims: &Vec<ClaimsQuery>| claims.is_empty() || claims.iter().any(|q| !matches!(q.path.as_slice(), [Key(_), Key(_)]));
             if candidate.format != self.format || self.meta.as_ref()?.get("doctype_value")?.as_str()? != candidate.vct
-                || claims.is_empty() || claims.iter().any(|q| !matches!(q.path.as_slice(), [Key(_), Key(_)])) {
+                || self.claims.as_ref().is_some_and(malformed) {
                 return None;
             }
         } else if self.format != SD_JWT_VC_FORMAT || candidate.format != SD_JWT_VC_FORMAT {
@@ -394,6 +395,16 @@ mod tests {
         let query = DcqlQuery::parse(&json!({ "credentials": [{ "id": "d", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://example.org/diploma"] } }] })).unwrap();
         let selected = query.select(&candidates(&id, &diploma), &BTreeMap::new()).unwrap();
         assert_eq!(selected["d"], Match { credential_id: "c2".into(), disclose: vec![] });
+    }
+
+    #[test]
+    fn an_mdoc_can_be_asked_for_without_claims() {
+        let claims = json!({ "org.iso.18013.5.1": { "given_name": "Ann" } });
+        let licence = Candidate { id: "mdl", format: MDOC_FORMAT, vct: "org.iso.18013.5.1.mDL", claims: &claims, holder_bound: true };
+        let query = |doctype: &str| json!({ "credentials": [{ "id": "x", "format": "mso_mdoc", "meta": { "doctype_value": doctype } }] });
+        let asked = DcqlQuery::parse(&query("org.iso.18013.5.1.mDL")).unwrap();
+        assert_eq!(asked.credentials[0].match_credential(&licence).unwrap().disclose, Vec::<ClaimPath>::new());
+        assert!(DcqlQuery::parse(&query("org.example.other")).unwrap().credentials[0].match_credential(&licence).is_none());
     }
 
     #[test]

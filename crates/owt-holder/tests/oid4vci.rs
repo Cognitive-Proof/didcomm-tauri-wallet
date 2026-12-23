@@ -39,6 +39,9 @@ struct Inner {
     events: Vec<String>,
     /// Encrypt answers, when asked to.
     encrypts: bool,
+    dpop_algs: Vec<&'static str>,
+    /// The DPoP proofs that came with credential requests.
+    dpop: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -78,12 +81,14 @@ impl Issuer {
             asked: vec![],
             events: vec![],
             encrypts: true,
+            dpop_algs: vec!["EdDSA"],
+            dpop: vec![],
         };
         let issuer = Self { url, inner: Arc::new(Mutex::new(inner)) };
         let app = Router::new()
             .route("/.well-known/openid-credential-issuer", get(|State(i): State<Issuer>| async move { Json(i.lock().metadata.clone()) }))
             .route("/.well-known/oauth-authorization-server", get(|State(i): State<Issuer>| async move {
-                Json(json!({ "issuer": i.url, "token_endpoint": format!("{}/token", i.url), "dpop_signing_alg_values_supported": ["EdDSA"] }))
+                Json(json!({ "issuer": i.url, "token_endpoint": format!("{}/token", i.url), "dpop_signing_alg_values_supported": i.lock().dpop_algs }))
             }))
             .route("/token", post(token))
             .route("/credential", post(|s: State<Issuer>, h: HeaderMap, b: Bytes| credential(s, "credential", h, b)))
@@ -151,6 +156,7 @@ async fn credential(State(issuer): State<Issuer>, path: &str, headers: HeaderMap
         serde_json::from_slice(&body).unwrap()
     };
     let token = headers["authorization"].to_str().unwrap().strip_prefix("DPoP ").unwrap().to_string();
+    inner.dpop.push(headers["dpop"].to_str().unwrap().into());
     inner.asked.push((path.to_string(), token, request.clone()));
     let Some(answer) = inner.answers.pop_front() else { return refuse("unexpected") };
     let (status, body) = answer(&request);
@@ -205,6 +211,45 @@ async fn copies_may_come_in_any_order_and_fewer_than_asked_for() {
     let copies: Vec<usize> = wallet.credentials().iter().map(|c| c.copies).collect();
     assert_eq!(copies, [3, 2, 1, 10]);
     assert_eq!(issuer.lock().events, ["credential_accepted"; 4]);
+}
+
+/// Ed25519 has two names (RFC 9864): the wallet uses the one the issuer knows.
+#[tokio::test]
+async fn algorithms_go_by_the_name_the_issuer_lists() {
+    let alg = |jwt: &str| serde_json::from_slice::<Value>(&b64url_decode(jwt.split('.').next().unwrap()).unwrap()).unwrap()["alg"].clone();
+    for (listed, expected) in [(vec!["Ed25519", "ES256"], "ES256"), (vec!["EdDSA", "Ed25519"], "Ed25519"), (vec!["EdDSA"], "EdDSA"), (vec!["ES256"], "ES256")] {
+        let issuer = Issuer::start().await;
+        {
+            let mut inner = issuer.lock();
+            inner.metadata["credential_configurations_supported"]["a"]["proof_types_supported"]["jwt"]["proof_signing_alg_values_supported"] = json!(listed);
+            inner.dpop_algs = listed;
+        }
+        issuer.gives(|_| {});
+        let wallet = wallet();
+        assert_eq!(issuer.offer(&wallet, &["a"]).await.state, OpenIdOfferState::Done, "{expected}");
+        {
+            let inner = issuer.lock();
+            assert_eq!((alg(inner.asked[0].2["proofs"]["jwt"][0].as_str().unwrap()), alg(&inner.dpop[0])), (json!(expected), json!(expected)));
+        }
+        // Only a verifier that takes signatures by the key it is bound to gets the credential
+        for (takes, answered) in [(json!(["ES256"]), expected == "ES256"), (json!(["Ed25519", "ES384"]), expected != "ES256"), (json!(null), true)] {
+            let mut link = url::Url::parse("openid4vp://").unwrap();
+            let query = json!({ "credentials": [{ "id": "a", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] } }] });
+            link.query_pairs_mut()
+                .append_pair("client_id", "redirect_uri:https://verifier.example/post")
+                .append_pair("response_type", "vp_token")
+                .append_pair("response_mode", "direct_post")
+                .append_pair("response_uri", "https://verifier.example/post")
+                .append_pair("nonce", "n")
+                .append_pair("dcql_query", &query.to_string())
+                .append_pair("client_metadata", &json!({ "vp_formats_supported": { "dc+sd-jwt": { "kb-jwt_alg_values": takes } } }).to_string());
+            let request = wallet.receive_openid_request(link.as_str()).await.unwrap();
+            match wallet.openid_request_preview(&request.id, &Default::default()) {
+                Ok(_) => assert!(answered, "{expected} to {takes}"),
+                Err(error) => assert!(!answered && error.to_string().contains("doesn't take"), "{expected} to {takes}: {error}"),
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -398,4 +443,33 @@ async fn requests_and_answers_are_encrypted_when_the_issuer_can() {
     issuer.lock().metadata["credential_request_encryption"] = json!({ "jwks": { "keys": [] }, "enc_values_supported": ["A256GCM"], "encryption_required": true });
     let offer = wallet.receive_openid_offer(&issuer.link(&["a"])).await.unwrap();
     assert!(offer.credentials[0].unsupported.as_ref().unwrap().contains("insists on encryption"));
+}
+
+/// An issuer at `/tenant/`, with a slash at the end, whose authorization server says that it is `server`.
+async fn tenant(server: impl Fn(&str) -> String) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/tenant/", listener.local_addr().unwrap());
+    let metadata = json!({
+        "credential_issuer": url, "credential_endpoint": format!("{url}credential"),
+        "credential_configurations_supported": { "a": { "format": "dc+sd-jwt", "vct": "https://example.org/a" } },
+    });
+    let ours = json!({ "issuer": server(&url), "token_endpoint": format!("{url}token") });
+    let app = Router::new()
+        // OpenID4VCI keeps the slash, and RFC 8414 drops it
+        .route("/.well-known/openid-credential-issuer/tenant/", get(|| async { Json(metadata) }))
+        .route("/.well-known/oauth-authorization-server/tenant", get(|| async { Json(ours) }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let offer = json!({ "credential_issuer": url, "credential_configuration_ids": ["a"], "grants": { "urn:ietf:params:oauth:grant-type:pre-authorized_code": { "pre-authorized_code": "code" } } });
+    url::Url::parse_with_params("openid-credential-offer://", [("credential_offer", offer.to_string())]).unwrap().to_string()
+}
+
+#[tokio::test]
+async fn metadata_must_be_that_of_who_was_asked() {
+    let wallet = wallet();
+    let good = tenant(|url| url.to_string()).await;
+    assert!(wallet.receive_openid_offer(&good).await.is_ok());
+    let without_slash = tenant(|url| url.trim_end_matches('/').to_string()).await;
+    assert!(wallet.receive_openid_offer(&without_slash).await.is_ok());
+    let other = tenant(|_| "https://elsewhere.example".into()).await;
+    assert!(wallet.receive_openid_offer(&other).await.unwrap_err().to_string().contains("another server"));
 }

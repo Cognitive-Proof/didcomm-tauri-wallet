@@ -22,7 +22,8 @@ use crate::lists::{Entry, Place};
 use crate::{invalid, Inner, Issuer};
 
 /// An mdoc can't do without an end to its validity.
-const MDOC_VALIDITY: u64 = 90 * 24 * 60 * 60;
+const HOUR: u64 = 60 * 60;
+const MDOC_VALIDITY: u64 = 90 * 24 * HOUR;
 
 /// Whom a credential is for: who holds this key.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -229,13 +230,15 @@ impl Inner {
             Format::Mdoc { doc_type, types } => {
                 let Named::Certificate { chain, .. } = &kind.signer.named else { unreachable!("checked at the start") };
                 let holder = holder.ok_or_else(|| problem("an mdoc is issued to a holder's key"))?;
-                let until = now + kind.validity.map_or(MDOC_VALIDITY, |validity| validity.as_secs());
+                let validity = kind.validity.map_or(MDOC_VALIDITY, |validity| validity.as_secs());
+                let (from, counted_from) = rounded(now, Some(validity), chain[0].not_before());
+                let until = counted_from + validity;
                 let document = mdoc::Document {
                     doc_type,
                     claims: claims.as_object().ok_or_else(|| problem("the elements of an mdoc are not an object"))?,
                     types,
                     device: &holder.key,
-                    valid_from: now,
+                    valid_from: from,
                     // No longer than its signer's certificate
                     valid_until: until.min(chain[0].not_after()),
                     status: places.first().map(|place| (place.uri.as_str(), place.entry.index)),
@@ -291,9 +294,15 @@ impl Inner {
             all.insert("iss".into(), json!(iss));
         }
         all.insert("vct".into(), json!(vct));
-        all.insert("iat".into(), json!(now));
-        if let Some(validity) = kind.validity {
-            all.insert("exp".into(), json!(now + validity.as_secs()));
+        let validity = kind.validity.map(|validity| validity.as_secs());
+        let earliest = match &kind.signer.named {
+            Named::Did(_) => 0,
+            Named::Certificate { chain, .. } => chain[0].not_before(),
+        };
+        let (from, counted_from) = rounded(now, validity, earliest);
+        all.insert("iat".into(), json!(from));
+        if let Some(validity) = validity {
+            all.insert("exp".into(), json!(counted_from + validity));
         }
         all.extend(given.clone());
         Ok(all)
@@ -391,6 +400,14 @@ impl Inner {
     }
 }
 
+/// The times to put into a credential issued `now`: from when, and what its validity counts from. To the second they would
+/// tell verifiers which credentials were issued together (RFC 9901, section 10.1), so they are those of the last full hour;
+/// but one that is valid for less than a day ends when it was meant to. `earliest`: when its signer's certificate begins.
+fn rounded(now: u64, validity: Option<u64>, earliest: u64) -> (u64, u64) {
+    let from = (now - now % HOUR).max(earliest).min(now);
+    (from, if validity.is_some_and(|validity| validity < 24 * HOUR) { now } else { from })
+}
+
 /// SD-JWT's own names, in claims at any depth.
 fn reserved(claims: &Value) -> Option<&'static str> {
     match claims {
@@ -426,5 +443,22 @@ pub(crate) fn hidden(disclosable: &Disclosable, claims: &Map<String, Value>) -> 
             }
             Ok(found)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{rounded, HOUR};
+
+    #[test]
+    fn times_are_those_of_the_last_full_hour() {
+        let now = 1000 * HOUR + 1234;
+        assert_eq!(rounded(now, Some(24 * HOUR), 0), (1000 * HOUR, 1000 * HOUR));
+        assert_eq!(rounded(now, None, 0), (1000 * HOUR, 1000 * HOUR));
+        // Credentials that end soon don't end sooner
+        assert_eq!(rounded(now, Some(HOUR), 0), (1000 * HOUR, now));
+        // Not before the certificate, nor after now if that isn't valid yet
+        assert_eq!(rounded(now, None, now - 10), (now - 10, now - 10));
+        assert_eq!(rounded(now, None, now + 10), (now, now));
     }
 }

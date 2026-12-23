@@ -42,7 +42,7 @@ fn url_host(url: &str) -> Option<&str> {
     Some(host.split(':').next().unwrap_or(host)).filter(|h| !h.is_empty())
 }
 
-fn sha256_b64url(data: &[u8]) -> String {
+pub(crate) fn sha256_b64url(data: &[u8]) -> String {
     b64url_encode(Sha256::digest(data))
 }
 
@@ -110,7 +110,7 @@ pub struct VerifiedSdJwt {
     /// An X.509 issuer's certificate chain (`x5c`, base64 DER, leaf first); empty for a DID issuer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub issuer_x5c: Vec<String>,
-    /// The claims with every disclosure applied (no `_sd`, `_sd_alg`).
+    /// The claims with every disclosure applied (no `_sd`, `_sd_alg`), and without an `iss` that nothing proves.
     pub claims: Map<String, Value>,
     /// For each disclosure, in order, the path of the claim it discloses.
     pub disclosure_paths: Vec<ClaimPath>,
@@ -122,6 +122,10 @@ pub struct KeyBinding<'a> {
     pub nonce: &'a str,
     /// The holder key (Ed25519 or P-256), as the credential's `cnf` names it.
     pub key: &'a SigningKey,
+    /// The algorithms the verifier takes (`kb-jwt_alg_values`), for the name it knows the key's by. Empty: it doesn't say.
+    pub algs: &'a [String],
+    /// The transaction data the holder agrees to, each as the verifier sent it (see [`crate::transaction`]).
+    pub transactions: &'a [String],
 }
 
 impl SdJwt {
@@ -158,8 +162,9 @@ impl SdJwt {
 
     /// Verify an SD-JWT VC as issued, at `now`: its `typ`, the issuer's signature, validity times, and that every
     /// disclosure belongs to it. The issuer signs with a key of its DID that may sign credentials (assertionMethod),
-    /// or with an X.509 certificate (`x5c`) whose chain leads to one of `issuer_anchors`, and which names the `iss`
-    /// URL, if there is one (a URI, or a DNS name of its host, in its Subject Alternative Name).
+    /// or with an X.509 certificate (`x5c`) whose chain leads to one of `issuer_anchors`. The issuer is then the subject
+    /// of that certificate: an `iss` URL counts only if the certificate names it too (a URI, or a DNS name of its host,
+    /// in its Subject Alternative Name), as anyone with a certificate by that CA can write any `iss`.
     pub fn verify_with(&self, resolver: &dyn DidResolver, issuer_anchors: &[Certificate], now: u64) -> Result<VerifiedSdJwt> {
         let header = &self.jwt.header;
         let typ = header.get("typ").and_then(Value::as_str);
@@ -175,15 +180,11 @@ impl SdJwt {
             }
             let iss = match self.jwt.claim("iss") {
                 Some(iss) if iss.starts_with("did:") => return Err(invalid("an issuer named by a DID signed with an X.509 certificate")),
-                Some(iss) => {
-                    let named = leaf.uris().iter().any(|u| u == iss) || url_host(iss).is_some_and(|host| leaf.dns_names().iter().any(|d| d.eq_ignore_ascii_case(host)));
-                    if !named {
-                        return Err(invalid(format!("the certificate of {} doesn't name the issuer {iss}", leaf.subject())));
-                    }
+                Some(iss) if leaf.uris().iter().any(|u| u == iss) || url_host(iss).is_some_and(|host| leaf.dns_names().iter().any(|d| d.eq_ignore_ascii_case(host))) => {
                     iss.to_string()
                 }
-                // No iss: the certificate names the issuer
-                None => leaf.common_name().unwrap_or_else(|| leaf.subject()),
+                // By a name that nobody takes for a URL or DID
+                _ => leaf.common_name().filter(|name| !name.contains(':')).unwrap_or_else(|| leaf.subject()),
             };
             self.jwt.verify(&leaf.public_key()?)?;
             (iss, format!("x5c:{}", leaf.sha256()), chain.iter().map(Certificate::to_base64).collect())
@@ -214,7 +215,10 @@ impl SdJwt {
                 return Err(invalid("the credential is not valid yet"));
             }
         }
-        let (claims, disclosure_paths) = self.process()?;
+        let (mut claims, disclosure_paths) = self.process()?;
+        if claims.get("iss").is_some_and(|claimed| *claimed != iss) {
+            claims.shift_remove("iss");
+        }
         Ok(VerifiedSdJwt { compact: self.without_kb(), vct, iss, issuer_kid: kid, issuer_x5c, claims, disclosure_paths })
     }
 
@@ -348,8 +352,9 @@ impl VerifiedSdJwt {
             out.push('~');
         }
         if let Some(kb) = key_binding {
-            let header = json!({ "typ": KB_TYP, "alg": kb.key.alg() });
-            let payload = json!({ "iat": now_seconds(), "aud": kb.audience, "nonce": kb.nonce, "sd_hash": sha256_b64url(out.as_bytes()) });
+            let header = json!({ "typ": KB_TYP, "alg": kb.key.alg_among(kb.algs) });
+            let mut payload = crate::transaction::claims(kb.transactions);
+            payload.extend([("iat", json!(now_seconds())), ("aud", json!(kb.audience)), ("nonce", json!(kb.nonce)), ("sd_hash", json!(sha256_b64url(out.as_bytes())))].map(|(k, v)| (k.to_string(), v)));
             let input = format!("{}.{}", b64url_encode(serde_json::to_vec(&header)?), b64url_encode(serde_json::to_vec(&payload)?));
             let signature = kb.key.sign(input.as_bytes());
             out.push_str(&format!("{input}.{}", b64url_encode(signature)));
@@ -555,9 +560,17 @@ mod tests {
     fn presents_a_selection_with_key_binding() {
         let (compact, holder) = issued();
         let vc = SdJwt::parse(&compact).unwrap().verify(&LocalResolver).unwrap();
-        let kb = KeyBinding { audience: "didcomm:did:example:verifier", nonce: "n-1", key: &holder };
+        let kb = KeyBinding { audience: "didcomm:did:example:verifier", nonce: "n-1", key: &holder, algs: &[], transactions: &[] };
         let presentation = vc.present(&[path(json!(["given_name"])), path(json!(["address", "street"]))], Some(kb)).unwrap();
         verify_key_binding(&presentation, &holder.public(), "didcomm:did:example:verifier", "n-1").unwrap();
+        // Under the name the verifier knows the algorithm by
+        for (listed, alg) in [(&["Ed25519", "ES256"][..], "Ed25519"), (&["EdDSA", "Ed25519"], "Ed25519"), (&["EdDSA"], "EdDSA"), (&["ES256"], "EdDSA")] {
+            let algs: Vec<String> = listed.iter().map(ToString::to_string).collect();
+            let kb = KeyBinding { audience: "didcomm:did:example:verifier", nonce: "n-1", key: &holder, algs: &algs, transactions: &[] };
+            let presentation = vc.present(&[], Some(kb)).unwrap();
+            assert_eq!(Jwt::parse(presentation.rsplit('~').next().unwrap()).unwrap().header["alg"], alg);
+            verify_key_binding(&presentation, &holder.public(), "didcomm:did:example:verifier", "n-1").unwrap();
+        }
         assert!(verify_key_binding(&presentation, &holder.public(), "didcomm:did:example:verifier", "other").is_err());
 
         // What a verifier sees: the chosen claims, the object holding one of them, nothing else selective
@@ -577,7 +590,7 @@ mod tests {
             let did = did_key(&holder.public());
             let (compact, holder) = issued_to(holder);
             let vc = SdJwt::parse(&compact).unwrap().verify(&LocalResolver).unwrap();
-            let presentation = vc.present(&[path(json!(["given_name"]))], Some(KeyBinding { audience: expected.audience, nonce: "n-1", key: &holder })).unwrap();
+            let presentation = vc.present(&[path(json!(["given_name"]))], Some(KeyBinding { audience: expected.audience, nonce: "n-1", key: &holder, algs: &[], transactions: &[] })).unwrap();
             let (seen, by) = check(&presentation, expected, now).unwrap();
             assert_eq!(by.as_deref(), Some(did.as_str()));
             assert!(seen.claims.contains_key("given_name") && !seen.claims.contains_key("family_name"));
@@ -585,7 +598,7 @@ mod tests {
             assert!(check(&presentation, ExpectedBinding { audience: "didcomm:did:example:other", ..expected }, now).is_err(), "for another verifier");
             assert!(check(&presentation, ExpectedBinding { since: now + 1000, ..expected }, now + 1000).is_err(), "made before we asked");
             assert!(check(&presentation, expected, now - 1000).is_err(), "made in the future");
-            let thief = vc.present(&[], Some(KeyBinding { audience: expected.audience, nonce: "n-1", key: &Ed25519KeyPair::generate().into() })).unwrap();
+            let thief = vc.present(&[], Some(KeyBinding { audience: expected.audience, nonce: "n-1", key: &Ed25519KeyPair::generate().into(), algs: &[], transactions: &[] })).unwrap();
             assert!(check(&thief, expected, now).is_err(), "signed by another key");
             // Another selection than the one signed for
             let (_, kb) = presentation.rsplit_once('~').unwrap();
@@ -611,7 +624,7 @@ mod tests {
     fn key_binding_with_a_p256_holder() {
         let (compact, holder) = issued_to(owt_didcomm::P256KeyPair::generate().into());
         let vc = SdJwt::parse(&compact).unwrap().verify(&LocalResolver).unwrap();
-        let kb = KeyBinding { audience: "x509_san_dns:verifier.example", nonce: "n-2", key: &holder };
+        let kb = KeyBinding { audience: "x509_san_dns:verifier.example", nonce: "n-2", key: &holder, algs: &[], transactions: &[] };
         let presentation = vc.present(&[path(json!(["given_name"]))], Some(kb)).unwrap();
         let kb_jwt = presentation.rsplit('~').next().unwrap();
         assert_eq!(Jwt::parse(kb_jwt).unwrap().header["alg"], "ES256");

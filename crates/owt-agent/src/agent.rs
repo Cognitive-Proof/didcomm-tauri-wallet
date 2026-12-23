@@ -52,6 +52,8 @@ pub struct AgentConfig {
     pub invitation_base_url: String,
     /// Published hosts served on this machine instead (local runs).
     pub hosts: crate::web::Hosts,
+    /// CAs (PEM) to trust for https besides the public ones, for tests against services with certificates of their own.
+    pub test_roots: Vec<String>,
 }
 
 impl Default for AgentConfig {
@@ -68,6 +70,7 @@ impl Default for AgentConfig {
             basic_messages: true,
             invitation_base_url: "https://owt.invalid/".into(),
             hosts: Default::default(),
+            test_roots: vec![],
         }
     }
 }
@@ -212,7 +215,7 @@ impl OutOfBandInvitation {
 impl Agent {
     /// An agent that speaks the core protocols; [`Self::register`] adds others.
     pub fn new(config: AgentConfig) -> Result<Self> {
-        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
+        let http = crate::web::trusting(reqwest::Client::builder().timeout(Duration::from_secs(30)), &config.test_roots)?.build()?;
         let (events, _) = broadcast::channel(256);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -226,7 +229,7 @@ impl Agent {
                 reports_unsupported: config.reports_unsupported,
                 invitation_base_url: config.invitation_base_url,
                 http,
-                web: crate::web::Web::new(config.hosts)?,
+                web: crate::web::Web::new(config.hosts, &config.test_roots)?,
                 ws: WsPool::default(),
                 events,
                 protocols: RwLock::new(crate::protocol::core(config.basic_messages)),

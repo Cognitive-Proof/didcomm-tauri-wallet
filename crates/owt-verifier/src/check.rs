@@ -12,6 +12,7 @@ use owt_vc::mdoc::{DeviceResponse, Handover, VerifiedMdoc};
 use owt_vc::pex::{self, PresentationDefinition, LDP_VC};
 use owt_vc::sdjwt::{verify_presentation, x5c_chain, ExpectedBinding, SdJwt};
 use owt_vc::time::parse_datetime;
+use owt_vc::transaction;
 use owt_vc::x509::Certificate;
 use owt_vc::{VerifiedLdCredential, VerifiedSdJwt};
 use serde_json::{Map, Value};
@@ -68,6 +69,8 @@ struct Checked {
     trust: IssuerTrust,
     /// What its certificates, if any, were verified with.
     anchors: Vec<Certificate>,
+    /// The hashes of the transaction data its holder agreed to with it.
+    agreed: Vec<String>,
 }
 
 impl Checked {
@@ -126,7 +129,8 @@ impl Inner {
             presented.entry(id.clone()).or_default().push(candidate);
         }
         query.check(&presented).map_err(invalid)?;
-        Ok(self.report(agent, checked).await)
+        let agreed_to = agreements(session, &checked)?;
+        Ok(self.report(agent, checked, agreed_to).await)
     }
 
     async fn check_sd_jwt(&self, agent: &Agent, session: &SessionRecord, presentation: &str, bound: bool) -> Result<Checked> {
@@ -143,7 +147,8 @@ impl Inner {
         let dids = Dids::fetch(agent, [issuer, holder]).await;
         let expected = ExpectedBinding { audience: &session.audience, nonce: &session.nonce, since: session.created_at, required: bound };
         let (credential, holder) = verify_presentation(presentation, &dids, &anchors, &expected, now).map_err(invalid)?;
-        Ok(Checked { credential: Genuine::SdJwt(credential), holder, trust, anchors })
+        let agreed = transaction::agreed_hashes(presentation).map_err(invalid)?;
+        Ok(Checked { credential: Genuine::SdJwt(credential), holder, trust, anchors, agreed })
     }
 
     fn check_mdoc(&self, session: &SessionRecord, presentation: &str) -> Result<Checked> {
@@ -155,7 +160,7 @@ impl Inner {
         let key = encryption.as_ref().map(|key| key.public().to_jwk());
         let handover = Handover { client_id: &session.audience, nonce: &session.nonce, response_uri, encryption_key: key.as_ref() };
         let (credential, device) = response.verify(&handover, &anchors, now).map_err(invalid)?;
-        Ok(Checked { credential: Genuine::Mdoc(credential), holder: Some(did_key(&device)), trust, anchors })
+        Ok(Checked { credential: Genuine::Mdoc(credential), holder: Some(did_key(&device)), trust, anchors, agreed: vec![] })
     }
 
     /// Check a JSON-LD presentation that answers a presentation definition.
@@ -197,17 +202,20 @@ impl Inner {
                     holder: (!vc.subject_ids.is_empty()).then(|| proof.controller.clone()),
                     trust: trust_in_did(&self.config.trusted_issuers, &vc.issuer, &vc.types),
                     anchors: vec![],
+                    agreed: vec![],
                     credential: Genuine::JsonLd(vc),
                 };
                 (id, checked)
             })
             .collect();
-        Ok(self.report(agent, checked).await)
+        Ok(self.report(agent, checked, vec![]).await)
     }
 
-    async fn report(&self, agent: &Agent, checked: Vec<(String, Checked)>) -> Vec<PresentedCredential> {
+    async fn report(&self, agent: &Agent, checked: Vec<(String, Checked)>, agreed_to: Vec<Vec<Value>>) -> Vec<PresentedCredential> {
         let mut out = vec![];
+        let mut agreed_to = agreed_to.into_iter();
         for (query_id, one) in checked {
+            let agreed_to = agreed_to.next().unwrap_or_default();
             let status = self.status(agent, &one.credential, &one.anchors).await;
             let format = one.format().to_string();
             let Checked { credential, holder, trust, .. } = one;
@@ -217,7 +225,7 @@ impl Inner {
                     let time = |name: &str| vc.claims.get(name).and_then(Value::as_u64);
                     let (issued_at, valid_until) = (time("iat"), time("exp"));
                     let claims = vc.claims.into_iter().filter(|(name, _)| !ABOUT_THE_CREDENTIAL.contains(&name.as_str())).collect();
-                    PresentedCredential { query_id, format, types: vec![vc.vct], issuer: vc.iss, issuer_x5c: vc.issuer_x5c, claims, holder, issued_at, valid_until, status, trust }
+                    PresentedCredential { query_id, format, types: vec![vc.vct], issuer: vc.iss, issuer_x5c: vc.issuer_x5c, claims, holder, issued_at, valid_until, status, trust, agreed_to }
                 }
                 Genuine::Mdoc(doc) => PresentedCredential {
                     query_id,
@@ -231,6 +239,7 @@ impl Inner {
                     valid_until: Some(doc.valid_until),
                     status,
                     trust,
+                    agreed_to,
                 },
                 Genuine::JsonLd(vc) => PresentedCredential {
                     query_id,
@@ -248,9 +257,33 @@ impl Inner {
                     valid_until: seconds(vc.expires),
                     status,
                     trust,
+                    agreed_to,
                 },
             });
         }
         out
     }
+}
+
+/// For each credential presented, the transaction data that its holder agreed to with it. That is all we asked, each with a
+/// credential we asked it for, and nothing else.
+fn agreements(session: &SessionRecord, checked: &[(String, Checked)]) -> Result<Vec<Vec<Value>>> {
+    let Via::OpenId { transaction_data, .. } = &session.via else { return Ok(vec![vec![]; checked.len()]) };
+    let asked = transaction_data.iter().map(|entry| Ok((transaction::hash(entry), transaction::decode(entry).map_err(invalid)?))).collect::<Result<Vec<_>>>()?;
+    let mut open: BTreeSet<&String> = asked.iter().map(|(hash, _)| hash).collect();
+    let mut out = vec![];
+    for (id, one) in checked {
+        let mut agreed_to = vec![];
+        for hash in &one.agreed {
+            let ours = asked.iter().find(|(ours, data)| ours == hash && data["credential_ids"].as_array().is_some_and(|ids| ids.iter().any(|i| i == id)));
+            let (hash, data) = ours.ok_or_else(|| problem(format!("the holder agreed with '{id}' to a transaction we didn't ask about")))?;
+            open.remove(hash);
+            agreed_to.push(data.clone());
+        }
+        out.push(agreed_to);
+    }
+    if !open.is_empty() {
+        return Err(problem("the holder did not agree to all of the transaction data"));
+    }
+    Ok(out)
 }

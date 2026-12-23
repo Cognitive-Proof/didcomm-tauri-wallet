@@ -10,7 +10,7 @@ use reqwest::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use super::{oauth_error, Grant, OpenIdOffer, OpenIdOfferState, CLIENT_ID};
+use super::{client_id, oauth_error, Grant, OpenIdOffer, OpenIdOfferState};
 use crate::agent::Agent;
 use crate::error::{problem, AgentError, Result};
 use crate::store::HolderKey;
@@ -176,16 +176,16 @@ impl Agent {
         let Some(refresh_token) = grant.refresh_token.clone() else { return Ok(None) };
         let mut form = vec![("grant_type".to_string(), "refresh_token".to_string()), ("refresh_token".to_string(), refresh_token.clone())];
         if offer.sign_in {
-            form.push(("client_id".to_string(), CLIENT_ID.to_string()));
+            form.push(("client_id".to_string(), client_id(&grant.instance).to_string()));
         }
         let again = |error: AgentError| Asked::Again(error.to_string());
-        let mut dpop = grant.dpop.clone();
-        let (status, answer) = self.oauth_call(&mut dpop, reqwest::Method::POST, &offer.token_endpoint, None, super::Body::Form(form)).await.map_err(again)?;
+        let (mut dpop, mut instance) = (grant.dpop.clone(), grant.instance.clone());
+        let (status, answer) = self.oauth_call(&mut dpop, &mut instance, reqwest::Method::POST, &offer.token_endpoint, None, super::Body::Form(form)).await.map_err(again)?;
         if !status.is_success() {
             let error = oauth_error("the issuer gave no new token", &answer).to_string();
             return Err(if may_pass(status) { Asked::Again(error) } else { Asked::Over(error) });
         }
-        let mut new = Grant::parse(&answer, dpop).map_err(again)?;
+        let mut new = Grant::parse(&answer, dpop, instance).map_err(again)?;
         new.refresh_token.get_or_insert(refresh_token);
         // Before it is used: the old refresh token may have ended with this
         self.update_openid_offer(&offer.id, |o| {

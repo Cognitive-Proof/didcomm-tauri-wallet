@@ -41,7 +41,7 @@ pub use credential::{Holder, Issuance, Issued, State};
 pub use keys::{KeyManager, LocalKeys, Signer};
 pub use kinds::{CredentialKind, Disclosable, Format, StatusPolicy};
 pub use lists::{ListConfig, ListPublisher};
-pub use openid::{Client, OpenIdConfig, OpenIdOffer, OpenIdOptions, SignIn};
+pub use openid::{Attester, Client, OpenIdConfig, OpenIdOffer, OpenIdOptions, SignIn};
 pub use session::{Order, Session, SessionState};
 
 pub struct IssuerConfig {

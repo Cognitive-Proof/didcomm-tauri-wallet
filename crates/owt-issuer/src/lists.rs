@@ -22,7 +22,7 @@ use owt_agent::storage::{Entity, Stored, Tags, Write, MAX_ATTEMPTS};
 use owt_agent::{Agent, AgentError, Result};
 use owt_didcomm::message::now_seconds;
 use owt_vc::ldp::{ProofOptions, ASSERTION_METHOD, ECDSA_RDFC_2019, EDDSA_RDFC_2022};
-use owt_vc::status::{Status, STATUS_LIST_JWT_TYP};
+use owt_vc::status::{Status, STATUS_LIST_CWT_TYP, STATUS_LIST_JWT_TYP};
 use owt_vc::status_list::{ListKind, StatusList, Validity, MIN_LIST_SIZE};
 use owt_vc::time::format_datetime;
 use owt_vc::{ldp, signing, w3c};
@@ -62,17 +62,42 @@ impl ListConfig {
 /// A signed list.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignedList {
-    pub body: String,
+    /// Text (a JWT or JSON), or for mdocs a CWT, which is binary.
+    #[serde(with = "body")]
+    pub body: Vec<u8>,
     pub content_type: String,
     /// Seconds, for `Cache-Control: public, max-age=…`.
     pub max_age: u64,
+}
+
+/// A list's body as stored: text as it is, or else in base64 after `base64:`, which no JWT or JSON begins with.
+mod body {
+    use super::{Engine, STANDARD};
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    const BINARY: &str = "base64:";
+
+    pub fn serialize<S: Serializer>(body: &[u8], to: S) -> Result<S::Ok, S::Error> {
+        match std::str::from_utf8(body) {
+            Ok(text) => to.serialize_str(text),
+            Err(_) => to.serialize_str(&format!("{BINARY}{}", STANDARD.encode(body))),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(from: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(from)?;
+        match text.strip_prefix(BINARY) {
+            Some(encoded) => STANDARD.decode(encoded).map_err(D::Error::custom),
+            None => Ok(text.into_bytes()),
+        }
+    }
 }
 
 /// Where lists are published: a bucket, say.
 #[async_trait]
 pub trait ListPublisher: Send + Sync {
     /// The list published under this name, and which version it is.
-    async fn published(&self, name: &str) -> Result<Option<(String, u64)>>;
+    async fn published(&self, name: &str) -> Result<Option<(Vec<u8>, u64)>>;
     /// Publish a list over that version (None: as the first), or fail with [`AgentError::Conflict`] if it is no longer
     /// the one published.
     async fn publish(&self, name: &str, list: SignedList, over: Option<u64>) -> Result<()>;
@@ -84,6 +109,8 @@ pub trait ListPublisher: Send + Sync {
 pub(crate) enum Form {
     Jwt,
     JsonLd,
+    /// For mdocs. Those issued before there was this one have a list that is a JWT, and it stays one.
+    Cwt,
 }
 
 /// What a credential needs a list for.
@@ -280,7 +307,7 @@ impl Inner {
             let mut ours = StatusList::new(lists.uri(&list.id), list.used.kind.clone(), list.size);
             for issuance in agent.storage().select::<Issuance>(&vec![("listed", list.id.clone())]).await? {
                 let status = match (issuance.value.state, &list.used.kind) {
-                    (Some(State::Revoked), ListKind::Token | ListKind::Revocation) => Status::Revoked,
+                    (Some(State::Revoked), ListKind::Token | ListKind::TokenRevocation | ListKind::Revocation) => Status::Revoked,
                     (Some(State::Suspended), ListKind::Token | ListKind::Suspension) => Status::Suspended,
                     _ => continue,
                 };
@@ -289,7 +316,7 @@ impl Inner {
                 }
             }
             if let Some((body, _)) = &published {
-                let theirs = StatusList::read(body.as_bytes()).map_err(|error| fault(format!("what is published as the status list {}: {error}", list.id)))?;
+                let theirs = StatusList::read(body).map_err(|error| fault(format!("what is published as the status list {}: {error}", list.id)))?;
                 ours.may_replace(&theirs).map_err(|error| {
                     tracing::error!(list = list.id, %error, "refused to publish a status list");
                     fault(error.to_string())
@@ -312,19 +339,23 @@ impl Inner {
         let ttl = lists.config.ttl.as_secs();
         let now = now_seconds();
         let validity = Validity { from: now, until: now + lists.config.validity.as_secs(), ttl };
-        let signed = |body: String, content_type: &str| SignedList { body, content_type: content_type.into(), max_age: ttl };
+        let signed = |body: Vec<u8>, content_type: &str| SignedList { body, content_type: content_type.into(), max_age: ttl };
         Ok(match (&list.used.kind, list.used.form, &signer.named) {
-            (ListKind::Token, ..) => {
+            (ListKind::Token | ListKind::TokenRevocation, Form::Cwt, Named::Certificate { chain, .. }) => {
+                signed(self.sign(agent, signer, contents.token_cwt(validity, chain, alg).map_err(invalid)?).await?, STATUS_LIST_CWT_TYP)
+            }
+            (_, Form::Cwt, _) => return Err(fault("a status list for mdocs is signed by a certificate")),
+            (ListKind::Token | ListKind::TokenRevocation, ..) => {
                 let mut header = signer.header();
                 header.insert("typ".into(), json!(STATUS_LIST_JWT_TYP));
                 let claims = contents.token_claims(signer.issuer_did(), validity);
-                signed(self.sign(agent, signer, signing::jwt(&header, &claims, alg).map_err(invalid)?).await?, "application/statuslist+jwt")
+                signed(self.sign(agent, signer, signing::jwt(&header, &claims, alg).map_err(invalid)?).await?.into_bytes(), "application/statuslist+jwt")
             }
             (_, form, Named::Did(kid)) => {
                 let credential = contents.credential(signer.issuer_did().unwrap_or_default(), validity);
                 if form == Form::Jwt {
                     let unsigned = w3c::prepare_jwt(&credential, kid, alg).map_err(invalid)?;
-                    signed(self.sign(agent, signer, unsigned).await?, "application/vc+jwt")
+                    signed(self.sign(agent, signer, unsigned).await?.into_bytes(), "application/vc+jwt")
                 } else {
                     let options = ProofOptions {
                         proof_type: if alg == "ES256" { ECDSA_RDFC_2019 } else { EDDSA_RDFC_2022 }.into(),
@@ -335,7 +366,7 @@ impl Inner {
                         domain: None,
                     };
                     let unsigned = ldp::prepare(&credential, &options, &self.config.contexts).map_err(invalid)?;
-                    signed(self.sign(agent, signer, unsigned).await?.to_string(), "application/vc")
+                    signed(self.sign(agent, signer, unsigned).await?.to_string().into_bytes(), "application/vc")
                 }
             }
             (_, _, Named::Certificate { .. }) => return Err(fault("a Bitstring Status List is signed by a DID")),
@@ -462,7 +493,7 @@ impl Entity for PublishedList {
 
 #[async_trait]
 impl ListPublisher for StoredLists {
-    async fn published(&self, name: &str) -> Result<Option<(String, u64)>> {
+    async fn published(&self, name: &str) -> Result<Option<(Vec<u8>, u64)>> {
         Ok(self.0.storage().load::<PublishedList>(name).await?.map(|stored| (stored.value.list.body, stored.value.version)))
     }
 

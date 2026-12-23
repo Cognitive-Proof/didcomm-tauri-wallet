@@ -179,12 +179,12 @@ impl Agent {
                 let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
                 let list = {
                     let store = self.store();
-                    let (issuer, chain) = match credential {
-                        StoredCredential::Mdoc(doc) => (&doc.issuer, &doc.issuer_x5c),
-                        StoredCredential::SdJwt(vc) => (&vc.iss, &vc.issuer_x5c),
+                    let list = match credential {
+                        StoredCredential::Mdoc(doc) => status::verify_mdoc_list(&body, uri, &doc.issuer_x5c, &anchors, now),
+                        StoredCredential::SdJwt(vc) => status::verify_list_for(&body, uri, &vc.iss, &vc.issuer_x5c, &*store, &anchors, now),
                         _ => unreachable!(),
                     };
-                    status::verify_list_for(&body, uri, issuer, chain, &*store, &anchors, now).map_err(|e| problem(format!("the status list at {uri}: {e}")))?
+                    list.map_err(|e| problem(format!("the status list at {uri}: {e}")))?
                 };
                 let fresh_until = list.ttl.map(|ttl| now + ttl).or(list.expires_at).unwrap_or(now + DEFAULT_TTL);
                 self.keep_status_list(uri, body, fresh_until);

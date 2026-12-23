@@ -101,7 +101,12 @@ impl Certificate {
         (validity.not_before.to_unix_duration().as_secs(), validity.not_after.to_unix_duration().as_secs())
     }
 
-    /// The validity period, as Unix seconds.
+    /// When it begins, as Unix seconds.
+    pub fn not_before(&self) -> u64 {
+        self.validity().0
+    }
+
+    /// When it ends, as Unix seconds.
     pub fn not_after(&self) -> u64 {
         self.validity().1
     }
@@ -182,6 +187,11 @@ impl Certificate {
             .and_then(|der| ExtendedKeyUsage::from_der(der).ok())
             .map(|eku| eku.0.iter().map(ToString::to_string).collect())
             .unwrap_or_default()
+    }
+
+    /// Whether it says what it is for (extended key usage), be it something we can't read.
+    pub fn has_extended_key_usage(&self) -> bool {
+        self.extension(EXTENDED_KEY_USAGE).is_some()
     }
 
     /// Whether its key may make signatures (keyUsage digitalSignature, or no keyUsage at all).

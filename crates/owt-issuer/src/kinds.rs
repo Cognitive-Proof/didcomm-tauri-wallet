@@ -99,10 +99,16 @@ impl CredentialKind {
 
     /// The lists that each credential of this kind gets an entry in.
     pub(crate) fn lists(&self, public: &PublicKey) -> Vec<ListUse> {
-        let form = if matches!(self.format, Format::JsonLd { .. }) { Form::JsonLd } else { Form::Jwt };
+        let form = match self.format {
+            Format::JsonLd { .. } => Form::JsonLd,
+            Format::Mdoc { .. } => Form::Cwt,
+            _ => Form::Jwt,
+        };
         let one = |kind| ListUse { kind, form, signer: self.signer.identity(public) };
         match (self.status, &self.format) {
             (StatusPolicy::None, _) => vec![],
+            // ISO/IEC 18013-5 knows no suspension: verifiers that keep to it refuse the list that has room for one
+            (StatusPolicy::Revocable, Format::Mdoc { .. }) => vec![one(ListKind::TokenRevocation)],
             (_, Format::SdJwt { .. } | Format::Mdoc { .. }) => vec![one(ListKind::Token)],
             (StatusPolicy::Revocable, _) => vec![one(ListKind::Revocation)],
             (StatusPolicy::Suspendable, _) => vec![one(ListKind::Revocation), one(ListKind::Suspension)],

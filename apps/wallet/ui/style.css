@@ -106,6 +106,8 @@ label.check input { width: auto; }
 .claims dt { color: var(--muted); }
 .claims dd { margin: 0; word-break: break-word; }
 .warn { color: var(--danger); font-size: 13px; }
+.transaction { border: 1px solid var(--accent); border-radius: var(--radius); padding: 10px 12px; margin: 4px 0; }
+.transaction .claims { font-size: 15px; }
 
 dialog { border: 1px solid var(--border); border-radius: 12px; background: var(--surface); color: var(--text); width: min(720px, 90vw); }
 dialog::backdrop { background: rgb(0 0 0 / .35); }

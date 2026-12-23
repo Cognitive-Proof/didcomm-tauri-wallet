@@ -264,6 +264,20 @@ impl SigningKey {
         }
     }
 
+    /// The name of this key's algorithm for one who takes `listed`: `Ed25519` if they know that, which RFC 9864 has in
+    /// place of `EdDSA`, else the usual name.
+    pub fn alg_among(&self, listed: &[String]) -> &'static str {
+        match self.alg() {
+            "EdDSA" if listed.iter().any(|alg| alg == "Ed25519") => "Ed25519",
+            usual => usual,
+        }
+    }
+
+    /// Whether one who takes `listed` takes a signature by this key. An empty list is of one who didn't say.
+    pub fn fits(&self, listed: &[String]) -> bool {
+        listed.is_empty() || listed.iter().any(|alg| alg == self.alg() || alg == self.alg_among(listed))
+    }
+
     pub fn public(&self) -> PublicKey {
         match self {
             SigningKey::Ed25519(k) => k.public(),

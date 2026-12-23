@@ -215,7 +215,7 @@ async fn credo_presents_over_openid4vp() {
     ] {
         let (_agent, verifier) = verifier(&credo, known, trusted()).await;
         for query in [identity_query(), mdl_query()] {
-            let options = OpenIdOptions { response_mode, redirect_uri: Some("https://shop.example/done".into()) };
+            let options = OpenIdOptions { response_mode, redirect_uri: Some("https://shop.example/done".into()), ..Default::default() };
             let asked = verifier.request_by_openid(query.clone(), options).await.unwrap();
             let answered = answer(&asked).await;
             assert_eq!(answered["ok"], true, "{known:?}: {answered}");
@@ -246,6 +246,12 @@ async fn credo_presents_over_openid4vp() {
         let credential = shown(&stranger, &asked.session).await;
         assert_eq!(credential.trust, IssuerTrust::NotTrusted);
     }
+
+    // To a payment
+    let payment = json!({ "type": "payment", "credential_ids": ["identity"], "transaction_data_hashes_alg": ["sha-256"], "amount": "42.00" });
+    let asked = strict.request_by_openid(identity_query(), OpenIdOptions { transaction_data: vec![payment.clone()], ..Default::default() }).await.unwrap();
+    answer(&asked).await;
+    assert_eq!(shown(&strict, &asked.session).await.agreed_to, [payment]);
 
     let asked = strict.request_by_openid(identity_query(), OpenIdOptions::default()).await.unwrap();
     credo.call("POST", "/oid4vp/answer", json!({ "link": asked.link, "decline": true })).await;
@@ -379,7 +385,7 @@ async fn our_wallet_presents_over_openid4vp() {
     ] {
         let (_agent, verifier) = verifier(&credo, known, trusted()).await;
         for query in [identity_query(), mdl_query()] {
-            let options = OpenIdOptions { response_mode, redirect_uri: None };
+            let options = OpenIdOptions { response_mode, ..Default::default() };
             let asked = verifier.request_by_openid(query, options).await.unwrap();
             wallet.answer(&asked).await.unwrap_or_else(|error| panic!("{known:?}: {error}"));
             let credential = shown(&verifier, &asked.session).await;
@@ -389,7 +395,7 @@ async fn our_wallet_presents_over_openid4vp() {
             }
         }
         // Declined
-        let asked = verifier.request_by_openid(identity_query(), OpenIdOptions { response_mode, redirect_uri: None }).await.unwrap();
+        let asked = verifier.request_by_openid(identity_query(), OpenIdOptions { response_mode, ..Default::default() }).await.unwrap();
         let request = wallet.agent.receive_openid_request(&asked.link).await.unwrap();
         wallet.agent.decline_openid_request(&request.id).await.unwrap();
         assert!(matches!(finished(&verifier, &asked.session).await.state, SessionState::Declined { .. }));

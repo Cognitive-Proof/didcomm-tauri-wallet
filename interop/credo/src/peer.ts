@@ -614,6 +614,7 @@ const routes: Record<string, Handler> = {
             }
           : { method: 'did', didUrl },
       dcql: { query: body.dcqlQuery as never },
+      transactionData: body.transactionData as never,
       responseMode: (body.responseMode as never) ?? 'direct_post.jwt',
       version: 'v1',
     })
@@ -749,6 +750,7 @@ const routes: Record<string, Handler> = {
     const answered = await api.acceptOpenId4VpAuthorizationRequest({
       authorizationRequestPayload,
       dcql: { credentials: api.selectCredentialsForDcqlRequest(resolved.dcql!.queryResult) },
+      transactionData: resolved.transactionData?.map((entry) => ({ credentialId: entry.matchedCredentialIds[0] })),
     })
     return { verifier, ok: answered.ok, response: answered.serverResponse ?? null, redirectUri: answered.redirectUri ?? null }
   },
@@ -756,8 +758,10 @@ const routes: Record<string, Handler> = {
     const api = agent.modules.openid4vc.verifier!
     const session = await api.getVerificationSessionById(String(body.id))
     let dcql: unknown = null
+    let transactionData: unknown = null
     if (session.state === 'ResponseVerified') {
       const verified = await api.getVerifiedAuthorizationResponse(session.id)
+      transactionData = verified.transactionData?.map(({ decoded, credentialId }) => ({ decoded, credentialId })) ?? null
       dcql = verified.dcql
         ? {
             presentations: Object.fromEntries(
@@ -769,7 +773,7 @@ const routes: Record<string, Handler> = {
           }
         : null
     }
-    return { id: session.id, state: session.state, errorMessage: session.errorMessage ?? null, dcql }
+    return { id: session.id, state: session.state, errorMessage: session.errorMessage ?? null, dcql, transactionData }
   },
 
   'POST /map-host': async (body) => {

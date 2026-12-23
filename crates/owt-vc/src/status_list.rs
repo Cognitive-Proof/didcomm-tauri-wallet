@@ -9,9 +9,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::error::{invalid, malformed, Result};
-use crate::status::{inflate, Status};
+use crate::signing::Unsigned;
+use crate::status::{cose, inflate, Status, STATUS_LIST_CWT_TYP};
 use crate::time::format_datetime;
 use crate::w3c::CREDENTIALS_V2_CONTEXT;
+use crate::x509::Certificate;
 
 /// The fewest entries a list may have, so that fetching one says little about whose status is asked for (Bitstring
 /// Status List, "Herd privacy").
@@ -23,6 +25,8 @@ pub const MIN_LIST_SIZE: u32 = 131_072;
 pub enum ListKind {
     /// A Token Status List, 2 bits an entry: valid, revoked or suspended.
     Token,
+    /// A Token Status List, 1 bit an entry: valid or revoked, which is all that ISO/IEC 18013-5 has for mdocs.
+    TokenRevocation,
     /// A Bitstring Status List for revocation, 1 bit an entry.
     Revocation,
     /// A Bitstring Status List for suspension, 1 bit an entry.
@@ -33,14 +37,14 @@ impl ListKind {
     fn bits(&self) -> u32 {
         match self {
             Self::Token => 2,
-            Self::Revocation | Self::Suspension => 1,
+            Self::TokenRevocation | Self::Revocation | Self::Suspension => 1,
         }
     }
 
     /// The `statusPurpose` of a Bitstring list.
     pub fn purpose(&self) -> Option<&'static str> {
         match self {
-            Self::Token => None,
+            Self::Token | Self::TokenRevocation => None,
             Self::Revocation => Some("revocation"),
             Self::Suspension => Some("suspension"),
         }
@@ -78,7 +82,7 @@ impl StatusList {
     fn place(&self, index: u32) -> Option<(usize, u32)> {
         let bit = index as usize * self.kind.bits() as usize;
         // Token lists count from the least significant bit, Bitstring lists from the most
-        let shift = if self.kind == ListKind::Token { bit % 8 } else { 7 - bit % 8 };
+        let shift = if self.kind.purpose().is_none() { bit % 8 } else { 7 - bit % 8 };
         (bit / 8 < self.bytes.len()).then_some((bit / 8, shift as u32))
     }
 
@@ -89,7 +93,7 @@ impl StatusList {
     pub fn set(&mut self, index: u32, status: &Status) -> Result<()> {
         let value = match (&self.kind, status) {
             (_, Status::Valid) => 0,
-            (ListKind::Token | ListKind::Revocation, Status::Revoked) | (ListKind::Suspension, Status::Suspended) => 1,
+            (ListKind::Token | ListKind::TokenRevocation | ListKind::Revocation, Status::Revoked) | (ListKind::Suspension, Status::Suspended) => 1,
             (ListKind::Token, Status::Suspended) => 2,
             (kind, status) => return Err(invalid(format!("a {kind:?} list can't say {status:?}"))),
         };
@@ -114,11 +118,21 @@ impl StatusList {
         }
     }
 
-    /// The claims of a Token Status List JWT.
-    pub fn token_claims(&self, issuer: Option<&str>, validity: Validity) -> Value {
+    fn zlib(&self) -> Vec<u8> {
         let mut zlib = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
         zlib.write_all(&self.bytes).expect("writes to memory");
-        let lst = b64url_encode(zlib.finish().expect("writes to memory"));
+        zlib.finish().expect("writes to memory")
+    }
+
+    /// A Token Status List CWT, as ISO/IEC 18013-5 has it for mdocs: to be signed with `alg` by the first of `chain`, whose
+    /// certificates it carries in its protected header.
+    pub fn token_cwt(&self, validity: Validity, chain: &[Certificate], alg: &str) -> Result<Unsigned<Vec<u8>>> {
+        cose::prepare(STATUS_LIST_CWT_TYP, &cose::status_list_payload(&self.uri, validity, self.kind.bits(), self.zlib()), chain, alg)
+    }
+
+    /// The claims of a Token Status List JWT.
+    pub fn token_claims(&self, issuer: Option<&str>, validity: Validity) -> Value {
+        let lst = b64url_encode(self.zlib());
         let mut claims = json!({
             "sub": self.uri, "iat": validity.from, "exp": validity.until, "ttl": validity.ttl,
             "status_list": { "bits": self.kind.bits(), "lst": lst },
@@ -150,21 +164,26 @@ impl StatusList {
         })
     }
 
-    /// A list as [`Self::token_claims`] and [`Self::credential`] have it, once signed: a JWT, or a JSON-LD credential.
+    /// A list as [`Self::token_claims`], [`Self::token_cwt`] and [`Self::credential`] have it, once signed: a JWT, a CWT, or
+    /// a JSON-LD credential.
     /// Its signature is not checked: this is for its issuer, who has it from where they put it.
     pub fn read(published: &[u8]) -> Result<Self> {
         let document: Map<String, Value> = match std::str::from_utf8(published).ok().filter(|text| text.starts_with("ey")) {
             Some(jwt) => Jwt::parse(jwt.trim())?.claims,
+            None if !published.starts_with(b"{") => {
+                let list = cose::status_list_claims(&cose::Sign1::parse(published)?.payload)?;
+                let kind = token_kind(list.bits)?;
+                let bytes = inflate(flate2::read::ZlibDecoder::new(list.lst.as_slice()))?;
+                return Ok(Self { uri: list.sub.ok_or_else(|| malformed("not a status list"))?, kind, bytes });
+            }
             None => serde_json::from_slice(published)?,
         };
         let text = |value: Option<&Value>| value.and_then(Value::as_str).map(str::to_string).ok_or_else(|| malformed("not a status list"));
         let decode = |text: &str| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(text).map_err(|_| malformed("the list is not base64url"));
         if let Some(list) = document.get("status_list") {
-            if list.get("bits") != Some(&json!(ListKind::Token.bits())) {
-                return Err(malformed("not a list of 2 bits an entry"));
-            }
+            let kind = token_kind(list.get("bits").and_then(Value::as_u64).unwrap_or_default())?;
             let bytes = inflate(flate2::read::ZlibDecoder::new(decode(&text(list.get("lst"))?)?.as_slice()))?;
-            return Ok(Self { uri: text(document.get("sub"))?, kind: ListKind::Token, bytes });
+            return Ok(Self { uri: text(document.get("sub"))?, kind, bytes });
         }
         let subject = document.get("credentialSubject").ok_or_else(|| malformed("not a status list"))?;
         let kind = match text(subject.get("statusPurpose"))?.as_str() {
@@ -175,6 +194,14 @@ impl StatusList {
         let encoded = text(subject.get("encodedList"))?;
         let bytes = inflate(flate2::read::GzDecoder::new(decode(encoded.strip_prefix('u').unwrap_or_default())?.as_slice()))?;
         Ok(Self { uri: text(document.get("id"))?, kind, bytes })
+    }
+}
+
+fn token_kind(bits: u64) -> Result<ListKind> {
+    match bits {
+        1 => Ok(ListKind::TokenRevocation),
+        2 => Ok(ListKind::Token),
+        _ => Err(malformed("a status list of neither 1 nor 2 bits an entry")),
     }
 }
 
@@ -228,7 +255,7 @@ mod tests {
 
     #[test]
     fn no_revocation_is_taken_back() {
-        for kind in [ListKind::Token, ListKind::Revocation] {
+        for kind in [ListKind::Token, ListKind::TokenRevocation, ListKind::Revocation] {
             let published = list(kind.clone(), &[(5, Status::Revoked)]);
             list(kind.clone(), &[(5, Status::Revoked), (6, Status::Revoked)]).may_replace(&published).unwrap();
             assert!(list(kind.clone(), &[(6, Status::Revoked)]).may_replace(&published).is_err());

@@ -137,6 +137,20 @@ pub struct SharedCredential {
     /// Asked for, but not in the credential.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing: Vec<String>,
+    /// Which of the request's transactions the holder agrees to with this credential, by their place in
+    /// [`crate::OpenIdRequest::transactions`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub agrees_to: Vec<usize>,
+}
+
+/// What Key Binding JWTs are made for.
+pub(crate) struct Binding<'a> {
+    pub audience: &'a str,
+    pub nonce: &'a str,
+    /// The algorithms the verifier takes; empty if it doesn't say.
+    pub algs: &'a [String],
+    /// The transaction data to agree to, by the Credential Query whose credential does.
+    pub transactions: &'a BTreeMap<String, Vec<String>>,
 }
 
 /// That an answer uses the credentials `chosen` for its queries, and no other: a request with alternatives may be
@@ -701,14 +715,16 @@ impl Agent {
             return self.sd_preview(&exchange, chosen);
         }
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
-        self.dcql_preview(&query, chosen, false)
+        self.dcql_preview(&query, chosen, false, &[])
     }
 
-    fn dcql_selection(store: &Store, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool)
+    /// `algs`: those the verifier takes a Key Binding JWT by. A credential bound to another key doesn't answer it.
+    fn dcql_selection(store: &Store, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool, algs: &[String])
         -> Result<BTreeMap<String, owt_vc::dcql::Match>> {
+        let fits = |id: &Option<String>| store.data.holder_keys.iter().find(|k| Some(&k.id) == id.as_ref()).is_none_or(|k| k.key.fits(algs));
         let records: Vec<_> = store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| {
             let (format, vct, bound) = match &c.credential {
-                StoredCredential::SdJwt(vc) => (SD_JWT_VC_FORMAT, &vc.vct, vc.cnf().is_some()),
+                StoredCredential::SdJwt(vc) if fits(&c.holder_key_id) => (SD_JWT_VC_FORMAT, &vc.vct, vc.cnf().is_some()),
                 StoredCredential::Mdoc(doc) if mdoc => ("mso_mdoc", &doc.doc_type, true),
                 _ => return None,
             };
@@ -720,9 +736,15 @@ impl Agent {
         query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))
     }
 
-    pub(crate) fn dcql_preview(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool) -> Result<BTreeMap<String, SharedCredential>> {
+    pub(crate) fn dcql_preview(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool, algs: &[String])
+        -> Result<BTreeMap<String, SharedCredential>> {
         let store = self.store();
-        let selection = Self::dcql_selection(&store, query, chosen, mdoc)?;
+        let selection = Self::dcql_selection(&store, query, chosen, mdoc, algs).map_err(|error| {
+            match Self::dcql_selection(&store, query, chosen, mdoc, &[]) {
+                Ok(_) => problem(format!("the credential asked for is bound to a key of a kind that this verifier doesn't take: it takes {}", algs.join(", "))),
+                Err(_) => error,
+            }
+        })?;
         Ok(selection
             .into_iter()
             .map(|(query_id, m)| {
@@ -767,7 +789,7 @@ impl Agent {
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
         let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
-        let vp_token = self.dcql_vp_token(&query, &shown, &audience, &nonce, None)?;
+        let vp_token = self.dcql_vp_token(&query, &shown, &Binding { audience: &audience, nonce: &nonce, algs: &[], transactions: &BTreeMap::new() }, None)?;
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
@@ -775,19 +797,24 @@ impl Agent {
     }
 
     /// A DCQL `vp_token`: for each Credential Query, the chosen credential (`chosen` names them all) with only the claims asked for, and a
-    /// Key Binding JWT for this audience and nonce when it is bound to a key of ours.
-    pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, audience: &str, nonce: &str,
+    /// Key Binding JWT when it is bound to a key of ours.
+    pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, binding: &Binding<'_>,
         response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
+        let Binding { audience, nonce, algs, transactions } = *binding;
         let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
         let mut store = self.store();
-        let selection = Self::dcql_selection(&store, query, chosen, response.is_some())?;
+        let selection = Self::dcql_selection(&store, query, chosen, response.is_some(), algs)?;
         only_chosen(selection.iter().map(|(id, m)| (id, &m.credential_id)), chosen)?;
         let mut vp_token = Map::new();
         let mut presented = BTreeSet::new();
         for (query_id, m) in selection {
             let record = store.data.credentials.iter().find(|c| c.id == m.credential_id).unwrap();
             let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
-            let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key });
+            let agreed = transactions.get(&query_id).map(Vec::as_slice).unwrap_or_default();
+            if !agreed.is_empty() && (holder.is_none() || !matches!(record.credential, StoredCredential::SdJwt(_))) {
+                return Err(problem("the credential can't sign what is agreed to with it"));
+            }
+            let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key, algs, transactions: agreed });
             let presentation = match &record.credential {
                 StoredCredential::SdJwt(vc) => vc.present(&m.disclose, key_binding),
                 StoredCredential::Mdoc(doc) => {

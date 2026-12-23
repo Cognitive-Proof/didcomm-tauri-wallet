@@ -17,14 +17,14 @@ use owt_didcomm::message::now_seconds;
 use owt_didcomm::{jwe, Attachment, Ed25519KeyPair, Message, P256KeyPair, SigningKey};
 use owt_holder::oid4vci::LoopbackRedirect;
 use owt_holder::oid4vp::TrustUse;
-use owt_holder::{AgentEvent, OpenIdOfferState};
+use owt_holder::{AgentEvent, AttestedBy, OpenIdOfferState};
 use owt_issuer::lists::SignedList;
 use owt_issuer::{
-    Client, CredentialKind, Disclosable, Format, Holder, Issuer, IssuerConfig, KeyManager, ListConfig, ListPublisher, LocalKeys, OpenIdConfig, OpenIdOffer,
+    Attester, Client, CredentialKind, Disclosable, Format, Holder, Issuer, IssuerConfig, KeyManager, ListConfig, ListPublisher, LocalKeys, OpenIdConfig, OpenIdOffer,
     OpenIdOptions, Order, SessionState, Signer, State, StatusPolicy,
 };
 use owt_vc::sdjwt::SdJwt;
-use owt_vc::status::{sd_jwt_status, verify_list_for, Status, StatusReference};
+use owt_vc::status::{sd_jwt_status, verify_list_for, verify_mdoc_list, Status, StatusReference};
 use owt_vc::status_list::MIN_LIST_SIZE;
 use owt_vc::x509::Certificate;
 use owt_vc::{w3c, PathElement};
@@ -175,7 +175,15 @@ struct Wallet {
 
 impl Wallet {
     async fn new(world: &World) -> Self {
-        let agent = owt_holder::Agent::open(owt_holder::AgentConfig { hosts: world.hosts.clone(), ..Default::default() }).unwrap();
+        Self::attested(world, AttestedBy::default()).await
+    }
+
+    async fn attested(world: &World, attester: AttestedBy) -> Self {
+        Self::with(world, owt_holder::AgentConfig { attester, ..Default::default() }).await
+    }
+
+    async fn with(world: &World, config: owt_holder::AgentConfig) -> Self {
+        let agent = owt_holder::Agent::open(owt_holder::AgentConfig { hosts: world.hosts.clone(), ..config }).unwrap();
         agent.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
         agent.trust_certificate_for(&file("ca.pem"), &[TrustUse::Issuers]).unwrap();
         let events = agent.subscribe();
@@ -225,6 +233,14 @@ impl Wallet {
         assert_eq!(checked.error, None);
         checked.status.unwrap()
     }
+}
+
+/// The user's way through a sign-in, up to the service's login page. Returns the id of the sign-in.
+async fn sign_in(world: &World, url: &str) -> String {
+    let response = world.http.get(url).send().await.unwrap();
+    let login = url::Url::parse(response.headers()["location"].to_str().unwrap()).unwrap();
+    let id = login.query_pairs().find(|(name, _)| name == "sign_in").unwrap().1.into_owned();
+    id
 }
 
 /// Suspend, restore and revoke a credential, as the wallet that has it sees it.
@@ -327,7 +343,9 @@ async fn our_wallet_takes_credentials_over_openid4vci() {
 fn next_key(wallet: &Wallet, credential: &str) -> String {
     let document = wallet.agent.credential_document(credential).unwrap();
     let vc = SdJwt::parse(document.as_str().unwrap()).unwrap().verify_with(&LocalResolver, &[ca()], now_seconds()).unwrap();
-    vc.claims["cnf"]["kid"].as_str().unwrap().to_string()
+    // The key itself, as HAIP wants it, though the issuer takes a did:key too
+    assert!(vc.claims["cnf"]["jwk"].is_object(), "{}", vc.claims["cnf"]);
+    vc.claims["cnf"]["jwk"].to_string()
 }
 
 #[tokio::test]
@@ -456,6 +474,103 @@ async fn our_wallet_signs_in_for_credentials() {
     }
 }
 
+/// A wallet provider.
+struct Provider {
+    key: SigningKey,
+    /// How long its attestations are good for, in seconds.
+    lifetime: u64,
+    attested: Arc<Mutex<Vec<Value>>>,
+}
+
+const PROVIDER: &str = "https://provider.example";
+
+impl Provider {
+    /// It, and the keys that it will have attested.
+    fn attester(key: &SigningKey, lifetime: u64) -> (AttestedBy, Arc<Mutex<Vec<Value>>>) {
+        let attested = Arc::<Mutex<Vec<Value>>>::default();
+        (AttestedBy::new(Self { key: key.clone(), lifetime, attested: attested.clone() }), attested)
+    }
+}
+
+fn attestation(provider: &SigningKey, header: Value, key: &owt_didcomm::PublicKey, lifetime: u64, edit: Edit) -> String {
+    let claims = json!({ "iss": PROVIDER, "sub": "attested-wallet", "exp": now_seconds() + lifetime, "cnf": { "jwk": key.to_jwk() } });
+    signed("oauth-client-attestation+jwt", header, claims, provider, edit)
+}
+
+#[async_trait]
+impl owt_holder::Attester for Provider {
+    async fn attest(&self, key: &owt_didcomm::PublicKey) -> owt_holder::Result<String> {
+        self.attested.lock().unwrap().push(key.to_jwk());
+        Ok(attestation(&self.key, json!({}), key, self.lifetime, AS_IS))
+    }
+}
+
+fn attesting(provider: &SigningKey) -> impl FnOnce(&mut IssuerConfig) {
+    let attester = Attester::key(PROVIDER, provider.public());
+    move |config| {
+        let openid = config.openid.as_mut().unwrap();
+        openid.attesters = vec![attester];
+        openid.clients = vec![Client { id: "attested-wallet".into(), redirect_uris: vec!["http://127.0.0.1/sign-in".into()] }];
+    }
+}
+
+#[tokio::test]
+async fn our_wallet_shows_that_it_is_genuine() {
+    let provider = SigningKey::from(P256KeyPair::generate());
+    let world = World::with(|config| {
+        attesting(&provider)(config);
+        config.lifetime = Duration::from_secs(5);
+        config.openid.as_mut().unwrap().poll_every = Duration::from_secs(1);
+    })
+    .await;
+    // Attestations that are over when the wallet comes back for a deferred credential: it needs another for the same key
+    let (attester, attested) = Provider::attester(&provider, 31);
+    let wallet = Wallet::attested(&world, attester).await;
+
+    let link = world.issuer.openid_invitation(&["identity"]).unwrap();
+    let offer = wallet.agent.receive_openid_offer(&link).await.unwrap();
+    let url = wallet.agent.begin_openid_sign_in(&offer.id, "http://127.0.0.1:4000/sign-in").await.unwrap();
+    let id = sign_in(&world, &url).await;
+    assert_eq!(world.issuer.sign_in(&id).await.unwrap().client_id, "attested-wallet");
+    let (deferred, back) = world.issuer.approve_sign_in(&id, vec![Order::later("identity")]).await.unwrap();
+    let waiting = wallet.agent.complete_openid_sign_in(&back).await.unwrap();
+    assert_eq!((waiting.state, waiting.error.clone()), (OpenIdOfferState::Waiting, None));
+    assert!(!waiting.public().to_string().contains("attest"), "{}", waiting.public());
+
+    let offered = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions { tx_code: true }).await.unwrap();
+    let offer = wallet.agent.receive_openid_offer(&offered.link).await.unwrap();
+    let done = wallet.agent.accept_openid_offer(&offer.id, offered.tx_code.as_deref()).await.unwrap();
+    assert_eq!(done.state, OpenIdOfferState::Done, "{:?}", done.error);
+
+    world.becomes(&deferred.id, SessionState::Deferred).await;
+    world.issuer.provide(&deferred.id, "identity", json!({ "given_name": "Ann" })).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(wallet.agent.collect_openid_offers().await, 1, "{:?}", wallet.agent.openid_offer(&waiting.id).unwrap().error);
+    // A key for each offer
+    let keys: HashSet<String> = attested.lock().unwrap().iter().map(Value::to_string).collect();
+    assert_eq!(keys.len(), 2);
+    assert!(attested.lock().unwrap().len() > 2);
+
+    // A wallet that nobody vouches for learns so before anything is used up, and one that a stranger does gets nothing
+    let offered = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions::default()).await.unwrap();
+    let refused = Wallet::new(&world).await.agent.receive_openid_offer(&offered.link).await.unwrap_err().to_string();
+    assert!(refused.contains("vouch"), "{refused}");
+    let stranger = Wallet::attested(&world, Provider::attester(&P256KeyPair::generate().into(), 300).0).await;
+    let offer = stranger.agent.receive_openid_offer(&offered.link).await.unwrap();
+    let refused = stranger.agent.accept_openid_offer(&offer.id, None).await.unwrap_err().to_string();
+    assert!(refused.contains("invalid_client_attestation"), "{refused}");
+    assert_eq!(world.state(&offered.session.id).await, SessionState::Offered);
+
+    // An issuer that doesn't care isn't told
+    let world = World::new().await;
+    let (attester, attested) = Provider::attester(&provider, 300);
+    let wallet = Wallet::attested(&world, attester).await;
+    let offered = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions::default()).await.unwrap();
+    let offer = wallet.agent.receive_openid_offer(&offered.link).await.unwrap();
+    assert_eq!(wallet.agent.accept_openid_offer(&offer.id, None).await.unwrap().state, OpenIdOfferState::Done);
+    assert!(attested.lock().unwrap().is_empty());
+}
+
 /// A request that takes one of two answers: when the one that was previewed can't be given any more, the other isn't given
 /// in its place.
 #[tokio::test]
@@ -506,6 +621,60 @@ async fn our_wallet_shares_what_was_previewed_or_nothing() {
         wallet.agent.accept_proof_request(&request, &second).await.unwrap();
         let answered = tokio::time::timeout(TIMEOUT, verifier.finished(&asked.id)).await.unwrap().unwrap();
         assert!(answered.credentials().is_some(), "{answered:?}");
+    }
+}
+
+/// A payment, from the verifier that asks for it to the wallet that agrees to it with a credential, and back.
+#[tokio::test]
+async fn our_wallet_agrees_to_a_payment() {
+    use owt_holder::TransactionType;
+    use owt_verifier::{OpenIdConfig, OpenIdOptions};
+    let world = World::new().await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let key = P256KeyPair::generate();
+    let openid = OpenIdConfig::with_did(&url, &did_key_url(&key.public()), key.into()).unwrap();
+    let verifier = Verifier::new(&world.agent, VerifierConfig { openid: Some(openid), ..Default::default() }).unwrap();
+    let app = verifier.openid_router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut wallet = Wallet::with(&world, owt_holder::AgentConfig { transaction_types: TransactionType::known(), ..Default::default() }).await;
+    let (_, connection) = wallet.connect(&world).await;
+    world.issuer.offer_by_didcomm(&connection, identity(), None).await.unwrap();
+    let offer = wallet.offered().await;
+    wallet.agent.accept_credential_offer(&offer).await.unwrap();
+    wallet.received().await;
+
+    // Either could be agreed with, but only the second is asked for in an answer
+    let query = |id: &str, vct: &str| json!({ "id": id, "format": "dc+sd-jwt", "meta": { "vct_values": [vct] } });
+    let dcql = json!({ "credentials": [query("card", "https://bank.example/card"), query("identity", VCT)], "credential_sets": [{ "options": [["card"], ["identity"]] }] });
+    let payment = json!({
+        "type": "org.waltid.transaction-data.payment-authorization", "credential_ids": ["card", "identity"], "transaction_data_hashes_alg": ["sha-256"],
+        "merchant_name": "Shop", "amount": "42.00", "currency": "EUR",
+    });
+    let ask = |data: &Value| verifier.request_by_openid(dcql.clone(), OpenIdOptions { transaction_data: vec![data.clone()], ..Default::default() });
+    let asked = ask(&payment).await.unwrap();
+    let request = wallet.agent.receive_openid_request(&asked.link).await.unwrap();
+    let details: Vec<_> = request.transactions[0].details.iter().map(|(label, value)| format!("{label}: {value}")).collect();
+    assert_eq!((request.transactions[0].title.as_str(), details.join(", ").as_str()), ("Payment", "Pay to: Shop, Amount: 42.00, Currency: EUR"));
+    let preview = wallet.agent.openid_request_preview(&request.id, &Default::default()).unwrap();
+    assert_eq!(preview["identity"].agrees_to, [0]);
+    let shown = preview.into_iter().map(|(query, shared)| (query, shared.credential_id)).collect();
+    wallet.agent.accept_openid_request(&request.id, &shown).await.unwrap();
+    let answered = verifier.session(&asked.session.id).await.unwrap();
+    assert_eq!(answered.credentials().unwrap_or_else(|| panic!("{answered:?}"))[0].agreed_to, std::slice::from_ref(&payment));
+
+    // What a wallet can't show, it refuses, and says so: a type it doesn't know, or any if its app has none
+    let mut unknown = payment.clone();
+    unknown["type"] = json!("urn:example:payment");
+    let plain = Wallet::new(&world).await;
+    for (wallet, data) in [(&wallet, &unknown), (&plain, &payment)] {
+        let asked = ask(data).await.unwrap();
+        let before = wallet.agent.openid_requests().len();
+        assert!(wallet.agent.receive_openid_request(&asked.link).await.unwrap_err().to_string().contains("can't show"));
+        assert_eq!(wallet.agent.openid_requests().len(), before);
+        let declined = verifier.session(&asked.session.id).await.unwrap();
+        assert_eq!(declined.state, owt_verifier::SessionState::Declined { reason: "invalid_transaction_data".into() });
     }
 }
 
@@ -603,7 +772,7 @@ impl<'a> Http<'a> {
     }
 
     async fn dpop(&self, endpoint: &str, token: Option<&str>, edit: Edit) -> String {
-        let mut claims = json!({ "jti": b64url_encode(now_seconds().to_be_bytes()), "htm": "POST", "htu": self.at(endpoint), "iat": now_seconds(), "nonce": self.dpop_nonce().await });
+        let mut claims = json!({ "jti": P256KeyPair::generate().public().to_jwk()["x"], "htm": "POST", "htu": self.at(endpoint), "iat": now_seconds(), "nonce": self.dpop_nonce().await });
         if let Some(token) = token {
             claims["ath"] = json!(b64url_encode(Sha256::digest(token)));
         }
@@ -611,11 +780,15 @@ impl<'a> Http<'a> {
     }
 
     async fn form(&self, endpoint: &str, dpop: Option<String>, form: &[(&str, &str)]) -> (u16, Value) {
+        self.form_with(endpoint, dpop.into_iter().map(|dpop| ("DPoP", dpop)).collect(), form).await
+    }
+
+    async fn form_with(&self, endpoint: &str, headers: Vec<(&str, String)>, form: &[(&str, &str)]) -> (u16, Value) {
         let mut body = url::form_urlencoded::Serializer::new(String::new());
         body.extend_pairs(form);
         let mut request = self.world.http.post(self.at(endpoint)).header("content-type", "application/x-www-form-urlencoded").body(body.finish());
-        if let Some(dpop) = dpop {
-            request = request.header("DPoP", dpop);
+        for (name, value) in headers {
+            request = request.header(name, value);
         }
         answer(request).await
     }
@@ -693,6 +866,17 @@ async fn tokens_are_for_who_has_the_code_and_the_key() {
     refused(wallet.token(&[form[0], form[1], ("tx_code", "123456")]).await, "invalid_request");
     refused(wallet.token(&[("grant_type", "authorization_code"), ("code", code.as_str())]).await, "invalid_grant");
 
+    // A proof is good once: the same again, with another code or by another of our processes, is not
+    let proof = wallet.dpop("token", None, AS_IS).await;
+    refused(wallet.form("token", Some(proof.clone()), &[form[0], ("pre-authorized_code", "guess")]).await, "invalid_grant");
+    refused(wallet.form("token", Some(proof), &form).await, "invalid_dpop_proof");
+    let proof = wallet.dpop("token", None, AS_IS).await;
+    let guess = [form[0], ("pre-authorized_code", "guess")];
+    let tries = [(); 4].map(|()| wallet.form("token", Some(proof.clone()), &guess));
+    let [a, b, c, d] = tries;
+    let tries = <[_; 4]>::from(tokio::join!(a, b, c, d));
+    assert_eq!(tries.iter().filter(|answer| error(answer) == (400, "invalid_grant")).count(), 1, "{tries:?}");
+
     // The code is good once, also for several at a time
     let tries = [wallet.token(&form), wallet.token(&form), wallet.token(&form)];
     let [a, b, c] = tries;
@@ -716,6 +900,128 @@ async fn tokens_are_for_who_has_the_code_and_the_key() {
     }
     refused(wallet.token(&[form("")[0], form("")[1], ("tx_code", &right)]).await, "invalid_grant");
     assert!(matches!(world.state(&offer.session.id).await, SessionState::Failed { .. }));
+}
+
+/// The headers of a wallet with the key `instance` that `provider` vouches for.
+async fn vouched(wallet: &Http<'_>, endpoint: &str, provider: &SigningKey, header: Value, instance: &SigningKey, edits: [Edit; 2]) -> Vec<(&'static str, String)> {
+    let challenge: Value = wallet.world.http.post(wallet.at("challenge")).send().await.unwrap().json().await.unwrap();
+    let claims = json!({ "iss": "attested-wallet", "aud": format!("{}/issuer", wallet.world.url), "jti": "1", "iat": now_seconds(), "challenge": challenge["attestation_challenge"] });
+    vec![
+        ("OAuth-Client-Attestation", attestation(provider, header, &instance.public(), 300, edits[0])),
+        ("OAuth-Client-Attestation-PoP", signed("oauth-client-attestation-pop+jwt", json!({}), claims, instance, edits[1])),
+        ("DPoP", wallet.dpop(endpoint, None, AS_IS).await),
+    ]
+}
+
+#[tokio::test]
+async fn only_attested_wallets_get_tokens() {
+    let provider = SigningKey::from(Ed25519KeyPair::generate());
+    let world = World::with(attesting(&provider)).await;
+    let wallet = Http::new(&world);
+    let metadata: Value = world.http.get(format!("{}/.well-known/oauth-authorization-server/issuer", world.url)).send().await.unwrap().json().await.unwrap();
+    assert_eq!(metadata["token_endpoint_auth_methods_supported"], json!(["attest_jwt_client_auth"]));
+    assert_eq!(metadata["pre-authorized_grant_anonymous_access_supported"], false);
+
+    let offer = world.issuer.offer_by_openid(vec![Order::later("identity")], OpenIdOptions::default()).await.unwrap();
+    let code = code(&offer);
+    let form = [("grant_type", GRANT), ("pre-authorized_code", code.as_str())];
+    let instance = SigningKey::from(P256KeyPair::generate());
+    let refused = |answer: (u16, Value), expected: &str| assert_eq!(error(&answer), (401, expected), "{answer:?}");
+    refused(wallet.token(&form).await, "invalid_client");
+    const BAD: &str = "invalid_client_attestation";
+    let attestations: [(Edit, &str); 10] = [
+        (|_, claims| claims["iss"] = json!("https://other.example"), BAD),
+        (|_, claims| claims["exp"] = json!(now_seconds() - 1), "use_fresh_attestation"),
+        (|_, claims| claims["exp"] = json!(null), BAD),
+        (|_, claims| claims["nbf"] = json!(now_seconds() + 3600), BAD),
+        (|_, claims| claims["sub"] = json!(null), BAD),
+        (|_, claims| claims["cnf"] = json!({}), BAD),
+        (|_, claims| claims["cnf"]["jwk"]["d"] = json!("AQ"), BAD),
+        (|_, claims| claims["cnf"]["jwk"] = P256KeyPair::generate().public().to_jwk(), BAD),
+        (|header, _| header["typ"] = json!("JWT"), BAD),
+        // The proof is by another client than the one attested
+        (|_, claims| claims["sub"] = json!("other-wallet"), BAD),
+    ];
+    for (edit, expected) in attestations {
+        refused(wallet.form_with("token", vouched(&wallet, "token", &provider, json!({}), &instance, [edit, AS_IS]).await, &form).await, expected);
+    }
+    let proofs: [(Edit, &str); 8] = [
+        (|_, claims| claims["aud"] = json!("https://elsewhere.example"), BAD),
+        (|_, claims| claims["aud"] = json!(null), BAD),
+        (|_, claims| claims["iss"] = json!("other-wallet"), BAD),
+        (|_, claims| claims["iat"] = json!(now_seconds() - 3600), BAD),
+        (|_, claims| claims["jti"] = json!(""), BAD),
+        (|header, _| header["typ"] = json!("JWT"), BAD),
+        (|_, claims| claims["challenge"] = json!("guess"), "use_attestation_challenge"),
+        (|_, claims| claims["challenge"] = json!(null), "use_attestation_challenge"),
+    ];
+    for (edit, expected) in proofs {
+        refused(wallet.form_with("token", vouched(&wallet, "token", &provider, json!({}), &instance, [AS_IS, edit]).await, &form).await, expected);
+    }
+    // Signed by a stranger, twice there, not there, and for another client than the request's
+    let stranger = SigningKey::from(Ed25519KeyPair::generate());
+    refused(wallet.form_with("token", vouched(&wallet, "token", &stranger, json!({}), &instance, [AS_IS; 2]).await, &form).await, BAD);
+    let good = || vouched(&wallet, "token", &provider, json!({}), &instance, [AS_IS; 2]);
+    let mut twice = good().await;
+    twice.push(twice[0].clone());
+    assert_eq!(error(&wallet.form_with("token", twice, &form).await), (400, "invalid_request"));
+    refused(wallet.form_with("token", good().await.split_off(1), &form).await, "invalid_client");
+    refused(wallet.form_with("token", good().await, &[form[0], form[1], ("client_id", "other-wallet")]).await, "invalid_client");
+
+    // A DPoP nonce or a challenge for one is not good for the other
+    let nonce = wallet.dpop_nonce().await;
+    let mut swapped = good().await;
+    let claims = json!({ "iss": "attested-wallet", "aud": format!("{}/issuer", world.url), "jti": "1", "iat": now_seconds(), "challenge": nonce });
+    swapped[1].1 = signed("oauth-client-attestation-pop+jwt", json!({}), claims, &instance, AS_IS);
+    refused(wallet.form_with("token", swapped, &form).await, "use_attestation_challenge");
+
+    // None of that used up the code. The refresh token is for the same installation
+    let (status, token) = wallet.form_with("token", good().await, &form).await;
+    assert_eq!(status, 200, "{token}");
+    let refresh = [("grant_type", "refresh_token"), ("refresh_token", token["refresh_token"].as_str().unwrap())];
+    refused(wallet.token(&refresh).await, "invalid_client");
+    let other = SigningKey::from(P256KeyPair::generate());
+    let answer = wallet.form_with("token", vouched(&wallet, "token", &provider, json!({}), &other, [AS_IS; 2]).await, &refresh).await;
+    assert_eq!(error(&answer), (400, "invalid_grant"));
+    assert_eq!(wallet.form_with("token", good().await, &refresh).await.0, 200);
+}
+
+#[tokio::test]
+async fn sign_ins_are_for_the_installation_that_began_them() {
+    let world = World::with(|config| {
+        attesting(&P256KeyPair::generate().into())(config);
+        // By certificate: that of the CA, or its own
+        config.openid.as_mut().unwrap().attesters = vec![Attester::certificate(PROVIDER, ca())];
+    })
+    .await;
+    let provider = SigningKey::from(P256KeyPair::from_pem(&file("signer.key")).unwrap());
+    let header = json!({ "x5c": [Certificate::parse(&file("signer.pem")).unwrap().to_base64()] });
+    let wallet = Http::new(&world);
+    let (instance, other) = (SigningKey::from(P256KeyPair::generate()), SigningKey::from(P256KeyPair::generate()));
+    let verifier = "v".repeat(43);
+    let challenge = b64url_encode(Sha256::digest(&verifier));
+    let back = "http://127.0.0.1:4000/sign-in";
+    // Without a client_id: the attestation says it
+    let push = [("response_type", "code"), ("redirect_uri", back), ("code_challenge", &challenge), ("code_challenge_method", "S256"), ("scope", "identity")];
+    let (status, _) = wallet.form("par", None, &push).await;
+    assert_eq!(status, 401);
+    let unsigned = vouched(&wallet, "par", &provider, json!({}), &instance, [AS_IS; 2]).await;
+    assert_eq!(error(&wallet.form_with("par", unsigned, &push).await), (401, "invalid_client_attestation"));
+    let mut codes = vec![];
+    for _ in 0..2 {
+        let (status, pushed) = wallet.form_with("par", vouched(&wallet, "par", &provider, header.clone(), &instance, [AS_IS; 2]).await, &push).await;
+        assert_eq!(status, 201, "{pushed}");
+        let mut url = url::Url::parse(&wallet.at("authorize")).unwrap();
+        url.query_pairs_mut().append_pair("client_id", "attested-wallet").append_pair("request_uri", pushed["request_uri"].as_str().unwrap());
+        let id = sign_in(&world, url.as_str()).await;
+        let back = url::Url::parse(&world.issuer.approve_sign_in(&id, vec![identity()]).await.unwrap().1).unwrap();
+        codes.push(back.query_pairs().find(|(name, _)| name == "code").unwrap().1.into_owned());
+    }
+    let form = |code| [("grant_type", "authorization_code"), ("code", code), ("redirect_uri", back), ("code_verifier", verifier.as_str())];
+    let answer = wallet.form_with("token", vouched(&wallet, "token", &provider, header.clone(), &other, [AS_IS; 2]).await, &form(&codes[0])).await;
+    assert_eq!(error(&answer), (400, "invalid_grant"));
+    let (status, token) = wallet.form_with("token", vouched(&wallet, "token", &provider, header, &instance, [AS_IS; 2]).await, &form(&codes[1])).await;
+    assert_eq!(status, 200, "{token}");
 }
 
 #[tokio::test]
@@ -875,16 +1181,64 @@ async fn sign_ins_are_for_registered_wallets_with_pkce() {
         form[i].1 = wrong;
         assert_eq!(error(&wallet.token(&form).await), (400, "invalid_grant"), "{}", form[i].0);
     }
+    let without: Vec<_> = good.iter().copied().filter(|(name, _)| *name != "code_verifier").collect();
+    assert_eq!(error(&wallet.token(&without).await), (400, "invalid_grant"));
     assert_eq!(error(&wallet.token(&[("grant_type", GRANT), ("pre-authorized_code", &code)]).await), (400, "invalid_grant"));
     // The code is bound to the key that the wallet showed at first
     let thief = Http::new(&world);
     assert_eq!(error(&thief.token(&good).await), (400, "invalid_dpop_proof"));
     let (status, body) = wallet.token(&good).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(error(&wallet.token(&good).await), (400, "invalid_grant"));
+    // Used again by others, it is refused, and the wallet keeps its token
+    assert_eq!(error(&thief.token(&good).await), (400, "invalid_grant"));
+    assert_eq!(error(&wallet.token(&without).await), (400, "invalid_grant"));
+    assert_eq!(error(&wallet.token(&[("grant_type", GRANT), ("pre-authorized_code", &code)]).await), (400, "invalid_grant"));
     let answer = wallet.ask(body["access_token"].as_str().unwrap(), "identity", wallet.proof(AS_IS).await).await;
     assert_eq!(answer.0, 200, "{answer:?}");
     assert_eq!(world.state(&session.id).await, SessionState::Issued);
+
+    // By who has all that goes with it, one of the two is a thief: nobody has a token any more, before or after issuing
+    for issued in [false, true] {
+        let (session, code) = sign_in().await;
+        let mut form = good;
+        form[1].1 = &code;
+        let (_, body) = wallet.token(&form).await;
+        let token = body["access_token"].as_str().unwrap();
+        if issued {
+            assert_eq!(wallet.ask(token, "identity", wallet.proof(AS_IS).await).await.0, 200);
+        }
+        assert_eq!(error(&wallet.token(&form).await), (400, "invalid_grant"));
+        assert_eq!(error(&wallet.ask(token, "identity", wallet.proof(AS_IS).await).await), (401, "invalid_token"));
+        let state = world.state(&session.id).await;
+        assert!(if issued { state == SessionState::Issued } else { matches!(state, SessionState::Failed { .. }) }, "{state:?}");
+        // And once more is no different
+        assert_eq!(error(&wallet.token(&form).await), (400, "invalid_grant"));
+    }
+    // At once: no token is left either
+    let (session, code) = sign_in().await;
+    let mut form = good;
+    form[1].1 = &code;
+    let (a, b) = tokio::join!(wallet.token(&form), wallet.token(&form));
+    let token = [&a, &b].into_iter().find_map(|answer| answer.1["access_token"].as_str()).unwrap();
+    assert_eq!([&a, &b].iter().filter(|answer| answer.0 == 200).count(), 1);
+    assert_eq!(error(&wallet.ask(token, "identity", wallet.proof(AS_IS).await).await), (401, "invalid_token"));
+    assert!(matches!(world.state(&session.id).await, SessionState::Failed { .. }));
+}
+
+/// A proof for an endpoint of the issuer, seen on its way, is of no use to who saw it.
+#[tokio::test]
+async fn a_proof_is_good_for_one_request() {
+    let world = World::new().await;
+    let wallet = Http::new(&world);
+    let offer = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions::default()).await.unwrap();
+    let token = wallet.redeem(&offer).await;
+    let dpop = wallet.dpop("credential", Some(&token), AS_IS).await;
+    let ask = |body: Value| answer(world.http.post(wallet.at("credential")).header("Authorization", format!("DPoP {token}")).header("DPoP", &dpop).json(&body));
+    assert_eq!(ask(json!({ "credential_configuration_id": "other" })).await.0, 400);
+    let good = json!({ "credential_configuration_id": "identity", "proofs": { "jwt": [wallet.proof(AS_IS).await] } });
+    assert_eq!(error(&ask(good.clone()).await), (401, "invalid_dpop_proof"));
+    // With one of its own the wallet still gets it
+    assert_eq!(wallet.post("credential", &token, AS_IS, &good).await.0, 200);
 }
 
 #[tokio::test]
@@ -972,6 +1326,40 @@ async fn copies_are_for_a_key_each_and_revoked_apart() {
     let note = json!({ "notification_id": body["notification_id"], "event": "credential_accepted" });
     assert_eq!(wallet.post("notification", &token, AS_IS, &note).await.0, 204);
     assert_eq!(world.state(&offer.session.id).await, SessionState::Accepted);
+}
+
+#[tokio::test]
+async fn a_wallet_can_ask_again_if_the_service_wants_that() {
+    let world = World::with(|config| {
+        let openid = config.openid.as_mut().unwrap();
+        openid.repeat = true;
+        openid.batch_size = 3;
+    })
+    .await;
+    let mut wallet = Http::new(&world);
+    let offer = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions::default()).await.unwrap();
+    let token = wallet.redeem(&offer).await;
+    let all = proofs(&mut wallet, 3).await;
+    let ask = |proofs: Vec<&str>| json!({ "credential_configuration_id": "identity", "proofs": { "jwt": proofs } });
+    let jwts: Vec<&str> = all.iter().map(|(_, jwt)| jwt.as_str()).collect();
+    let first = wallet.post("credential", &token, AS_IS, &ask(jwts[..2].to_vec())).await;
+    assert_eq!(first.0, 200, "{first:?}");
+    let again = wallet.post("credential", &token, AS_IS, &ask(vec![jwts[1], jwts[0]])).await;
+    assert_eq!(again.0, 200, "{again:?}");
+    // The same, each for its key
+    assert_eq!((&again.1["credentials"][0], &again.1["credentials"][1]), (&first.1["credentials"][1], &first.1["credentials"][0]));
+    assert_eq!(again.1["notification_id"], first.1["notification_id"]);
+    assert_eq!(world.issuer.session(&offer.session.id).await.unwrap().issuances.len(), 2);
+    // Not for other keys, nor for some of them
+    for others in [vec![jwts[0], jwts[2]], vec![jwts[0]], jwts.clone()] {
+        assert_eq!(error(&wallet.post("credential", &token, AS_IS, &ask(others)).await), (400, "credential_request_denied"));
+    }
+    let thief = Http::new(&world);
+    assert_eq!(error(&thief.post("credential", &token, AS_IS, &ask(jwts[..2].to_vec())).await), (401, "invalid_token"));
+    // Nor once the wallet gave it back
+    let note = json!({ "notification_id": first.1["notification_id"], "event": "credential_deleted" });
+    assert_eq!(wallet.post("notification", &token, AS_IS, &note).await.0, 204);
+    assert_eq!(error(&wallet.post("credential", &token, AS_IS, &ask(jwts[..2].to_vec())).await), (400, "credential_request_denied"));
 }
 
 #[tokio::test]
@@ -1154,13 +1542,12 @@ async fn requests_and_responses_can_be_encrypted() {
             assert_eq!(error(&wallet.post("credential", &token, AS_IS, &plain).await), (400, "invalid_encryption_parameters"));
             refused(send("credential", seal(&plain)).await, "invalid_encryption_parameters").await;
         }
-        let edits: [fn(&mut Value); 7] = [
+        let edits: [fn(&mut Value); 6] = [
             |e| e["enc"] = json!("A128CBC-HS256"),
             |e| e["jwk"]["alg"] = json!("RSA-OAEP"),
             |e| e["jwk"]["x"] = json!("AQ"),
             |e| e["jwk"]["d"] = json!("AQ"),
             |e| e["jwk"]["use"] = json!("sig"),
-            |e| e["zip"] = json!("DEF"),
             |e| *e = json!("yes"),
         ];
         for edit in edits {
@@ -1169,7 +1556,10 @@ async fn requests_and_responses_can_be_encrypted() {
             let request = request("identity", wallet.proof(AS_IS).await, Some(&wrong));
             refused(send("credential", seal(&request)).await, "invalid_encryption_parameters").await;
         }
-        let good = request("identity", wallet.proof(AS_IS).await, Some(&encryption));
+        // It would take compression, but gets none
+        let mut compressible = encryption.clone();
+        compressible["zip"] = json!("DEF");
+        let good = request("identity", wallet.proof(AS_IS).await, Some(&compressible));
         let text = good.to_string();
         let elsewhere = P256KeyPair::generate().public().to_jwk();
         let mut zipped = kid(&ours["kid"]);
@@ -1427,16 +1817,18 @@ async fn kinds_and_signers_must_fit() {
 
 // --- Status lists --------------------------------------------------------------------------------------------------
 
+type Published = HashMap<String, (Vec<u8>, u64)>;
+
 /// Where a test publishes: it can be out of order, or put back what was there before.
 #[derive(Clone, Default)]
 struct Bucket {
-    lists: Arc<Mutex<HashMap<String, (String, u64)>>>,
+    lists: Arc<Mutex<Published>>,
     down: Arc<AtomicBool>,
 }
 
 #[async_trait]
 impl ListPublisher for Bucket {
-    async fn published(&self, name: &str) -> owt_agent::Result<Option<(String, u64)>> {
+    async fn published(&self, name: &str) -> owt_agent::Result<Option<(Vec<u8>, u64)>> {
         Ok(self.lists.lock().unwrap().get(name).cloned())
     }
     async fn publish(&self, name: &str, list: SignedList, over: Option<u64>) -> owt_agent::Result<()> {
@@ -1496,6 +1888,47 @@ async fn entries_are_given_out_once_and_in_no_telling_order() {
     assert_eq!(places.iter().collect::<HashSet<_>>().len(), 70);
 }
 
+/// ISO/IEC 18013-5 has the lists of mdocs as CWTs. What was published for them as a JWT, before that was so, stays one.
+#[tokio::test]
+async fn the_lists_of_mdocs_are_cwts() {
+    let world = World::new().await;
+    let holder = Holder::key(P256KeyPair::generate().public());
+    let issue = || async { world.issuer.issue("mdl", &mdl().claims.unwrap(), Some(&holder)).await.unwrap().issuance };
+    let issued = issue().await;
+    let storage = world.agent.storage();
+    let list = storage.find("status-list", &Tags::new()).await.unwrap().remove(0);
+    let uri = format!("https://status.example/lists/{}", list.id);
+    let get = || async { world.http.get(world.hosts.locate(&uri).unwrap()).send().await.unwrap() };
+    let signer = [Certificate::parse(&file("signer.pem")).unwrap().to_base64()];
+    let revoked = |body: &[u8]| {
+        let list = verify_mdoc_list(body, &uri, &signer, &[ca()], now_seconds()).unwrap();
+        (0..MIN_LIST_SIZE.into()).filter(|index| list.status(*index).unwrap() == Status::Revoked).count()
+    };
+    let published = get().await;
+    assert_eq!(published.headers()["content-type"], "application/statuslist+cwt");
+    let body = published.bytes().await.unwrap();
+    assert!(!body.starts_with(b"ey") && revoked(&body) == 0);
+    world.issuer.set_status(&issued.id, State::Revoked).await.unwrap();
+    assert_eq!(revoked(&get().await.bytes().await.unwrap()), 1);
+
+    // As if it was made before
+    let mut old = storage.get("status-list", &list.id).await.unwrap().unwrap();
+    (old.value["form"], old.value["kind"]) = (json!("jwt"), json!("token"));
+    old.tags = old.tags.into_iter().map(|(name, value)| (name, value.replace("TokenRevocation Cwt", "Token Jwt"))).collect();
+    let published = storage.get("published-status-list", &list.id).await.unwrap().unwrap();
+    storage.commit(vec![Write::Put(old), Write::Delete { kind: published.kind, id: published.id, version: published.version }]).await.unwrap();
+    let other = issue().await;
+    assert_eq!(storage.find("status-list", &Tags::new()).await.unwrap().len(), 2, "new ones get a list of their own");
+    world.issuer.set_status(&other.id, State::Revoked).await.unwrap();
+    let mut publication = storage.get("status-list-publication", &list.id).await.unwrap().unwrap();
+    publication.value["signed_at"] = json!(0);
+    storage.commit(vec![Write::Put(publication)]).await.unwrap();
+    assert_eq!(world.issuer.refresh_lists().await.unwrap(), 1);
+    let published = get().await;
+    assert_eq!(published.headers()["content-type"], "application/statuslist+jwt");
+    assert_eq!(revoked(&published.bytes().await.unwrap()), 1);
+}
+
 #[tokio::test]
 async fn a_new_list_is_ready_before_the_last_is_full() {
     let world = World::new().await;
@@ -1528,7 +1961,7 @@ async fn a_change_that_could_not_be_published_is_made_up_for() {
     let name = uri.rsplit('/').next().unwrap().to_string();
     let read = || {
         let body = bucket.lists.lock().unwrap()[&name].0.clone();
-        verify_list_for(body.as_bytes(), &uri, &world.p256, &[], &LocalResolver, &[], now_seconds()).unwrap().status(index).unwrap()
+        verify_list_for(&body, &uri, &world.p256, &[], &LocalResolver, &[], now_seconds()).unwrap().status(index).unwrap()
     };
     let old = bucket.lists.lock().unwrap()[&name].0.clone();
 

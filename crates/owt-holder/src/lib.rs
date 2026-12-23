@@ -37,7 +37,7 @@ pub use cawg::{Enrollment, EnrollmentState, SigningCertificate};
 pub use credentials::{CredentialSummary, SharedCredential};
 pub use error::{AgentError, Result};
 pub use mediation::Migration;
-pub use oid4vci::{OpenIdOffer, OpenIdOfferState};
+pub use oid4vci::{AttestedBy, Attester, OpenIdOffer, OpenIdOfferState};
 pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
 pub use signoff::{Grant, Signoff, SignoffState};
 pub use store::{
@@ -46,4 +46,5 @@ pub use store::{
 };
 pub use trqp::{IssuerTrust, IssuerTrustState, TrustFramework};
 pub use vault::{KeyStore, MemoryKeyStore, OsKeychain, SlotKind, Unlock};
+pub use owt_vc::transaction::{Transaction, TransactionType};
 pub use web::Hosts;
