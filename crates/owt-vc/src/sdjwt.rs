@@ -3,7 +3,7 @@
 //! An SD-JWT is `<issuer-signed JWT>~<disclosure>~…~[<KB-JWT>]`. The JWT holds digests (`_sd`, and `{"...": digest}`
 //! in arrays) of the disclosures; a holder reveals a claim by sending its disclosure. Here: verifying what an issuer
 //! sends ([`SdJwt::verify`]), presenting a selection of its claims with a Key Binding JWT ([`VerifiedSdJwt::present`]),
-//! and issuing ([`issue`], for tests and for an issuer role later).
+//! and issuing ([`prepare`], and [`issue`] with a key at hand).
 
 use std::collections::HashMap;
 
@@ -20,6 +20,7 @@ use sha2::{Digest, Sha256};
 
 use crate::error::{invalid, malformed, Error, Result};
 use crate::path::{is_prefix, ClaimPath, PathElement};
+use crate::signing::{self, Unsigned};
 use crate::x509::{verify_chain, Certificate};
 
 pub const TYP: &str = "dc+sd-jwt";
@@ -380,7 +381,7 @@ pub fn verify_key_binding(presentation: &str, holder: &PublicKey, audience: &str
 }
 
 /// Claims an issuer must not make selectively disclosable (SD-JWT VC, 2.2.2.2): a holder could hide them.
-const ALWAYS_DISCLOSED: &[&str] = &["iss", "nbf", "exp", "cnf", "vct", "vct#integrity", "status"];
+pub const ALWAYS_DISCLOSED: &[&str] = &["iss", "nbf", "exp", "cnf", "vct", "vct#integrity", "status"];
 
 /// What a Key Binding JWT must be made for.
 #[derive(Clone, Copy, Debug)]
@@ -436,20 +437,28 @@ pub fn verify_presentation(
 /// Issue an SD-JWT VC: `claims` (with `iss` and `vct`) signed with `key` (`kid`), the claims at `sd` selectively
 /// disclosable (concrete paths; nested ones too), bound to the holder `cnf` when given.
 pub fn issue(claims: &Map<String, Value>, sd: &[ClaimPath], kid: &str, key: &Ed25519KeyPair, cnf: Option<Value>) -> Result<String> {
+    let header = Map::from_iter([("kid".to_string(), json!(kid))]);
+    Ok(prepare(claims, sd, &header, "EdDSA", cnf)?.sign(&key.clone().into()))
+}
+
+/// As [`issue`], for a key that may be elsewhere, that signs with `alg`. `header` says whose it is: `kid`, or `x5c`.
+pub fn prepare(claims: &Map<String, Value>, sd: &[ClaimPath], header: &Map<String, Value>, alg: &str, cnf: Option<Value>) -> Result<Unsigned<String>> {
     let mut disclosures = Vec::new();
     let Value::Object(mut payload) = conceal(&Value::Object(claims.clone()), &mut Vec::new(), sd, &mut disclosures) else { unreachable!() };
     if let Some(cnf) = cnf {
         payload.insert("cnf".into(), cnf);
     }
     payload.insert("_sd_alg".into(), json!("sha-256"));
-    let header = json!({ "typ": TYP, "alg": "EdDSA", "kid": kid });
-    let input = format!("{}.{}", b64url_encode(serde_json::to_vec(&header)?), b64url_encode(serde_json::to_vec(&payload)?));
-    let mut out = format!("{input}.{}~", b64url_encode(key.sign(input.as_bytes())));
-    for d in disclosures {
-        out.push_str(&d.encoded);
-        out.push('~');
-    }
-    Ok(out)
+    let mut header = header.clone();
+    header.insert("typ".into(), json!(TYP));
+    Ok(signing::jwt(&header, &Value::Object(payload), alg)?.map(move |jwt| {
+        let mut out = format!("{jwt}~");
+        for d in disclosures {
+            out.push_str(&d.encoded);
+            out.push('~');
+        }
+        out
+    }))
 }
 
 fn conceal(value: &Value, at: &mut ClaimPath, sd: &[ClaimPath], disclosures: &mut Vec<Disclosure>) -> Value {

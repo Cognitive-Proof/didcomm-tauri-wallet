@@ -293,11 +293,7 @@ impl Agent {
         };
         let mut message = Message::new(ISSUE_CREDENTIAL_REQUEST, json!({})).thid(exchange.thid.clone());
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_LD_DETAIL, exchange.offer.clone())]);
-        self.send(&exchange.connection_id, message).await?;
-        self.update_credential_exchange(&exchange.id, |e| {
-            e.state = CredentialExchangeState::RequestSent;
-            e.holder_key_id = holder_key_id;
-        })
+        self.send_credential_request(&exchange, message, holder_key_id).await
     }
 
     pub(crate) async fn receive_ld_credential(&self, connection_id: &str, message: &Message, exchange: CredentialExchange) -> Result<()> {
@@ -332,6 +328,8 @@ impl Agent {
             received_at: now_seconds(),
             status: None,
             issuer_trust: None,
+            copies: Vec::new(),
+            uses: 0,
         };
         self.store_credential(connection_id, &exchange, record).await
     }
@@ -485,12 +483,7 @@ impl Agent {
         };
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_PEX_PRESENTATION, presentation)]);
-        self.send(&exchange.connection_id, message).await?;
-        let shared = serde_json::to_value(&preview).unwrap();
-        self.update_proof_exchange(&exchange.id, |e| {
-            e.state = ProofExchangeState::PresentationSent;
-            e.shared = Some(shared);
-        })
+        self.send_presentation(&exchange, message, &preview).await
     }
 }
 

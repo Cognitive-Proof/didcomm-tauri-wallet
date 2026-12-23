@@ -2,7 +2,8 @@
 
 use serde_json::{Number, Value};
 
-pub(crate) fn canonicalize(value: &Value) -> String {
+/// A JSON value's one canonical text.
+pub fn canonicalize(value: &Value) -> String {
     let mut out = String::new();
     write(value, &mut out);
     out

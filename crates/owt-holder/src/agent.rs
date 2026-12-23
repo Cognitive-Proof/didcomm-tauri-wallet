@@ -116,6 +116,8 @@ pub(crate) struct Inner {
     pub(crate) status_lists: crate::status::StatusListCache,
     /// Connections whose messages go only over the peer's WebSocket, which must stay open (CAWG enrollments).
     pub(crate) websocket_only: Mutex<HashSet<String>>,
+    /// Held while asking an issuer for deferred credentials.
+    pub(crate) collecting: tokio::sync::Mutex<()>,
 }
 
 /// Dereferences to the framework's agent. Where both have a method (`connections`, `subscribe`), the wallet's is the
@@ -168,6 +170,7 @@ impl Agent {
             reconnecting: Default::default(),
             status_lists: Default::default(),
             websocket_only: Default::default(),
+            collecting: Default::default(),
         });
         let _ = link.0.set(Arc::downgrade(&inner));
         Ok(Self { inner })
