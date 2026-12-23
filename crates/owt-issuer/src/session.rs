@@ -107,6 +107,17 @@ pub(crate) struct Line {
     pub issued: bool,
     /// Whether the wallet kept it, if it said so.
     pub kept: Option<bool>,
+    /// The issued copies, for a wallet that asks again. Only if `OpenIdConfig::repeat` says so.
+    #[serde(default)]
+    pub handed_over: Vec<HandedOver>,
+}
+
+/// A credential that a wallet got.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct HandedOver {
+    /// The thumbprint of the holder's key.
+    pub key: String,
+    pub credential: Value,
 }
 
 /// What a wallet waits for.
@@ -127,7 +138,7 @@ pub(crate) enum Taken {
 
 impl From<Order> for Line {
     fn from(order: Order) -> Self {
-        Self { order, taken: false, deferred: None, issuances: vec![], issued: false, kept: None }
+        Self { order, taken: false, deferred: None, issuances: vec![], issued: false, kept: None, handed_over: vec![] }
     }
 }
 
@@ -191,7 +202,10 @@ impl SessionRecord {
 
     /// Once nothing more will be issued.
     pub fn forget_claims(&mut self) {
-        self.lines.iter_mut().for_each(|line| line.order.claims = None);
+        for line in &mut self.lines {
+            line.order.claims = None;
+            line.handed_over.clear();
+        }
     }
 
     fn stands(&self) -> Result<()> {

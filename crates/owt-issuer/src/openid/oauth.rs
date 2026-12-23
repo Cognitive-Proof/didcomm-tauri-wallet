@@ -16,13 +16,18 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
 
+use super::attestation::{attested, describe, Attested};
 use super::{hash, proof, respond, Answer, OpenIdSession, Refusal, SignedIn, PRE_AUTHORIZED};
 use crate::session::{random, Order, Session, SessionRecord, SessionState, Via};
 use crate::{fault, Issuer};
 
 /// How long a user has to sign in, and a wallet to use the code it got, in seconds.
+/// From a wallet's request to the user's coming with it. Wallets send the user at once.
+const REQUEST_TIME: u64 = 60;
+/// For the user to sign in.
 const SIGN_IN_TIME: u64 = 600;
-const CODE_TIME: u64 = 300;
+/// For the wallet to redeem its code: FAPI 2.0 allows no more.
+const CODE_TIME: u64 = 60;
 /// How often a transaction code may be tried.
 const MAX_TRIES: u32 = 5;
 const REQUEST_URI: &str = "urn:ietf:params:oauth:request_uri:";
@@ -86,11 +91,38 @@ fn may_return(registered: &str, asked: &str) -> bool {
     registered == asked || portless(registered).is_some_and(|url| Some(url) == portless(asked))
 }
 
+/// Who sent a request: what it says, or what was attested.
+struct Sender {
+    client_id: Option<String>,
+    /// The thumbprint of the attested key.
+    instance: Option<String>,
+}
+
+impl Sender {
+    fn client_id(&self) -> std::result::Result<&str, Refusal> {
+        self.client_id.as_deref().ok_or_else(|| Refusal::new("invalid_request", "client_id is missing"))
+    }
+}
+
 impl Issuer {
+    fn sender(&self, headers: &HeaderMap, form: &Parameters) -> std::result::Result<Sender, Refusal> {
+        let config = self.openid().map_err(Refusal::of("server_error"))?;
+        let said = form.get("client_id").filter(|id| !id.is_empty()).cloned();
+        if config.attesters.is_empty() {
+            return Ok(Sender { client_id: said, instance: None });
+        }
+        let Attested { client_id, instance } = attested(&config.attesters, &self.inner.nonces, headers, config.issuer())?;
+        if said.is_some_and(|said| said != client_id) {
+            return Err(Refusal::client("invalid_client", "the client attestation is another client's"));
+        }
+        Ok(Sender { client_id: Some(client_id), instance: Some(instance) })
+    }
+
     async fn push(&self, headers: &HeaderMap, form: Parameters) -> Answer {
         let config = self.openid().map_err(Refusal::of("server_error"))?;
         let invalid = |reason: &str| Refusal::new("invalid_request", reason);
-        let client_id = required(&form, "client_id")?;
+        let sender = self.sender(headers, &form)?;
+        let client_id = sender.client_id()?;
         let client = config.clients.iter().find(|client| client.id == client_id).ok_or_else(|| Refusal::new("invalid_client", "this client is not registered"))?;
         let redirect_uri = required(&form, "redirect_uri")?;
         if !client.redirect_uris.iter().any(|ours| may_return(ours, redirect_uri)) {
@@ -125,16 +157,23 @@ impl Issuer {
             (shown, said) => shown.or_else(|| said.cloned()),
         };
         let request_uri = random();
+        let client = SignedIn {
+            client_id: client_id.into(),
+            redirect_uri: redirect_uri.into(),
+            code_challenge: code_challenge.into(),
+            jkt,
+            instance: sender.instance.clone(),
+        };
         let record = SignInRecord {
             id: random(),
             request_uri: Some(hash(&request_uri)),
-            expires_at: now_seconds() + SIGN_IN_TIME,
+            expires_at: now_seconds() + REQUEST_TIME,
             kinds,
             state: form.get("state").cloned(),
-            client: SignedIn { client_id: client_id.into(), redirect_uri: redirect_uri.into(), code_challenge: code_challenge.into(), jkt },
+            client,
         };
         self.agent.storage().insert(record).await.map_err(Refusal::of("server_error"))?;
-        let body = json!({ "request_uri": format!("{REQUEST_URI}{request_uri}"), "expires_in": SIGN_IN_TIME });
+        let body = json!({ "request_uri": format!("{REQUEST_URI}{request_uri}"), "expires_in": REQUEST_TIME });
         Ok((StatusCode::CREATED, Json(body)).into_response())
     }
 
@@ -148,6 +187,7 @@ impl Issuer {
         let mut stored = found.into_iter().next().filter(|s| s.value.client.client_id == client_id && s.value.expires_at > now_seconds()).ok_or_else(gone)?;
         // Once
         stored.value.request_uri = None;
+        stored.value.expires_at = now_seconds() + SIGN_IN_TIME;
         match storage.commit(vec![stored.put().map_err(Refusal::of("server_error"))?]).await {
             Err(AgentError::Conflict) => return Err(gone()),
             done => done.map_err(Refusal::of("server_error"))?,
@@ -180,7 +220,7 @@ impl Issuer {
             return Err(problem(format!("the wallet didn't ask for '{}'", order.kind)));
         }
         let code = random();
-        let openid = OpenIdSession { code: Some(hash(&code)), signed_in: Some(stored.value.client.clone()), ..Default::default() };
+        let openid = OpenIdSession { code: Some(hash(&code)), signed_in: Some(Box::new(stored.value.client.clone())), ..Default::default() };
         let mut record = SessionRecord::new(orders, Via::OpenId(openid), SessionState::Offered, self.inner.config.lifetime);
         record.expires_at = record.expires_at.min(record.created_at + CODE_TIME);
         let session = record.session();
@@ -212,13 +252,14 @@ impl Issuer {
 
     async fn token(&self, headers: &HeaderMap, form: Parameters) -> Answer {
         let config = self.openid().map_err(Refusal::of("server_error"))?;
+        let sender = self.sender(headers, &form)?;
         let jkt = proof::dpop(&self.inner.nonces, headers, &config.at("token"), None)?;
         if jkt.is_none() && !config.allow_bearer {
             return Err(Refusal::new("invalid_dpop_proof", "a DPoP proof is required"));
         }
         let grant = required(&form, "grant_type")?;
         if grant == "refresh_token" {
-            return self.refresh(&form, jkt).await;
+            return self.refresh(&form, &sender, jkt).await;
         }
         let code = match grant {
             PRE_AUTHORIZED => required(&form, "pre-authorized_code")?,
@@ -232,8 +273,9 @@ impl Issuer {
         match (&openid.signed_in, grant == PRE_AUTHORIZED) {
             (None, true) => self.check_tx_code(&record.id, openid, form.get("tx_code").map(String::as_str)).await?,
             (Some(client), false) => {
-                let verifier = required(&form, "code_verifier")?;
-                if required(&form, "client_id")? != client.client_id
+                let Some(verifier) = form.get("code_verifier") else { return Err(Refusal::new("invalid_grant", "code_verifier is missing")) };
+                if sender.client_id()? != client.client_id
+                    || (client.instance.is_some() && client.instance != sender.instance)
                     || required(&form, "redirect_uri")? != client.redirect_uri
                     || b64url_encode(Sha256::digest(verifier)) != client.code_challenge
                 {
@@ -257,6 +299,7 @@ impl Issuer {
             openid.tx_code = None;
             openid.token = Some(hash(&token));
             openid.jkt = jkt.clone();
+            openid.instance = sender.instance.clone();
             openid.token_until = now_seconds() + lifetime;
             record.expires_at = openid.token_until;
             // For who has to come back. Without a key that it is bound to, it would be good for whoever finds it
@@ -276,7 +319,7 @@ impl Issuer {
     }
 
     /// A new access token, in place of the last one, for a wallet that waits for a credential.
-    async fn refresh(&self, form: &Parameters, jkt: Option<String>) -> Answer {
+    async fn refresh(&self, form: &Parameters, sender: &Sender, jkt: Option<String>) -> Answer {
         let given = required(form, "refresh_token")?;
         let bad = || problem("the refresh token is not known, has nothing left to get, or has expired");
         let found = self.agent.storage().select::<SessionRecord>(&vec![("refresh", hash(given))]).await.map_err(Refusal::of("server_error"))?;
@@ -293,7 +336,8 @@ impl Issuer {
             if over || jkt.is_none() || openid.jkt != jkt {
                 return Err(bad());
             }
-            if form.get("client_id").is_some_and(|id| openid.signed_in.as_ref().is_some_and(|client| client.client_id != *id)) {
+            let another = |id: &String| openid.signed_in.as_ref().is_some_and(|client| client.client_id != *id);
+            if sender.client_id.as_ref().is_some_and(another) || (openid.instance.is_some() && openid.instance != sender.instance) {
                 return Err(problem("the refresh token was given to another client"));
             }
             openid.token = Some(hash(&token));
@@ -342,8 +386,11 @@ impl Issuer {
             // Without a sign-in there is nowhere to ask for one, but some wallets (walt.id's) refuse metadata that names none
             "response_types_supported": ["code"],
             "dpop_signing_alg_values_supported": super::HOLDER_ALGS,
-            "pre-authorized_grant_anonymous_access_supported": true,
+            "pre-authorized_grant_anonymous_access_supported": config.attesters.is_empty(),
         });
+        if !config.attesters.is_empty() {
+            describe(&mut metadata, config.at("challenge"));
+        }
         if self.signs_in() {
             grants.push("authorization_code");
             metadata["authorization_endpoint"] = json!(config.at("authorize"));

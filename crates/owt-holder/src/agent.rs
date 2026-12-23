@@ -37,11 +37,13 @@ pub struct AgentConfig {
     /// CAs (PEM) to trust for https besides the public ones, for tests against services with certificates of their own.
     /// The app doesn't set it.
     pub test_roots: Vec<String>,
+    /// Who vouches for this app towards issuers that take genuine wallets only.
+    pub attester: crate::oid4vci::AttestedBy,
 }
 
 impl Default for AgentConfig {
     fn default() -> Self {
-        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default(), test_roots: vec![] }
+        Self { data_file: None, unlock: None, endpoint: None, invitation_base_url: "https://owt.invalid/".into(), hosts: Default::default(), test_roots: vec![], attester: Default::default() }
     }
 }
 
@@ -121,6 +123,7 @@ pub(crate) struct Inner {
     pub(crate) websocket_only: Mutex<HashSet<String>>,
     /// Held while asking an issuer for deferred credentials.
     pub(crate) collecting: tokio::sync::Mutex<()>,
+    pub(crate) attester: crate::oid4vci::AttestedBy,
 }
 
 /// Dereferences to the framework's agent. Where both have a method (`connections`, `subscribe`), the wallet's is the
@@ -175,6 +178,7 @@ impl Agent {
             status_lists: Default::default(),
             websocket_only: Default::default(),
             collecting: Default::default(),
+            attester: config.attester,
         });
         let _ = link.0.set(Arc::downgrade(&inner));
         Ok(Self { inner })

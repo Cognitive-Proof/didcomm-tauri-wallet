@@ -26,12 +26,13 @@ use crate::session::random;
 /// How long a nonce is good for, in seconds.
 const NONCE_LIFETIME: u64 = 300;
 /// How far a wallet's clock may be off, in seconds.
-const SKEW: u64 = 300;
+pub(super) const SKEW: u64 = 300;
 
 #[derive(Clone, Copy)]
 pub(crate) enum Purpose {
     Dpop,
     Credential,
+    Attestation,
 }
 
 /// Makes nonces, and knows them again. All processes with the same storage know each other's.
@@ -60,6 +61,7 @@ impl Nonces {
         mac.update(match purpose {
             Purpose::Dpop => b"dpop",
             Purpose::Credential => b"cred",
+            Purpose::Attestation => b"attn",
         });
         mac.update(body);
         mac
@@ -73,7 +75,7 @@ impl Nonces {
         b64url_encode(nonce)
     }
 
-    fn is_good(&self, purpose: Purpose, nonce: &str) -> bool {
+    pub fn is_good(&self, purpose: Purpose, nonce: &str) -> bool {
         let Ok(nonce) = b64url_decode(nonce) else { return false };
         let Some((body, mac)) = nonce.split_at_checked(16) else { return false };
         let made = u64::from_be_bytes(body[..8].try_into().expect("8 bytes"));
@@ -86,7 +88,7 @@ pub(super) fn thumbprint(key: &PublicKey) -> String {
     b64url_encode(Sha256::digest(jcs(&key.to_jwk())))
 }
 
-fn typ_and_alg(jwt: &Jwt, typ: &str) -> std::result::Result<(), String> {
+pub(super) fn typ_and_alg(jwt: &Jwt, typ: &str) -> std::result::Result<(), String> {
     let header = |name: &str| jwt.header.get(name).and_then(Value::as_str).unwrap_or_default();
     if header("typ") != typ {
         return Err(format!("its typ is not {typ}"));
@@ -94,6 +96,10 @@ fn typ_and_alg(jwt: &Jwt, typ: &str) -> std::result::Result<(), String> {
     if !HOLDER_ALGS.contains(&header("alg")) {
         return Err(format!("it is not signed with {}", HOLDER_ALGS.join(" or ")));
     }
+    Ok(())
+}
+
+pub(super) fn is_now(jwt: &Jwt) -> std::result::Result<(), String> {
     let iat = jwt.claims.get("iat").and_then(Value::as_u64).ok_or("it has no iat")?;
     let now = now_seconds();
     if iat > now + SKEW || iat + SKEW < now {
@@ -111,7 +117,7 @@ pub(super) fn dpop(nonces: &Nonces, headers: &HeaderMap, url: &str, token: Optio
     };
     let wrong = |reason: &str| refuse("invalid_dpop_proof", reason);
     let jwt = Jwt::parse(proof).map_err(|error| wrong(&error.to_string()))?;
-    typ_and_alg(&jwt, "dpop+jwt").map_err(|reason| wrong(&reason))?;
+    typ_and_alg(&jwt, "dpop+jwt").and_then(|()| is_now(&jwt)).map_err(|reason| wrong(&reason))?;
     let jwk = jwt.header.get("jwk").filter(|jwk| jwk.get("d").is_none()).ok_or_else(|| wrong("it has no public key"))?;
     let key = PublicKey::from_jwk(jwk).map_err(|error| wrong(&error.to_string()))?;
     jwt.verify(&key).map_err(|error| wrong(&error.to_string()))?;
@@ -142,7 +148,7 @@ fn plain(mut url: url::Url) -> url::Url {
 pub(super) fn holder(nonces: &Nonces, proof: &str, issuer: &str, client_id: Option<&str>) -> std::result::Result<Holder, Refusal> {
     let wrong = |reason: String| Refusal::new("invalid_proof", format!("the proof: {reason}"));
     let jwt = Jwt::parse(proof).map_err(|error| wrong(error.to_string()))?;
-    typ_and_alg(&jwt, "openid4vci-proof+jwt").map_err(wrong)?;
+    typ_and_alg(&jwt, "openid4vci-proof+jwt").and_then(|()| is_now(&jwt)).map_err(wrong)?;
     let holder = holder_named(&jwt.header).map_err(|error| wrong(error.to_string()))?;
     jwt.verify(holder.public()).map_err(|error| wrong(error.to_string()))?;
     if jwt.claim("aud").map(|aud| aud.trim_end_matches('/')) != Some(issuer) {

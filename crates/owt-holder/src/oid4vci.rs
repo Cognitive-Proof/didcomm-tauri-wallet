@@ -1,16 +1,17 @@
 //! OpenID for Verifiable Credential Issuance (OpenID4VCI 1.0), as wallet: credential offers by value or by
 //! reference, the pre-authorized code flow (with a transaction code when the issuer asks for one) and the
 //! authorization code flow (the user signs in with the issuer), and SD-JWT VC (`dc+sd-jwt`) and mdoc credentials
-//! bound to fresh keys of their own (Ed25519, or P-256 for an issuer that takes ES256 only), proved with `jwt` proofs.
+//! bound to fresh keys of their own (P-256, or Ed25519 for an issuer that doesn't take ES256), proved with `jwt` proofs.
 //!
 //! [`Agent::receive_openid_offer`] reads an offer link (`openid-credential-offer://…`), fetches the issuer's metadata
 //! and keeps the offer; nothing is requested until [`Agent::accept_openid_offer`], or for an offer that needs a
 //! sign-in, [`Agent::begin_openid_sign_in`] and [`Agent::complete_openid_sign_in`] (PAR, PKCE with S256, and the
-//! `iss` of the answer checked). Tokens are DPoP-bound (RFC 9449, with a fresh Ed25519 or P-256 key per offer) when
+//! `iss` of the answer checked). Tokens are DPoP-bound (RFC 9449, with a fresh key per offer) when
 //! the authorization server supports it, as HAIP issuers require. An issuer that gives batches is asked for copies of
 //! each credential, to show verifiers a different one each time ([`CredentialRecord::copies`]). One that issues
 //! later leaves the offer waiting: [`Agent::collect_openid_offers`] asks again. Requests and answers are encrypted
-//! when the issuer can. Not yet: JSON-LD and JWT credentials, and wallet and key attestations.
+//! when the issuer can. An issuer that wants to know that the wallet is genuine is shown that, if somebody vouches for
+//! it: see [`Attester`]. Not yet: JSON-LD and JWT credentials, and key attestations.
 //!
 //! Every URL must be https, except on the loopback interface (127.0.0.1, ::1, localhost), where test issuers run.
 
@@ -31,9 +32,12 @@ use crate::credentials::{problem, CredentialSummary};
 use crate::error::Result;
 use crate::store::{CredentialCopy, CredentialRecord, HolderKey, StoredCredential};
 
+mod attestation;
 mod deferred;
 mod encryption;
 
+pub use attestation::{AttestedBy, Attester};
+use attestation::{Attestations, Instance};
 use deferred::{Collection, Waiting};
 use encryption::{Encryption, Reply};
 
@@ -133,6 +137,9 @@ pub struct OpenIdOffer {
     /// The algorithm to bind tokens with (DPoP), when the authorization server supports DPoP with one we have.
     #[serde(default)]
     dpop_alg: Option<String>,
+    /// How to show the authorization server that we are a genuine wallet, if it takes that and we can.
+    #[serde(default)]
+    attestations: Option<Attestations>,
     // For the sign-in: the issuer's state for the offer, the authorization server and its endpoints, and each
     // configuration's scope
     #[serde(default)]
@@ -161,6 +168,8 @@ struct PendingSignIn {
     code_verifier: String,
     redirect_uri: String,
     dpop_key: Option<SigningKey>,
+    #[serde(default)]
+    instance: Option<Instance>,
 }
 
 impl OpenIdOffer {
@@ -180,6 +189,7 @@ impl OpenIdOffer {
                 "binding_methods",
                 "proof_algs",
                 "dpop_alg",
+                "attestations",
                 "issuer_state",
                 "authorization_server",
                 "authorization_endpoint",
@@ -243,10 +253,19 @@ impl Agent {
 
     /// The issuer's metadata: at the 1.0 well-known location, else where earlier drafts put it.
     async fn issuer_metadata(&self, issuer: &Url) -> Result<Value> {
+        let without = well_known(issuer, "openid-credential-issuer");
+        let mut urls = vec![without.clone()];
+        if issuer.path().len() > 1 && issuer.path().ends_with('/') {
+            // OpenID4VCI, unlike RFC 8414, keeps the slash that a path ends with. Not every issuer does
+            let mut with = without;
+            with.set_path(&format!("{}/", with.path()));
+            urls.insert(0, with);
+        }
         let mut appended = issuer.clone();
         appended.set_path(&format!("{}/.well-known/openid-credential-issuer", issuer.path().trim_end_matches('/')));
+        urls.push(appended);
         let mut last = None;
-        for url in [well_known(issuer, "openid-credential-issuer"), appended] {
+        for url in urls {
             match self.get_json(&url).await {
                 Ok(metadata) => return Ok(metadata),
                 Err(error) => last = Some(error),
@@ -331,6 +350,13 @@ impl Agent {
             None => issuer_url.clone(),
         };
         let server_metadata = self.authorization_server_metadata(&server_url).await;
+        if let Ok(metadata) = &server_metadata {
+            // RFC 8414, section 3.3: else one server could pass for another. A slash at the end makes no other server
+            let bare = |name: &str| name.trim_end_matches('/').to_string();
+            if metadata["issuer"].as_str().map(bare) != Some(bare(server.as_deref().unwrap_or(issuer))) {
+                return Err(problem("the authorization server's metadata is for another server"));
+            }
+        }
         let token_endpoint = match &server_metadata {
             Ok(m) => m.get("token_endpoint").and_then(Value::as_str).map(str::to_string),
             // Earlier drafts put the token endpoint in the issuer's metadata
@@ -341,6 +367,8 @@ impl Agent {
         let dpop_alg = pick_alg(&strings(dpop_algs)).map(str::to_string);
         checked_url(&token_endpoint, "token endpoint")?;
         let server_metadata = server_metadata.ok();
+        let anonymous = !sign_in && server_metadata.as_ref().is_some_and(|m| m["pre-authorized_grant_anonymous_access_supported"] == true);
+        let attestations = server_metadata.as_ref().map(|m| Attestations::from_metadata(m, anonymous, &self.inner.attester)).transpose()?.flatten();
         let server_str = |name: &str| server_metadata.as_ref().and_then(|m| m.get(name)).and_then(Value::as_str).map(str::to_string);
         let authorization_endpoint = server_str("authorization_endpoint");
         let par_endpoint = server_str("pushed_authorization_request_endpoint");
@@ -422,6 +450,7 @@ impl Agent {
             binding_methods,
             proof_algs,
             dpop_alg,
+            attestations,
             issuer_state,
             authorization_server,
             authorization_endpoint,
@@ -486,9 +515,11 @@ impl Agent {
         let code_verifier = random_token(32);
         let state = random_token(16);
         let dpop_key = offer.dpop_alg.as_deref().map(new_key);
+        let mut instance = self.new_instance(&offer.attestations).await?;
+        let client_id = client_id(&instance).to_string();
         let mut params = vec![
             ("response_type".to_string(), "code".to_string()),
-            ("client_id".to_string(), CLIENT_ID.to_string()),
+            ("client_id".to_string(), client_id.clone()),
             ("redirect_uri".to_string(), redirect_uri.to_string()),
             ("code_challenge".to_string(), b64url_encode(Sha256::digest(code_verifier.as_bytes()))),
             ("code_challenge_method".to_string(), "S256".to_string()),
@@ -515,17 +546,17 @@ impl Agent {
         let mut url = Url::parse(&endpoint).map_err(|_| problem("the authorization endpoint is not a URL"))?;
         if let Some(par) = &offer.par_endpoint {
             let mut dpop = dpop_key.clone().map(|key| Dpop::new(key, offer.dpop_alg.as_deref()));
-            let (status, body) = self.oauth_call(&mut dpop, Method::POST, par, None, Body::Form(params)).await?;
+            let (status, body) = self.oauth_call(&mut dpop, &mut instance, Method::POST, par, None, Body::Form(params)).await?;
             if !status.is_success() {
                 return Err(oauth_error("the issuer refused the sign-in request", &body));
             }
             let request_uri = body.get("request_uri").and_then(Value::as_str).ok_or_else(|| problem("the issuer's answer has no request_uri"))?;
-            url.query_pairs_mut().append_pair("client_id", CLIENT_ID).append_pair("request_uri", request_uri);
+            url.query_pairs_mut().append_pair("client_id", &client_id).append_pair("request_uri", request_uri);
         } else {
             url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
         }
         self.update_openid_offer(id, |o| {
-            o.pending = Some(PendingSignIn { state, code_verifier, redirect_uri: redirect_uri.to_string(), dpop_key });
+            o.pending = Some(PendingSignIn { state, code_verifier, redirect_uri: redirect_uri.to_string(), dpop_key, instance });
             o.error = None;
         })?;
         Ok(url.to_string())
@@ -564,15 +595,15 @@ impl Agent {
             ("code".to_string(), code),
             ("redirect_uri".to_string(), pending.redirect_uri.clone()),
             ("code_verifier".to_string(), pending.code_verifier.clone()),
-            ("client_id".to_string(), CLIENT_ID.to_string()),
+            ("client_id".to_string(), client_id(&pending.instance).to_string()),
         ];
         let dpop = pending.dpop_key.map(|key| Dpop::new(key, offer.dpop_alg.as_deref()));
-        let outcome = self.redeem_openid_offer(&offer, form, dpop).await;
+        let outcome = self.redeem_openid_offer(&offer, form, dpop, pending.instance).await;
         self.finish_openid_offer(&offer, outcome, false)
     }
 
     /// Accept an offer: redeem its pre-authorized code (with the transaction code, if it needs one), and fetch each
-    /// credential it names that this wallet can take, bound to a fresh Ed25519 key of its own.
+    /// credential it names that this wallet can take, bound to a fresh key of its own.
     pub async fn accept_openid_offer(&self, id: &str, tx_code: Option<&str>) -> Result<OpenIdOffer> {
         let offer = self.openid_offer(id)?;
         if offer.state != OpenIdOfferState::OfferReceived {
@@ -591,7 +622,8 @@ impl Agent {
             form.push(("tx_code".to_string(), tx_code.to_string()));
         }
         let dpop = offer.dpop_alg.as_deref().map(|alg| Dpop::new(new_key(alg), Some(alg)));
-        let outcome = self.redeem_openid_offer(&offer, form, dpop).await;
+        let instance = self.new_instance(&offer.attestations).await?;
+        let outcome = self.redeem_openid_offer(&offer, form, dpop, instance).await;
         // A wrong transaction code may be retried; the issuer decides how often
         self.finish_openid_offer(&offer, outcome, offer.tx_code.is_some())
     }
@@ -619,11 +651,13 @@ impl Agent {
         }
     }
 
-    /// A request to the issuer or its authorization server, with a DPoP proof when tokens are DPoP-bound. A server
-    /// that wants a DPoP nonce says so (`use_dpop_nonce`) and gets the request again with it. An encrypted answer is
+    /// A request to the issuer or its authorization server, with a DPoP proof when tokens are DPoP-bound, and with who
+    /// we are when the authorization server wants to know. A server that wants a DPoP nonce or a challenge says so
+    /// (`use_dpop_nonce`, `use_attestation_challenge`) and gets the request again with it. An encrypted answer is
     /// returned as a string: the JWE.
-    async fn oauth_call(&self, dpop: &mut Option<Dpop>, method: Method, url: &str, access_token: Option<&str>, body: Body) -> Result<(StatusCode, Value)> {
-        for attempt in 0..2 {
+    async fn oauth_call(&self, dpop: &mut Option<Dpop>, instance: &mut Option<Instance>, method: Method, url: &str, access_token: Option<&str>, body: Body) -> Result<(StatusCode, Value)> {
+        // Once more for each of the two
+        for attempt in 0..3 {
             let mut request = self.http().request(method.clone(), url).header("accept", "application/json");
             if let Some(dpop) = dpop.as_ref() {
                 request = request.header("DPoP", dpop.proof(&method, url, access_token)?);
@@ -631,6 +665,9 @@ impl Agent {
             if let Some(token) = access_token {
                 let scheme = if dpop.is_some() { "DPoP" } else { "Bearer" };
                 request = request.header(AUTHORIZATION, format!("{scheme} {token}"));
+            }
+            if let Some(instance) = instance.as_mut() {
+                request = self.show_instance(instance, request).await?;
             }
             request = match &body {
                 Body::Empty => request,
@@ -640,6 +677,9 @@ impl Agent {
             };
             let response = request.send().await?;
             let status = response.status();
+            if let Some(instance) = instance.as_mut() {
+                instance.heard(response.headers());
+            }
             let nonce = response.headers().get("DPoP-Nonce").and_then(|v| v.to_str().ok()).map(str::to_string);
             let challenge = response.headers().get("WWW-Authenticate").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             let encrypted = response.headers().get(CONTENT_TYPE).and_then(|v| v.to_str().ok()).is_some_and(|t| t.split(';').next().unwrap_or_default().trim().eq_ignore_ascii_case("application/jwt"));
@@ -652,12 +692,14 @@ impl Agent {
                 Err(_) if !status.is_success() => json!({ "error": status.to_string() }),
                 Err(_) => return Err(problem(format!("{url} answered {status}, not JSON"))),
             };
+            let error = value.get("error").and_then(Value::as_str);
+            let mut again = instance.is_some() && error == Some("use_attestation_challenge");
             if let (Some(dpop), Some(nonce)) = (dpop.as_mut(), nonce) {
                 dpop.nonce = Some(nonce);
-                let wants_nonce = value.get("error").and_then(Value::as_str) == Some("use_dpop_nonce") || challenge.contains("use_dpop_nonce");
-                if wants_nonce && attempt == 0 {
-                    continue;
-                }
+                again |= error == Some("use_dpop_nonce") || challenge.contains("use_dpop_nonce");
+            }
+            if again && attempt < 2 {
+                continue;
             }
             return Ok((status, value));
         }
@@ -666,17 +708,17 @@ impl Agent {
 
     /// Trade a grant (`form`) for a token, and the token for the offer's credentials: what comes, or is to come
     /// later, is recorded with the offer as it happens.
-    async fn redeem_openid_offer(&self, offer: &OpenIdOffer, form: Vec<(String, String)>, mut dpop: Option<Dpop>) -> Result<()> {
+    async fn redeem_openid_offer(&self, offer: &OpenIdOffer, form: Vec<(String, String)>, mut dpop: Option<Dpop>, mut instance: Option<Instance>) -> Result<()> {
         // Not while deferred credentials are asked for: those of this offer may be due before we are done here
         let _one = self.inner.collecting.lock().await;
         if self.openid_offer(&offer.id)?.state != OpenIdOfferState::OfferReceived {
             return Err(problem("the offer was answered meanwhile"));
         }
-        let (status, token) = self.oauth_call(&mut dpop, Method::POST, &offer.token_endpoint, None, Body::Form(form)).await?;
+        let (status, token) = self.oauth_call(&mut dpop, &mut instance, Method::POST, &offer.token_endpoint, None, Body::Form(form)).await?;
         if !status.is_success() {
             return Err(oauth_error("the issuer refused the code", &token));
         }
-        let mut grant = Grant::parse(&token, dpop)?;
+        let mut grant = Grant::parse(&token, dpop, instance)?;
         let mut c_nonce = token.get("c_nonce").and_then(Value::as_str).map(str::to_string);
 
         let mut offer = offer.clone();
@@ -688,7 +730,7 @@ impl Agent {
                 continue;
             }
             if let Some(endpoint) = &offer.nonce_endpoint {
-                match self.oauth_call(&mut None, Method::POST, endpoint, None, Body::Empty).await {
+                match self.oauth_call(&mut None, &mut None, Method::POST, endpoint, None, Body::Empty).await {
                     Ok((status, body)) if status.is_success() => c_nonce = body.get("c_nonce").and_then(Value::as_str).map(str::to_string),
                     Ok((_, body)) => {
                         errors.push(oauth_error("the issuer gave no nonce", &body).to_string());
@@ -727,16 +769,16 @@ impl Agent {
         let offered = offer.credentials[index].clone();
         let methods = offer.binding_methods.get(index).map(Vec::as_slice).unwrap_or_default();
         let algs = offer.proof_algs.get(index).map(Vec::as_slice).unwrap_or_default();
-        // The proofs of possession: fresh keys (Ed25519 if the issuer takes it, else P-256), as JWKs when the issuer
+        // The proofs of possession: fresh keys (P-256 if the issuer takes it, else Ed25519), as JWKs when the issuer
         // takes them, which verifiers expect in a credential (HAIP), else named by did:key
         let mdoc = offered.format == "mso_mdoc";
         let alg = pick_alg(algs).unwrap_or(if mdoc { "ES256" } else { "EdDSA" });
         let takes = |method: &str| methods.iter().any(|m| m == method);
         let by_did = !mdoc && (methods.is_empty() || takes("did:key") && !takes("jwk"));
         let mut claims = json!({ "aud": offer.credential_issuer, "iat": now_seconds() });
-        // The client the token was issued to; a pre-authorized code is anonymous, so it names none
-        if offer.sign_in {
-            claims["iss"] = json!(CLIENT_ID);
+        // The client the token was issued to; one that redeemed a pre-authorized code may be anonymous, and names none
+        if offer.sign_in || grant.instance.is_some() {
+            claims["iss"] = json!(client_id(&grant.instance));
         }
         if let Some(nonce) = c_nonce {
             claims["nonce"] = json!(nonce);
@@ -783,7 +825,7 @@ impl Agent {
     async fn notify_issuer(&self, offer: &OpenIdOffer, grant: &mut Grant, answer: &Value, taken: bool) {
         if let (Some(endpoint), Some(notification_id)) = (&offer.notification_endpoint, answer.get("notification_id").and_then(Value::as_str)) {
             let body = json!({ "notification_id": notification_id, "event": if taken { "credential_accepted" } else { "credential_failure" } });
-            let _ = self.oauth_call(&mut grant.dpop, Method::POST, endpoint, Some(&grant.access_token), Body::Json(body)).await;
+            let _ = self.oauth_call(&mut grant.dpop, &mut None, Method::POST, endpoint, Some(&grant.access_token), Body::Json(body)).await;
         }
     }
 
@@ -795,7 +837,7 @@ impl Agent {
                 Some(encryption) => encryption.seal(request.clone())?,
                 None => (Body::Json(request.clone()), Reply::PLAIN),
             };
-            let (status, answer) = self.oauth_call(&mut grant.dpop, Method::POST, endpoint, Some(&grant.access_token), body).await?;
+            let (status, answer) = self.oauth_call(&mut grant.dpop, &mut None, Method::POST, endpoint, Some(&grant.access_token), body).await?;
             if status.is_success() {
                 return Ok((status, reply.open(answer)?));
             }
@@ -933,11 +975,14 @@ struct Grant {
     refresh_token: Option<String>,
     /// The key the token is bound to, unless it is a bearer token.
     dpop: Option<Dpop>,
+    /// Who we said we are.
+    #[serde(default)]
+    instance: Option<Instance>,
 }
 
 impl Grant {
     /// From a token endpoint's answer to a request with this DPoP key.
-    fn parse(token: &Value, dpop: Option<Dpop>) -> Result<Self> {
+    fn parse(token: &Value, dpop: Option<Dpop>, instance: Option<Instance>) -> Result<Self> {
         let string = |name: &str| token.get(name).and_then(Value::as_str).map(str::to_string);
         let access_token = string("access_token").ok_or_else(|| problem("no access token"))?;
         let token_type = string("token_type").unwrap_or_else(|| "Bearer".into());
@@ -947,7 +992,7 @@ impl Grant {
             _ => return Err(problem(format!("the issuer gave a {token_type} token, which this wallet can't use"))),
         };
         let expires_at = token.get("expires_in").and_then(Value::as_u64).map(|seconds| now_seconds().saturating_add(seconds));
-        Ok(Self { access_token, expires_at, refresh_token: string("refresh_token"), dpop })
+        Ok(Self { access_token, expires_at, refresh_token: string("refresh_token"), dpop, instance })
     }
 
     /// Whether the token has ended, or is about to.
@@ -1046,8 +1091,13 @@ impl LoopbackRedirect {
     }
 }
 
-/// The client identifier the wallet gives authorization servers (a public client: no secret).
+/// The client identifier the wallet gives authorization servers (a public client: no secret), unless somebody vouches for
+/// it: then it is the one that they give it.
 pub const CLIENT_ID: &str = "open-wallet";
+
+fn client_id(instance: &Option<Instance>) -> &str {
+    instance.as_ref().map_or(CLIENT_ID, |instance| &instance.client_id)
+}
 
 fn random_token(bytes: usize) -> String {
     use rand_core::RngCore;

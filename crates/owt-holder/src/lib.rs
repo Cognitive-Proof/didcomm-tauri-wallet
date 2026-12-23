@@ -37,7 +37,7 @@ pub use cawg::{Enrollment, EnrollmentState, SigningCertificate};
 pub use credentials::{CredentialSummary, SharedCredential};
 pub use error::{AgentError, Result};
 pub use mediation::Migration;
-pub use oid4vci::{OpenIdOffer, OpenIdOfferState};
+pub use oid4vci::{AttestedBy, Attester, OpenIdOffer, OpenIdOfferState};
 pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
 pub use signoff::{Grant, Signoff, SignoffState};
 pub use store::{

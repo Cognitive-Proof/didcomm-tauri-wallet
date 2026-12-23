@@ -11,7 +11,7 @@ use serde_json::{json, Value};
 use super::encryption::{object, Reply};
 use super::{hash, one_header, proof, respond, Answer, OpenIdSession, Refusal};
 use crate::credential::Holder;
-use crate::session::{brief, SessionRecord, SessionState, Taken, Via};
+use crate::session::{brief, HandedOver, SessionRecord, SessionState, Taken, Via};
 use crate::Issuer;
 
 impl Issuer {
@@ -73,6 +73,9 @@ impl Issuer {
             holders.push(holder);
         }
 
+        if let Some(before) = self.handed_over(&record, line, &holders) {
+            return reply.with(StatusCode::OK, &before);
+        }
         let (record, taken) = self.inner.take(&self.agent, &record.id, line, &holders).await.map_err(Refusal::of("credential_request_denied"))?;
         // Of drafts. Credo takes the nonce for the next credential from here, and nowhere else
         let nonce = ("c_nonce", json!(self.inner.nonces.make(proof::Purpose::Credential)));
@@ -80,6 +83,18 @@ impl Issuer {
             Taken::Now => self.hand_over(&record, line, &holders, &reply, Some(nonce)).await,
             Taken::Later(transaction) => self.not_yet(&transaction, &reply, Some(nonce)),
         }
+    }
+
+    /// The answer to an earlier request like this one, if it was kept.
+    fn handed_over(&self, record: &SessionRecord, line: usize, holders: &[Holder]) -> Option<Value> {
+        let line = &record.lines[line];
+        let stands = matches!(record.state, SessionState::Issued | SessionState::Accepted | SessionState::Offered | SessionState::Issuing | SessionState::Deferred);
+        if !stands || line.handed_over.len() != holders.len() {
+            return None;
+        }
+        let same = |holder: &Holder| line.handed_over.iter().find(|given| given.key == proof::thumbprint(holder.public())).map(|given| json!({ "credential": given.credential }));
+        let credentials = holders.iter().map(same).collect::<Option<Vec<_>>>()?;
+        Some(json!({ "credentials": credentials, "notification_id": line.issuances.first()? }))
     }
 
     /// Issue a line that was taken for this request.
@@ -97,6 +112,18 @@ impl Issuer {
                 return Err(Refusal::of("credential_request_denied")(error));
             }
         };
+        if self.openid().is_ok_and(|config| config.repeat) {
+            let given = holders.iter().zip(&issued).map(|(holder, issued)| HandedOver { key: proof::thumbprint(holder.public()), credential: issued.credential.clone() });
+            let given: Vec<_> = given.collect();
+            let keep = |record: &mut SessionRecord| {
+                record.lines[line].handed_over = given.clone();
+                Ok(())
+            };
+            // The wallet gets its answer all the same, only not twice
+            if let Err(error) = self.inner.change(&self.agent, &record.id, keep).await {
+                tracing::error!(%error, "OpenID4VCI");
+            }
+        }
         let mut body = json!({
             "credentials": issued.iter().map(|issued| json!({ "credential": issued.credential })).collect::<Vec<_>>(),
             // One for them all

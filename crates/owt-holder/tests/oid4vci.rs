@@ -444,3 +444,32 @@ async fn requests_and_answers_are_encrypted_when_the_issuer_can() {
     let offer = wallet.receive_openid_offer(&issuer.link(&["a"])).await.unwrap();
     assert!(offer.credentials[0].unsupported.as_ref().unwrap().contains("insists on encryption"));
 }
+
+/// An issuer at `/tenant/`, with a slash at the end, whose authorization server says that it is `server`.
+async fn tenant(server: impl Fn(&str) -> String) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/tenant/", listener.local_addr().unwrap());
+    let metadata = json!({
+        "credential_issuer": url, "credential_endpoint": format!("{url}credential"),
+        "credential_configurations_supported": { "a": { "format": "dc+sd-jwt", "vct": "https://example.org/a" } },
+    });
+    let ours = json!({ "issuer": server(&url), "token_endpoint": format!("{url}token") });
+    let app = Router::new()
+        // OpenID4VCI keeps the slash, and RFC 8414 drops it
+        .route("/.well-known/openid-credential-issuer/tenant/", get(|| async { Json(metadata) }))
+        .route("/.well-known/oauth-authorization-server/tenant", get(|| async { Json(ours) }));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let offer = json!({ "credential_issuer": url, "credential_configuration_ids": ["a"], "grants": { "urn:ietf:params:oauth:grant-type:pre-authorized_code": { "pre-authorized_code": "code" } } });
+    url::Url::parse_with_params("openid-credential-offer://", [("credential_offer", offer.to_string())]).unwrap().to_string()
+}
+
+#[tokio::test]
+async fn metadata_must_be_that_of_who_was_asked() {
+    let wallet = wallet();
+    let good = tenant(|url| url.to_string()).await;
+    assert!(wallet.receive_openid_offer(&good).await.is_ok());
+    let without_slash = tenant(|url| url.trim_end_matches('/').to_string()).await;
+    assert!(wallet.receive_openid_offer(&without_slash).await.is_ok());
+    let other = tenant(|_| "https://elsewhere.example".into()).await;
+    assert!(wallet.receive_openid_offer(&other).await.unwrap_err().to_string().contains("another server"));
+}

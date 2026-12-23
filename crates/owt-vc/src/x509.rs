@@ -101,7 +101,12 @@ impl Certificate {
         (validity.not_before.to_unix_duration().as_secs(), validity.not_after.to_unix_duration().as_secs())
     }
 
-    /// The validity period, as Unix seconds.
+    /// When it begins, as Unix seconds.
+    pub fn not_before(&self) -> u64 {
+        self.validity().0
+    }
+
+    /// When it ends, as Unix seconds.
     pub fn not_after(&self) -> u64 {
         self.validity().1
     }

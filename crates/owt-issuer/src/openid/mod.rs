@@ -21,8 +21,12 @@
 //! - **Encryption** of requests and responses, on top of TLS, is up to the wallet, unless
 //!   [`OpenIdConfig::require_encryption`].
 //!
+//! Any wallet may ask, unless [`OpenIdConfig::attesters`] says who has to vouch for it: the high assurance profile (HAIP)
+//! wants that.
+//!
 //! The endpoints are open to anyone: limit how often one address may call them, in front of the service.
 
+mod attestation;
 mod credential;
 mod encryption;
 mod oauth;
@@ -48,6 +52,7 @@ use crate::kinds::{all_types, CredentialKind, Format};
 use crate::session::{random, Order, Session, SessionRecord, SessionState, Via};
 use crate::{fault, is_fault, Issuer};
 
+pub use attestation::Attester;
 pub(crate) use encryption::RequestKey;
 pub use oauth::SignIn;
 pub(crate) use oauth::SignInRecord;
@@ -62,6 +67,7 @@ const TX_CODE_LENGTH: u32 = 6;
 /// A wallet that may ask users to sign in.
 #[derive(Clone, Debug)]
 pub struct Client {
+    /// Its `client_id`: of a wallet that is attested, the `sub` of its attestation.
     pub id: String,
     /// Where it may be sent back to, exactly. For a loopback address (RFC 8252) the port may differ.
     pub redirect_uris: Vec<String>,
@@ -76,6 +82,9 @@ pub struct OpenIdConfig {
     /// Where the service signs users in. It gets the id of the [`SignIn`] as the parameter `sign_in`. None: nobody signs in.
     pub login_url: Option<Url>,
     pub clients: Vec<Client>,
+    /// Who vouches for wallets. If there is any, then only wallets that one of them vouches for get credentials, be it with an
+    /// offer or after signing in: no others can redeem a code.
+    pub attesters: Vec<Attester>,
     /// Take wallets without DPoP. Whoever gets hold of a token can then use it.
     pub allow_bearer: bool,
     /// How many copies of a credential a wallet may ask for at once. 1: no batches.
@@ -85,6 +94,10 @@ pub struct OpenIdConfig {
     pub collect_within: Duration,
     /// How often a wallet should ask whether a deferred credential is ready.
     pub poll_every: Duration,
+    /// Give a wallet that asks again, with proofs of the same keys, the same credentials again while its access token is
+    /// good, say because the first answer got lost. They are kept for that, with the session: until it is deleted. Off
+    /// unless set: a credential is handed over once, and not kept.
+    pub repeat: bool,
     /// Refuse to answer wallets that can't take credentials encrypted.
     pub require_encryption: bool,
 }
@@ -96,10 +109,12 @@ impl OpenIdConfig {
             name: None,
             login_url: None,
             clients: vec![],
+            attesters: vec![],
             allow_bearer: false,
             batch_size: 1,
             collect_within: Duration::from_secs(30 * 24 * 60 * 60),
             poll_every: Duration::from_secs(60),
+            repeat: false,
             require_encryption: false,
         })
     }
@@ -159,8 +174,11 @@ pub(crate) struct OpenIdSession {
     tries: u32,
     /// The thumbprint of the key the token is bound to. None: a bearer token.
     jkt: Option<String>,
+    /// The thumbprint of the key of the wallet that was attested, and got the token.
+    #[serde(default)]
+    instance: Option<String>,
     /// Of a session that began with a sign-in.
-    signed_in: Option<SignedIn>,
+    signed_in: Option<Box<SignedIn>>,
 }
 
 /// What the wallet must show with the code of a sign-in.
@@ -171,6 +189,9 @@ struct SignedIn {
     code_challenge: String,
     /// The key it said the token would be bound to.
     jkt: Option<String>,
+    /// The thumbprint of the key of the wallet that was attested.
+    #[serde(default)]
+    instance: Option<String>,
 }
 
 impl OpenIdSession {
@@ -297,6 +318,9 @@ impl Issuer {
             // Where drafts had it
             router = router.route(&format!("{path}{issuer}"), get(credential::metadata)).route(&format!("{path}{server}"), get(oauth::metadata));
         }
+        if !self.openid()?.attesters.is_empty() {
+            router = router.route(&format!("{path}/challenge"), post(attestation::challenge));
+        }
         if self.signs_in() {
             router = router.route(&format!("{path}/par"), post(oauth::push)).route(&format!("{path}/authorize"), get(oauth::authorize));
         }
@@ -362,6 +386,11 @@ impl Refusal {
         Self { status: StatusCode::UNAUTHORIZED, authenticate: true, ..Self::new(error, description) }
     }
 
+    /// The wallet is not who it says.
+    fn client(error: &'static str, description: impl Into<String>) -> Self {
+        Self { status: StatusCode::UNAUTHORIZED, ..Self::new(error, description) }
+    }
+
     /// `error` for what is wrong with a request; what is wrong with us is logged, and not told.
     fn of(error: &'static str) -> impl Fn(AgentError) -> Self {
         move |cause| {
@@ -376,7 +405,8 @@ impl Refusal {
 
 type Answer = std::result::Result<Response, Refusal>;
 
-/// Run a request on its own task: a wallet that hangs up doesn't stop it halfway. Each answer carries a fresh DPoP nonce.
+/// Run a request on its own task: a wallet that hangs up doesn't stop it halfway. Each answer carries a fresh DPoP nonce,
+/// and a challenge for the next proof of an attestation.
 async fn respond(issuer: Issuer, answer: impl std::future::Future<Output = Answer> + Send + 'static) -> Response {
     let answer = tokio::spawn(answer).await.unwrap_or_else(|_| Err(Refusal::of("server_error")(AgentError::Storage("a request did not finish".into()))));
     let mut response = answer.unwrap_or_else(|refusal| {
@@ -392,6 +422,11 @@ async fn respond(issuer: Issuer, answer: impl std::future::Future<Output = Answe
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     if let Ok(nonce) = HeaderValue::from_str(&issuer.inner.nonces.make(proof::Purpose::Dpop)) {
         headers.insert("DPoP-Nonce", nonce);
+    }
+    if issuer.openid().is_ok_and(|config| !config.attesters.is_empty()) {
+        if let Ok(challenge) = HeaderValue::from_str(&issuer.inner.nonces.make(proof::Purpose::Attestation)) {
+            headers.insert(attestation::CHALLENGE, challenge);
+        }
     }
     response
 }

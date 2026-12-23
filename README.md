@@ -85,6 +85,9 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
   - Deferred issuance: an accepted offer waits, in the wallet file, for what the issuer gives later. The wallet asks again
     when the issuer allows it, while it is open (or with `collect`, or Ask now), with a new token if the issuer gave a
     refresh token. Errors that may pass leave it waiting; declining the offer stops it
+  - Client authentication by attestation (`attest_jwt_client_auth`), for issuers that only serve genuine wallets: whoever
+    builds a wallet with `owt-holder` gives `AgentConfig::attester` what asks their wallet provider to vouch for a key, a new
+    one per offer. The app and the CLI have no wallet provider, and say so when an issuer wants one
   - Encrypted requests and answers (`ECDH-ES` with P-256, and AES-GCM), whenever the issuer can, with a new key for each
     answer. An answer in the clear is then refused
   - Key types: credentials are bound to a P-256 key (ES256) when the issuer takes it, as all verifiers of the high
@@ -271,17 +274,24 @@ issuer.set_status(&session.issuances[0], State::Revoked).await?;
   are given out in random order. `set_status` returns once the list is published. Revoked is final; suspended is not
 - Call `refresh_lists` regularly, or lists expire and verifiers refuse what they cover. Call `delete_expired` too
 - Give each transaction code to its holder by another way than the link. Limiting the rate of requests is the service's
-- Neither credentials nor, once issued, their claims are kept
+- Neither credentials nor, once issued, their claims are kept, unless `OpenIdConfig::repeat` is set
+- Times of issue in SD-JWT VCs and mdocs are those of the last full hour, so that they don't tell which credentials were
+  issued together. A credential valid for less than a day ends to the second when it was meant to
 - Over OpenID4VCI also:
   - Batches, if `batch_size` is above 1: copies of a credential for a key each, revoked apart. They still have the same
-    claims and time of issue
+    claims
   - Deferred issuance: offer an `Order::later("badge")`, and `provide` its claims, or `withdraw`, when you know them. The
     session is `Deferred` while the wallet waits, for up to 30 days unless configured
   - Refresh tokens, for wallets that wait for a deferred credential, and only bound to their key (DPoP). They don't renew
     credentials that were issued: we don't keep the claims
+  - Client authentication by attestation: with `attesters`, only wallets that one of these wallet providers vouches for
+    (`attest_jwt_client_auth`, by its key or its certificate) get tokens, each bound to that installation of the wallet
+  - Asking again: with `repeat`, a wallet whose answer got lost gets the same credentials for the same keys, while its token
+    is good. They are kept in the session for that, until `delete_expired`
   - Encrypted requests and responses (`ECDH-ES` with P-256), if the wallet wants them or with `require_encryption`. Our key
     for requests is in the agent's storage, and is not rotated
-- Not built: key attestations, renewing credentials
+- Not built: key attestations, client authentication by `private_key_jwt` or mutual TLS, signed metadata, renewing
+  credentials
 
 `tests/issuance.rs` has our own wallet take each kind, our verifier refuse it once revoked, and wallets that do it wrong:
 wrong or used codes, stolen tokens, stale nonces, proofs by another key, encryption that isn't. `tests/credo_interop.rs` has Credo take each kind
