@@ -59,10 +59,6 @@ const PRIOR_PROOF: &str = "prior-proof";
 const WRONG_CODE: &str = "e.m.msg.cawg-cert-enroll.proofing-failed";
 const CHAIN_MISMATCH: &str = "e.p.msg.cawg-cert-enroll.chain-mismatch";
 
-pub fn is_cawg(r#type: &str) -> bool {
-    r#type.strip_prefix(PIURI).is_some_and(|rest| rest.starts_with('/'))
-}
-
 /// Where an enrollment is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

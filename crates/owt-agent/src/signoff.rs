@@ -60,10 +60,6 @@ pub mod problem {
     pub const TOO_LARGE: &str = "e.p.msg.cawg-signoff.too-large";
 }
 
-pub fn is_signoff(r#type: &str) -> bool {
-    r#type.strip_prefix(PIURI).is_some_and(|rest| rest.starts_with('/'))
-}
-
 /// Where a sign-off is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]

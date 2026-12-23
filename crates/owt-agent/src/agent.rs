@@ -17,6 +17,7 @@ use serde_json::{json, Value};
 use tokio::sync::{broadcast, oneshot};
 
 use crate::error::{AgentError, Result};
+use crate::protocol::{is_of, Inbound, Outcome, Protocol};
 use crate::protocols::{self, *};
 use crate::store::{BasicMessageRecord, Connection, ConnectionRole, ConnectionState, Invitation, OwnDid, Store};
 use crate::transport::{is_http, is_websocket, WsPool};
@@ -99,6 +100,8 @@ pub(crate) struct Inner {
     pub(crate) web: crate::web::Web,
     pub(crate) ws: WsPool,
     events: broadcast::Sender<AgentEvent>,
+    /// Who handles received messages, in order.
+    protocols: RwLock<Vec<Arc<dyn Protocol>>>,
     /// Requests waiting for their reply, by thread id.
     pending: Mutex<HashMap<String, oneshot::Sender<Message>>>,
     /// Whether a task is reopening live delivery.
@@ -208,6 +211,7 @@ impl Agent {
                 web: crate::web::Web::new(config.hosts)?,
                 ws: WsPool::default(),
                 events,
+                protocols: RwLock::new(crate::protocol::core().into_iter().chain(crate::wallet::protocols()).collect()),
                 pending: Mutex::new(HashMap::new()),
                 reconnecting: Default::default(),
                 status_lists: Default::default(),
@@ -730,71 +734,36 @@ impl Agent {
             self.emit(AgentEvent::Unhandled { connection_id: None, message: serde_json::to_value(&message).unwrap() });
             return Ok(());
         };
-        match message.type_.as_str() {
-            TRUST_PING => {
-                self.emit(AgentEvent::TrustPingReceived { connection_id: connection_id.clone(), id: message.id.clone() });
-                if message.body.get("response_requested").and_then(Value::as_bool) != Some(false) {
-                    self.send(&connection_id, protocols::trust_ping_response(&message)).await?;
-                }
+        let inbound = Inbound { connection_id, message };
+        let handlers = self.inner.protocols.read().unwrap().clone();
+        for protocol in handlers.iter().filter(|p| p.protocols().iter().any(|piuri| is_of(&inbound.message.type_, piuri))) {
+            match protocol.handle(self, &inbound).await? {
+                Outcome::Done => return Ok(()),
+                Outcome::Reply(reply) => return self.send(&inbound.connection_id, *reply).await,
+                Outcome::NotMine => {}
             }
-            TRUST_PING_RESPONSE => self.emit(AgentEvent::TrustPingResponseReceived {
-                connection_id,
-                thid: message.thid.clone().unwrap_or_default(),
-            }),
-            BASIC_MESSAGE => {
-                let record = BasicMessageRecord {
-                    id: message.id.clone(),
-                    connection_id,
-                    sent: false,
-                    content: message.body_str("content").unwrap_or_default().to_string(),
-                    created_time: message.created_time,
-                    thid: message.thid.clone(),
-                };
-                {
-                    let mut store = self.store();
-                    store.data.basic_messages.push(record.clone());
-                    store.save()?;
-                }
-                self.emit(AgentEvent::BasicMessageReceived { message: record });
-            }
-            DISCOVER_FEATURES_QUERIES => self.send(&connection_id, protocols::features_disclose(&message)).await?,
-            DISCOVER_FEATURES_DISCLOSE => self.emit(AgentEvent::FeaturesDisclosed {
-                connection_id,
-                disclosures: message.body.get("disclosures").cloned().unwrap_or(json!([])),
-            }),
-            // Live delivery from our mediator
-            PICKUP_DELIVERY if self.is_any_mediator_connection(&connection_id) => {
-                self.process_delivery(&connection_id, &message).await?;
-            }
-            PICKUP_STATUS if self.is_any_mediator_connection(&connection_id) => {}
-            ISSUE_CREDENTIAL_OFFER | ISSUE_CREDENTIAL_ISSUE | ISSUE_CREDENTIAL_PROBLEM_REPORT => {
-                self.handle_credential_message(&connection_id, &message).await?;
-            }
-            PRESENT_PROOF_REQUEST | PRESENT_PROOF_ACK | PRESENT_PROOF_PROBLEM_REPORT => {
-                self.handle_proof_message(&connection_id, &message).await?;
-            }
-            t if crate::signoff::is_signoff(t) => {
-                if !self.handle_signoff_message(&connection_id, &message).await? {
-                    self.emit(AgentEvent::Unhandled { connection_id: Some(connection_id), message: serde_json::to_value(&message).unwrap() });
-                }
-            }
-            PROBLEM_REPORT if self.handle_signoff_message(&connection_id, &message).await? => {}
-            t if crate::cawg::is_cawg(t) => {
-                if !self.handle_enrollment_message(&connection_id, &message).await? {
-                    self.emit(AgentEvent::Unhandled { connection_id: Some(connection_id), message: serde_json::to_value(&message).unwrap() });
-                }
-            }
-            // The end of an enrollment
-            PROBLEM_REPORT if self.handle_enrollment_message(&connection_id, &message).await? => {}
-            PROBLEM_REPORT | PICKUP_PROBLEM_REPORT => {
-                self.emit(AgentEvent::ProblemReport { connection_id: Some(connection_id), body: message.body.clone() })
-            }
-            _ => self.emit(AgentEvent::Unhandled {
-                connection_id: Some(connection_id),
-                message: serde_json::to_value(&message).unwrap(),
-            }),
+        }
+        let Inbound { connection_id, message } = inbound;
+        if matches!(message.type_.as_str(), PROBLEM_REPORT | PICKUP_PROBLEM_REPORT) {
+            self.emit(AgentEvent::ProblemReport { connection_id: Some(connection_id), body: message.body });
+        } else {
+            self.emit(AgentEvent::Unhandled { connection_id: Some(connection_id), message: serde_json::to_value(&message).unwrap() });
         }
         Ok(())
+    }
+
+    /// Handle `protocol`'s messages too, after the protocols registered before it.
+    pub fn register(&self, protocol: Arc<dyn Protocol>) {
+        self.inner.protocols.write().unwrap().push(protocol);
+    }
+
+    /// What Discover Features tells peers we speak.
+    pub(crate) fn disclosed_protocols(&self) -> Vec<String> {
+        let mut disclosed = vec![REPORT_PROBLEM_PROTOCOL.to_string()];
+        for protocol in self.inner.protocols.read().unwrap().iter() {
+            disclosed.extend(protocol.disclosed().iter().map(|p| p.to_string()));
+        }
+        disclosed
     }
 
     /// The short form of a did:peer:4, for display.
