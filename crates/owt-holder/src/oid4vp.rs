@@ -41,6 +41,8 @@ const DID_PREFIX: &str = "decentralized_identifier:";
 const REDIRECT_URI_PREFIX: &str = "redirect_uri:";
 const REQUEST_OBJECT_TYP: &str = "oauth-authz-req+jwt";
 const X509_SAN_DNS_PREFIX: &str = "x509_san_dns:";
+/// How a request names a wallet that isn't known (OpenID4VP, 5.8).
+const STATIC_WALLET: &str = "https://self-issued.me/v2";
 const X509_HASH_PREFIX: &str = "x509_hash:";
 const CLOCK_SKEW: u64 = 60;
 
@@ -459,7 +461,7 @@ impl Agent {
     pub fn openid_request_preview(&self, id: &str, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
         let request = self.openid_request(id)?;
         let query = DcqlQuery::parse(&request.dcql_query).map_err(|e| problem(e.to_string()))?;
-        self.dcql_preview(&query, chosen, true)
+        self.dcql_preview(&query, chosen, true, &request.kb_algs)
     }
 
     /// Send the presentations: each chosen credential with only the claims asked for, bound to this verifier
@@ -470,7 +472,7 @@ impl Agent {
             return Err(problem(format!("the request is {:?}", request.state)));
         }
         let query = DcqlQuery::parse(&request.dcql_query).map_err(|e| problem(e.to_string()))?;
-        let preview = self.dcql_preview(&query, chosen, true)?;
+        let preview = self.dcql_preview(&query, chosen, true, &request.kb_algs)?;
         let selected = as_chosen(&preview, chosen)?;
         // Refresh status only for selected mdocs. Never silently substitute a different credential after consent.
         for shared in preview.values() {
@@ -552,6 +554,10 @@ enum Signer {
 /// What this wallet supports, for a verifier that asks (`request_uri_method=post`).
 fn wallet_metadata() -> Value {
     json!({
+        // RFC 8414 wants both. The issuer is what a verifier names in `aud` if it knows nothing of the wallet
+        "issuer": STATIC_WALLET,
+        "response_types_supported": ["vp_token"],
+        "response_modes_supported": ["direct_post", "direct_post.jwt"],
         "vp_formats_supported": { "mso_mdoc": { "issuerauth_alg_values": [-7, -35, -8], "deviceauth_alg_values": [-7, -8] }, "dc+sd-jwt": { "sd-jwt_alg_values": ["EdDSA", "Ed25519", "ES256"], "kb-jwt_alg_values": ["EdDSA", "Ed25519", "ES256"] } },
         "client_id_prefixes_supported": ["decentralized_identifier", "x509_san_dns", "x509_hash", "redirect_uri"],
         "request_object_signing_alg_values_supported": ["EdDSA", "Ed25519", "ES256"],

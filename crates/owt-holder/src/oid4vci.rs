@@ -730,8 +730,7 @@ impl Agent {
         // The proofs of possession: fresh keys (Ed25519 if the issuer takes it, else P-256), as JWKs when the issuer
         // takes them, which verifiers expect in a credential (HAIP), else named by did:key
         let mdoc = offered.format == "mso_mdoc";
-        // An mdoc's device key: P-256 (HAIP) if the issuer takes it, else Ed25519
-        let alg = if mdoc && (algs.is_empty() || algs.iter().any(|a| a == "ES256")) { "ES256" } else { pick_alg(algs).unwrap_or("EdDSA") };
+        let alg = pick_alg(algs).unwrap_or(if mdoc { "ES256" } else { "EdDSA" });
         let takes = |method: &str| methods.iter().any(|m| m == method);
         let by_did = !mdoc && (methods.is_empty() || takes("did:key") && !takes("jwk"));
         let mut claims = json!({ "aud": offer.credential_issuer, "iat": now_seconds() });
@@ -1057,9 +1056,10 @@ fn random_token(bytes: usize) -> String {
     b64url_encode(buf)
 }
 
-/// The algorithm to sign with, of those offered and as named there: Ed25519, also known as EdDSA, first, else ES256.
+/// The algorithm to sign with, of those offered and as named there: ES256 first, as credentials are bound to the key, and it
+/// is the one that all verifiers of the high assurance profile (HAIP) take. Else Ed25519, also known as EdDSA.
 fn pick_alg(offered: &[String]) -> Option<&'static str> {
-    ["Ed25519", "EdDSA", "ES256"].into_iter().find(|alg| offered.iter().any(|a| a == alg))
+    ["ES256", "Ed25519", "EdDSA"].into_iter().find(|alg| offered.iter().any(|a| a == alg))
 }
 
 fn new_key(alg: &str) -> SigningKey {

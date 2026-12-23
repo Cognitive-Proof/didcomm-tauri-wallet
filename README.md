@@ -87,8 +87,9 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
     refresh token. Errors that may pass leave it waiting; declining the offer stops it
   - Encrypted requests and answers (`ECDH-ES` with P-256, and AES-GCM), whenever the issuer can, with a new key for each
     answer. An answer in the clear is then refused
-  - Key types: proofs, DPoP and Key Binding JWTs use Ed25519 (EdDSA) when the other side takes it, else P-256
-    (ES256): an issuer that only takes ES256 proofs gets a P-256 key, and an issuer signing with P-256 is verified
+  - Key types: credentials are bound to a P-256 key (ES256) when the issuer takes it, as all verifiers of the high
+    assurance profile (HAIP) do, else to an Ed25519 one. Verifiers that say which they take aren't given a credential
+    bound to another
   - OpenID4VP: a request link (`openid4vp://`, `haip-vp://`…) is read, its request object fetched (`request_uri`,
     GET or POST) and checked: signed with a key of the DID its `client_id` names (`decentralized_identifier:`); or
     by an X.509 certificate (`x509_san_dns:`, whose DNS name the certificate must hold and the `response_uri` must

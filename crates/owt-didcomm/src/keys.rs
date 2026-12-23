@@ -273,6 +273,11 @@ impl SigningKey {
         }
     }
 
+    /// Whether one who takes `listed` takes a signature by this key. An empty list is of one who didn't say.
+    pub fn fits(&self, listed: &[String]) -> bool {
+        listed.is_empty() || listed.iter().any(|alg| alg == self.alg() || alg == self.alg_among(listed))
+    }
+
     pub fn public(&self) -> PublicKey {
         match self {
             SigningKey::Ed25519(k) => k.public(),

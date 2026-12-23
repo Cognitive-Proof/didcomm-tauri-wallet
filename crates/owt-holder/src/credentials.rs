@@ -701,14 +701,16 @@ impl Agent {
             return self.sd_preview(&exchange, chosen);
         }
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
-        self.dcql_preview(&query, chosen, false)
+        self.dcql_preview(&query, chosen, false, &[])
     }
 
-    fn dcql_selection(store: &Store, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool)
+    /// `algs`: those the verifier takes a Key Binding JWT by. A credential bound to another key doesn't answer it.
+    fn dcql_selection(store: &Store, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool, algs: &[String])
         -> Result<BTreeMap<String, owt_vc::dcql::Match>> {
+        let fits = |id: &Option<String>| store.data.holder_keys.iter().find(|k| Some(&k.id) == id.as_ref()).is_none_or(|k| k.key.fits(algs));
         let records: Vec<_> = store.data.credentials.iter().filter(|c| c.is_usable()).filter_map(|c| {
             let (format, vct, bound) = match &c.credential {
-                StoredCredential::SdJwt(vc) => (SD_JWT_VC_FORMAT, &vc.vct, vc.cnf().is_some()),
+                StoredCredential::SdJwt(vc) if fits(&c.holder_key_id) => (SD_JWT_VC_FORMAT, &vc.vct, vc.cnf().is_some()),
                 StoredCredential::Mdoc(doc) if mdoc => ("mso_mdoc", &doc.doc_type, true),
                 _ => return None,
             };
@@ -720,9 +722,15 @@ impl Agent {
         query.select(&candidates, chosen).map_err(|e| problem(e.to_string()))
     }
 
-    pub(crate) fn dcql_preview(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool) -> Result<BTreeMap<String, SharedCredential>> {
+    pub(crate) fn dcql_preview(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, mdoc: bool, algs: &[String])
+        -> Result<BTreeMap<String, SharedCredential>> {
         let store = self.store();
-        let selection = Self::dcql_selection(&store, query, chosen, mdoc)?;
+        let selection = Self::dcql_selection(&store, query, chosen, mdoc, algs).map_err(|error| {
+            match Self::dcql_selection(&store, query, chosen, mdoc, &[]) {
+                Ok(_) => problem(format!("the credential asked for is bound to a key of a kind that this verifier doesn't take: it takes {}", algs.join(", "))),
+                Err(_) => error,
+            }
+        })?;
         Ok(selection
             .into_iter()
             .map(|(query_id, m)| {
@@ -780,7 +788,7 @@ impl Agent {
         algs: &[String], response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
         let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
         let mut store = self.store();
-        let selection = Self::dcql_selection(&store, query, chosen, response.is_some())?;
+        let selection = Self::dcql_selection(&store, query, chosen, response.is_some(), algs)?;
         only_chosen(selection.iter().map(|(id, m)| (id, &m.credential_id)), chosen)?;
         let mut vp_token = Map::new();
         let mut presented = BTreeSet::new();

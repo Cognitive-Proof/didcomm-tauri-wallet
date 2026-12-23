@@ -217,7 +217,7 @@ async fn copies_may_come_in_any_order_and_fewer_than_asked_for() {
 #[tokio::test]
 async fn algorithms_go_by_the_name_the_issuer_lists() {
     let alg = |jwt: &str| serde_json::from_slice::<Value>(&b64url_decode(jwt.split('.').next().unwrap()).unwrap()).unwrap()["alg"].clone();
-    for (listed, expected) in [(vec!["ES256", "Ed25519"], "Ed25519"), (vec!["EdDSA", "Ed25519"], "Ed25519"), (vec!["EdDSA", "ES256"], "EdDSA"), (vec!["ES256"], "ES256")] {
+    for (listed, expected) in [(vec!["Ed25519", "ES256"], "ES256"), (vec!["EdDSA", "Ed25519"], "Ed25519"), (vec!["EdDSA"], "EdDSA"), (vec!["ES256"], "ES256")] {
         let issuer = Issuer::start().await;
         {
             let mut inner = issuer.lock();
@@ -225,9 +225,30 @@ async fn algorithms_go_by_the_name_the_issuer_lists() {
             inner.dpop_algs = listed;
         }
         issuer.gives(|_| {});
-        assert_eq!(issuer.offer(&wallet(), &["a"]).await.state, OpenIdOfferState::Done, "{expected}");
-        let inner = issuer.lock();
-        assert_eq!((alg(inner.asked[0].2["proofs"]["jwt"][0].as_str().unwrap()), alg(&inner.dpop[0])), (json!(expected), json!(expected)));
+        let wallet = wallet();
+        assert_eq!(issuer.offer(&wallet, &["a"]).await.state, OpenIdOfferState::Done, "{expected}");
+        {
+            let inner = issuer.lock();
+            assert_eq!((alg(inner.asked[0].2["proofs"]["jwt"][0].as_str().unwrap()), alg(&inner.dpop[0])), (json!(expected), json!(expected)));
+        }
+        // Only a verifier that takes signatures by the key it is bound to gets the credential
+        for (takes, answered) in [(json!(["ES256"]), expected == "ES256"), (json!(["Ed25519", "ES384"]), expected != "ES256"), (json!(null), true)] {
+            let mut link = url::Url::parse("openid4vp://").unwrap();
+            let query = json!({ "credentials": [{ "id": "a", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] } }] });
+            link.query_pairs_mut()
+                .append_pair("client_id", "redirect_uri:https://verifier.example/post")
+                .append_pair("response_type", "vp_token")
+                .append_pair("response_mode", "direct_post")
+                .append_pair("response_uri", "https://verifier.example/post")
+                .append_pair("nonce", "n")
+                .append_pair("dcql_query", &query.to_string())
+                .append_pair("client_metadata", &json!({ "vp_formats_supported": { "dc+sd-jwt": { "kb-jwt_alg_values": takes } } }).to_string());
+            let request = wallet.receive_openid_request(link.as_str()).await.unwrap();
+            match wallet.openid_request_preview(&request.id, &Default::default()) {
+                Ok(_) => assert!(answered, "{expected} to {takes}"),
+                Err(error) => assert!(!answered && error.to_string().contains("doesn't take"), "{expected} to {takes}: {error}"),
+            }
+        }
     }
 }
 
