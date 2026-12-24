@@ -1,5 +1,6 @@
 //! Transaction data (OpenID4VP 1.0, 8.4 and B.3.3.1): what a verifier asks the holder to agree to with a credential, a
-//! payment for one. The holder's Key Binding JWT signs a hash of it, as the verifier wrote it.
+//! payment for one. The holder signs a hash of it, as the verifier wrote it: in the Key Binding JWT, or with an mdoc in what
+//! its device signs, if the mdoc's issuer allows that ([`crate::mdoc::VerifiedMdoc::may_agree_to`]).
 //!
 //! A wallet must know a type of transaction to ask about it: [`Transaction::read`] takes only the types it is given, and of
 //! those only what they define. So nothing is agreed to that the person wasn't shown.
@@ -12,7 +13,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
-use crate::dcql::{DcqlQuery, SD_JWT_VC_FORMAT};
+use crate::dcql::{DcqlQuery, MDOC_FORMAT, SD_JWT_VC_FORMAT};
 use crate::error::{invalid, Error, Result};
 use crate::sdjwt::{sha256_b64url, SdJwt};
 
@@ -158,6 +159,11 @@ pub fn decode(encoded: &str) -> Result<Value> {
     Ok(Value::Object(object(encoded)?))
 }
 
+/// Whether an entry says how to hash it: then the answer says so too.
+pub(crate) fn names_hash_alg(encoded: &str) -> Result<bool> {
+    Ok(object(encoded)?.contains_key(HASHES_ALG))
+}
+
 /// The hash of an entry, as a Key Binding JWT has it.
 pub fn hash(encoded: &str) -> String {
     sha256_b64url(encoded.as_bytes())
@@ -197,13 +203,12 @@ fn open(encoded: &str, query: &DcqlQuery) -> Result<(Map<String, Value>, Vec<Str
         if !asked.require_cryptographic_holder_binding {
             return Err(invalid(format!("transaction data to agree to with '{id}', but asked for without a signature of its holder")));
         }
-        // An mdoc's device may sign only what its issuer lets it (B.2.1)
-        if asked.format == SD_JWT_VC_FORMAT {
+        if [SD_JWT_VC_FORMAT, MDOC_FORMAT].contains(&asked.format.as_str()) {
             able.push(id);
         }
     }
     if able.is_empty() {
-        return Err(Error::Unsupported("transaction data to agree to with an mdoc".into()));
+        return Err(Error::Unsupported("transaction data to agree to with credentials of other formats than SD-JWT VC and mdoc".into()));
     }
     if let Some(algs) = fields.get(HASHES_ALG) {
         if !algs.as_array().is_some_and(|algs| algs.iter().any(|alg| alg == SHA_256)) {
@@ -254,6 +259,7 @@ mod tests {
             { "id": "card", "format": "dc+sd-jwt", "meta": { "vct_values": ["https://bank.example/card"] } },
             { "id": "loose", "format": "dc+sd-jwt", "require_cryptographic_holder_binding": false },
             { "id": "mdl", "format": "mso_mdoc", "meta": { "doctype_value": "org.iso.18013.5.1.mDL" } },
+            { "id": "diploma", "format": "ldp_vc", "meta": { "type_values": [["Diploma"]] } },
         ] }))
         .unwrap()
     }
@@ -291,8 +297,9 @@ mod tests {
         };
         read(&with("reference", json!("Order 7"))).unwrap();
         read(&with("transaction_data_hashes_alg", json!(["sha-512", "sha-256"]))).unwrap();
-        // The mdoc can't agree to it, but the card can
-        assert_eq!(read(&with("credential_ids", json!(["mdl", "card"]))).unwrap().credential_ids, ["card"]);
+        assert_eq!(read(&with("credential_ids", json!(["mdl", "card"]))).unwrap().credential_ids, ["mdl", "card"]);
+        // The diploma can't agree to it, but the card can
+        assert_eq!(read(&with("credential_ids", json!(["diploma", "card"]))).unwrap().credential_ids, ["card"]);
         let twice = payment().to_string().replacen('{', r#"{"amount":"1.00","#, 1);
         for (what, json) in [
             ("an unknown type", with("type", json!("urn:example:payment"))),
@@ -310,7 +317,7 @@ mod tests {
             ("credential ids that aren't a list", with("credential_ids", json!("card"))),
             ("a credential not asked for", with("credential_ids", json!(["card", "other"]))),
             ("a credential without its holder", with("credential_ids", json!(["card", "loose"]))),
-            ("an mdoc", with("credential_ids", json!(["mdl"]))),
+            ("a W3C credential", with("credential_ids", json!(["diploma"]))),
             ("another hash", with("transaction_data_hashes_alg", json!(["sha-512"]))),
             ("two amounts", twice),
             ("not an object", "[]".into()),

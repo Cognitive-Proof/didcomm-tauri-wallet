@@ -35,7 +35,13 @@ pub enum Format {
     /// SD-JWT VC (`dc+sd-jwt`). Its claims are an object, without what we add: `iss`, `vct`, `iat`, `cnf`, `status`.
     SdJwt { vct: String, disclosable: Disclosable },
     /// ISO mdoc, by a document signer's certificate. Its claims are elements by namespace and name.
-    Mdoc { doc_type: String, types: ElementTypes },
+    Mdoc {
+        doc_type: String,
+        types: ElementTypes,
+        /// The types of transaction, such as a payment, that its holder may agree to with it. Others can't be, and which they
+        /// are can't be changed once it is issued.
+        transaction_types: Vec<String>,
+    },
     /// A W3C credential in JSON-LD. Its claims are the credential; what it lacks of `@context`, `type`, `issuer`, `id` and
     /// dates is filled in, and what it has is kept or refused, never changed.
     JsonLd {
@@ -73,7 +79,7 @@ pub enum StatusPolicy {
 impl Format {
     /// Of an mDL or the like, with the usual [`ElementTypes`].
     pub fn mdoc(doc_type: impl Into<String>) -> Self {
-        Self::Mdoc { doc_type: doc_type.into(), types: ElementTypes::default() }
+        Self::Mdoc { doc_type: doc_type.into(), types: ElementTypes::default(), transaction_types: vec![] }
     }
 }
 
@@ -138,7 +144,10 @@ pub(crate) fn check(config: &IssuerConfig, publics: &HashMap<String, PublicKey>)
         let alg = publics[&kind.signer.key].alg();
         match (&kind.format, &kind.signer.named) {
             (Format::SdJwt { .. }, _) => {}
-            (Format::Mdoc { doc_type, .. }, Named::Certificate { chain, .. }) => {
+            (Format::Mdoc { doc_type, transaction_types, .. }, Named::Certificate { chain, .. }) => {
+                if transaction_types.iter().enumerate().any(|(i, t)| t.is_empty() || transaction_types[..i].contains(t)) {
+                    return Err(wrong("a type of transaction is empty, or in it twice"));
+                }
                 if doc_type == MDL_DOCTYPE && !chain[0].extended_key_usages().iter().any(|usage| usage == MDL_DOCUMENT_SIGNER) {
                     return Err(wrong("its certificate is not that of an mDL document signer"));
                 }

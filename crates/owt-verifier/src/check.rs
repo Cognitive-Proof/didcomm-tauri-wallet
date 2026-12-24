@@ -69,8 +69,8 @@ struct Checked {
     trust: IssuerTrust,
     /// What its certificates, if any, were verified with.
     anchors: Vec<Certificate>,
-    /// The hashes of the transaction data its holder agreed to with it.
-    agreed: Vec<String>,
+    /// The transaction data its holder agreed to with it: its hash, and for an mdoc its type.
+    agreed: Vec<(String, Option<String>)>,
 }
 
 impl Checked {
@@ -147,7 +147,7 @@ impl Inner {
         let dids = Dids::fetch(agent, [issuer, holder]).await;
         let expected = ExpectedBinding { audience: &session.audience, nonce: &session.nonce, since: session.created_at, required: bound };
         let (credential, holder) = verify_presentation(presentation, &dids, &anchors, &expected, now).map_err(invalid)?;
-        let agreed = transaction::agreed_hashes(presentation).map_err(invalid)?;
+        let agreed = transaction::agreed_hashes(presentation).map_err(invalid)?.into_iter().map(|hash| (hash, None)).collect();
         Ok(Checked { credential: Genuine::SdJwt(credential), holder, trust, anchors, agreed })
     }
 
@@ -159,8 +159,9 @@ impl Inner {
         let (trust, anchors) = trust_in_chain(&self.config.trusted_issuers, &response.issuer_chain().map_err(invalid)?, &types, now);
         let key = encryption.as_ref().map(|key| key.public().to_jwk());
         let handover = Handover { client_id: &session.audience, nonce: &session.nonce, response_uri, encryption_key: key.as_ref() };
-        let (credential, device) = response.verify(&handover, &anchors, now).map_err(invalid)?;
-        Ok(Checked { credential: Genuine::Mdoc(credential), holder: Some(did_key(&device)), trust, anchors, agreed: vec![] })
+        let (credential, device, agreements) = response.verify(&handover, &anchors, now).map_err(invalid)?;
+        let agreed = agreements.into_iter().map(|a| (a.hash, Some(a.r#type))).collect();
+        Ok(Checked { credential: Genuine::Mdoc(credential), holder: Some(did_key(&device)), trust, anchors, agreed })
     }
 
     /// Check a JSON-LD presentation that answers a presentation definition.
@@ -274,8 +275,9 @@ fn agreements(session: &SessionRecord, checked: &[(String, Checked)]) -> Result<
     let mut out = vec![];
     for (id, one) in checked {
         let mut agreed_to = vec![];
-        for hash in &one.agreed {
-            let ours = asked.iter().find(|(ours, data)| ours == hash && data["credential_ids"].as_array().is_some_and(|ids| ids.iter().any(|i| i == id)));
+        for (hash, r#type) in &one.agreed {
+            let ours = asked.iter().find(|(ours, data)| ours == hash && data["credential_ids"].as_array().is_some_and(|ids| ids.iter().any(|i| i == id))
+                && r#type.as_ref().is_none_or(|t| data["type"] == **t));
             let (hash, data) = ours.ok_or_else(|| problem(format!("the holder agreed with '{id}' to a transaction we didn't ask about")))?;
             open.remove(hash);
             agreed_to.push(data.clone());

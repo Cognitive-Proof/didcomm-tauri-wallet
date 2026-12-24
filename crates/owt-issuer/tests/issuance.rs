@@ -678,6 +678,79 @@ async fn our_wallet_agrees_to_a_payment() {
     }
 }
 
+/// The same with an mdoc: one whose issuer lets it, whichever the wallet got first.
+#[tokio::test]
+async fn our_wallet_agrees_to_a_payment_with_an_mdoc() {
+    use owt_holder::TransactionType;
+    use owt_verifier::{OpenIdConfig, OpenIdOptions, TrustedIssuer};
+    const PAYMENT: &str = "org.waltid.transaction-data.payment-authorization";
+    const ACCESS: &str = "org.waltid.transaction-data.account-access";
+    let world = World::with(|config| {
+        let mut card = config.kinds.iter().find(|kind| kind.id == "mdl").unwrap().clone();
+        card.id = "card".into();
+        card.format = Format::Mdoc { doc_type: MDL.into(), types: Default::default(), transaction_types: vec![PAYMENT.into(), ACCESS.into()] };
+        config.kinds.push(card);
+    })
+    .await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let key = P256KeyPair::generate();
+    let openid = OpenIdConfig::with_did(&url, &did_key_url(&key.public()), key.into()).unwrap();
+    let trusted_issuers = vec![TrustedIssuer::certificate(ca())];
+    let verifier = Verifier::new(&world.agent, VerifierConfig { openid: Some(openid), trusted_issuers, ..Default::default() }).unwrap();
+    let app = verifier.openid_router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let config = owt_holder::AgentConfig { transaction_types: TransactionType::known(), hosts: world.hosts.clone(), ..Default::default() };
+    let wallet = Wallet::with(&world, config).await;
+    let take = |kind: &'static str| {
+        let (world, agent) = (&world, &wallet.agent);
+        async move {
+            let offer = world.issuer.offer_by_openid(vec![Order::new(kind, mdl().claims.unwrap())], Default::default()).await.unwrap();
+            let offer = agent.receive_openid_offer(&offer.link).await.unwrap();
+            agent.accept_openid_offer(&offer.id, None).await.unwrap();
+        }
+    };
+    let dcql = json!({ "credentials": [{ "id": "mdl", "format": "mso_mdoc", "meta": { "doctype_value": MDL }, "claims": [{ "path": [NS, "given_name"] }] }] });
+    let payment = |amount: &str| json!({ "type": PAYMENT, "credential_ids": ["mdl"], "transaction_data_hashes_alg": ["sha-256"], "merchant_name": "Shop", "amount": amount, "currency": "EUR" });
+    let access = json!({ "type": ACCESS, "credential_ids": ["mdl"], "account_identifier": "1234", "access_scope": "balance" });
+    let ask = |transaction_data: Vec<Value>| {
+        let asked = verifier.request_by_openid(dcql.clone(), OpenIdOptions { transaction_data, ..Default::default() });
+        async {
+            let asked = asked.await.unwrap();
+            (asked.session.id, wallet.agent.receive_openid_request(&asked.link).await.unwrap().id)
+        }
+    };
+
+    // Its issuer doesn't let this one agree to anything
+    take("mdl").await;
+    let (_, request) = ask(vec![payment("42.00")]).await;
+    let error = wallet.agent.openid_request_preview(&request, &Default::default()).unwrap_err().to_string();
+    assert!(error.contains("agree to the payment"), "{error}");
+    let plain = wallet.agent.credentials()[0].id.clone();
+
+    take("card").await;
+    let all = vec![payment("42.00"), access];
+    let (session, request) = ask(all.clone()).await;
+    let preview = wallet.agent.openid_request_preview(&request, &Default::default()).unwrap();
+    assert_eq!(preview["mdl"].agrees_to, [0, 1]);
+    assert_ne!(preview["mdl"].credential_id, plain);
+    // Not the other in place of the one that was chosen
+    let chosen = BTreeMap::from([("mdl".to_string(), plain)]);
+    assert!(wallet.agent.openid_request_preview(&request, &chosen).is_err());
+    assert!(wallet.agent.accept_openid_request(&request, &chosen).await.is_err());
+    let shown = preview.into_iter().map(|(query, shared)| (query, shared.credential_id)).collect();
+    wallet.agent.accept_openid_request(&request, &shown).await.unwrap();
+    let answered = verifier.session(&session).await.unwrap();
+    let credentials = answered.credentials().unwrap_or_else(|| panic!("{answered:?}"));
+    assert_eq!(credentials[0].agreed_to.len(), 2);
+    assert!(all.iter().all(|asked| credentials[0].agreed_to.contains(asked)));
+
+    // It has one place for a payment
+    let (_, request) = ask(vec![payment("1.00"), payment("2.00")]).await;
+    assert!(wallet.agent.openid_request_preview(&request, &Default::default()).is_err());
+}
+
 /// From the issuer to the wallet to a verifier, which has it from the lists alone when a credential is revoked.
 #[tokio::test]
 async fn our_verifier_refuses_what_was_revoked() {

@@ -227,7 +227,7 @@ impl Inner {
                 let unsigned = sdjwt::prepare(&claims, &hidden, &kind.signer.header(), alg, holder.map(Holder::cnf));
                 Ok(unsigned.map_err(invalid)?.map(Value::String))
             }
-            Format::Mdoc { doc_type, types } => {
+            Format::Mdoc { doc_type, types, transaction_types } => {
                 let Named::Certificate { chain, .. } = &kind.signer.named else { unreachable!("checked at the start") };
                 let holder = holder.ok_or_else(|| problem("an mdoc is issued to a holder's key"))?;
                 let validity = kind.validity.map_or(MDOC_VALIDITY, |validity| validity.as_secs());
@@ -242,6 +242,7 @@ impl Inner {
                     // No longer than its signer's certificate
                     valid_until: until.min(chain[0].not_after()),
                     status: places.first().map(|place| (place.uri.as_str(), place.entry.index)),
+                    transaction_types,
                 };
                 Ok(mdoc::prepare(&document, chain, alg).map_err(invalid)?.map(Value::String))
             }

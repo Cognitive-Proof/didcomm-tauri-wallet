@@ -811,7 +811,7 @@ impl Agent {
             let record = store.data.credentials.iter().find(|c| c.id == m.credential_id).unwrap();
             let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
             let agreed = transactions.get(&query_id).map(Vec::as_slice).unwrap_or_default();
-            if !agreed.is_empty() && (holder.is_none() || !matches!(record.credential, StoredCredential::SdJwt(_))) {
+            if !agreed.is_empty() && (holder.is_none() || !matches!(record.credential, StoredCredential::SdJwt(_) | StoredCredential::Mdoc(_))) {
                 return Err(problem("the credential can't sign what is agreed to with it"));
             }
             let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key, algs, transactions: agreed });
@@ -822,7 +822,8 @@ impl Agent {
                     let key = &holder.ok_or_else(|| problem("missing device key"))?.key;
                     let verified = owt_vc::mdoc::VerifiedMdoc::verify(&doc.compact, &doc.doc_type, &key.public(), &anchors, now_seconds())
                         .map_err(|e| problem(e.to_string()))?;
-                    verified.present(key, &m.disclose, audience, nonce, uri, encryption)
+                    let handover = owt_vc::mdoc::Handover { client_id: audience, nonce, response_uri: uri, encryption_key: encryption };
+                    verified.present(key, &m.disclose, &handover, agreed)
                 }
                 _ => unreachable!(),
             }.map_err(|e| problem(e.to_string()))?;

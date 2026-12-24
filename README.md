@@ -104,10 +104,11 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
     `direct_post.jwt` (encrypted with ECDH-ES to the verifier's P-256 key, Credo's default); Credo decrypts and
     verifies it. Declining tells the verifier (`access_denied`) and shares nothing
   - A request may ask the user to agree to something with a credential, such as a payment (`transaction_data`). The app
-    shows all that it says, and a hash of it is signed in the Key Binding JWT of the SD-JWT VC used. The wallet takes
+    shows all that it says, and a hash of it is signed in the Key Binding JWT of the SD-JWT VC used, or by the device key
+    of the mdoc. An mdoc can agree only to the types that its issuer allowed in it, and to one of each. The wallet takes
     only types it can show: walt.id's payment and account access in the app and CLI, and those that other apps give in
-    `AgentConfig::transaction_types` (by default none). An unknown type or field, a value that could mislead, or an mdoc
-    to agree with is refused (`invalid_transaction_data`). In the CLI, agreeing takes `present <id> --agree`
+    `AgentConfig::transaction_types` (by default none). An unknown type or field, or a value that could mislead,
+    is refused (`invalid_transaction_data`). In the CLI, agreeing takes `present <id> --agree`
   - Every URL must be https, except on the loopback interface, where the tests' issuer and verifier run
 
 - Revocation (credential status), checked when a credential arrives, when the app opens, and on request:
@@ -238,13 +239,17 @@ let good = session.credentials().is_some_and(|all| all.iter().all(|c| c.is_accep
 - To wallets the verifier is a DID, a DNS name or a certificate. Wallets fetch and answer at `openid_router`
 - With OpenID4VP across devices, whoever answers need not be who was shown the link. On one device, give a
   `redirect_uri` and use `Verifier::returned`
-- `OpenIdOptions::transaction_data` asks the holder to agree to something, such as a payment, with an SD-JWT VC. An answer
-  that doesn't agree to all of it is refused; `agreed_to` has it with the credential that did. Wallets refuse types they
+- `OpenIdOptions::transaction_data` asks the holder to agree to something, such as a payment, with an SD-JWT VC, or an
+  mdoc whose issuer allows it. An answer that doesn't agree to all of it is refused; `agreed_to` has it with the credential that did. Wallets refuse types they
   don't know, so agree on one with them
 - Sessions hold what holders disclosed: call `delete_expired` regularly
 - JSON-LD contexts are never fetched: configure those that the bundled ones don't cover. Trust registries (TRQP) are not
   asked. Constraints that wouldn't be checked (`trusted_authorities`, `limit_disclosure: required`, unknown filter
   keywords) are refused when asking
+
+An mdoc agrees to a transaction by an element that its device signs, `transaction_data_hash`, in a namespace named as the
+type. OpenID4VP leaves this to each type; this is how walt.id has it. `owt-issuer` allows it with
+`Format::Mdoc { transaction_types, .. }`, only in documents issued from then on.
 
 `tests/presentations.rs` has the wrong answers: replayed, expired, for another verifier, altered, revoked, by another
 key or connection, and several at once. `tests/credo_interop.rs` has Credo and our own wallet present each format over
@@ -508,8 +513,7 @@ the Credo peer isn't installed.
   OpenID4VCI; renewing credentials, or topping up copies that were all shown. Verifiers identified by verifier attestations or OpenID Federation;
   certificate revocation (CRLs, OCSP) for X.509 verifiers and issuers, and trust lists (the wallet trusts only the CAs the user
   adds); Presentation Exchange over OpenID4VP; the EU's payment type
-  (`urn:eudi:sca:payment:1`), for which the wallet must also sign by which two means it identified the user; transaction
-  data with an mdoc; the Digital Credentials API; mdoc device MACs. The sign-in redirect uses a
+  (`urn:eudi:sca:payment:1`), for which the wallet must also sign by which two means it identified the user; the Digital Credentials API; mdoc device MACs. The sign-in redirect uses a
   loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted
   domain. The camera scanner needs a camera the system webview lets the app use.
 - **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but
