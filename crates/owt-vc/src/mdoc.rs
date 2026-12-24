@@ -595,6 +595,11 @@ impl VerifiedMdoc {
 
     /// Show the elements at `paths` to the verifier of this `handover`, and agree to these entries of its transaction data.
     pub fn present(&self, key: &SigningKey, paths: &[ClaimPath], handover: &Handover<'_>, transactions: &[String]) -> Result<String> {
+        Ok(self.prepare_presentation(key.alg(), paths, handover, transactions)?.sign(key))
+    }
+
+    /// [`Self::present`], for a device key that isn't here: `alg` is its algorithm.
+    pub fn prepare_presentation(&self, alg: &str, paths: &[ClaimPath], handover: &Handover<'_>, transactions: &[String]) -> Result<Unsigned<String>> {
         let issued = decode(&b64url_decode(&self.compact).map_err(|_| bad())?)?;
         let mut spaces = vec![];
         for (ns, items) in map(get(&issued, "nameSpaces")?)? {
@@ -616,33 +621,20 @@ impl VerifiedMdoc {
         // ISO/IEC 18013-5 has it with something in it, or not at all
         let issuer = if spaces.is_empty() { obj([auth]) } else { obj([("nameSpaces", C::Map(spaces)), auth]) };
         let own = tagged(self.agreeing_to(transactions)?);
-        let alg = match key.alg() {
+        let alg = match alg {
             "ES256" => -7,
             "EdDSA" => -8,
             other => return Err(crate::error::Error::Unsupported(format!("an mdoc device key for {other}"))),
         };
         let protected = encode(&C::Map(vec![(1.into(), alg.into())]));
         let signed = device_authentication(protected.clone(), handover.transcript(), &self.doc_type, &own);
-        let signature = C::Array(vec![
-            C::Bytes(protected),
-            C::Map(vec![]),
-            C::Null,
-            C::Bytes(key.sign(&signed)),
-        ]);
-        let device = obj([
-            ("nameSpaces", own),
-            ("deviceAuth", obj([("deviceSignature", signature)])),
-        ]);
-        let doc = obj([
-            ("docType", self.doc_type.clone().into()),
-            ("issuerSigned", issuer),
-            ("deviceSigned", device),
-        ]);
-        Ok(b64url_encode(encode(&obj([
-            ("version", "1.0".into()),
-            ("documents", C::Array(vec![doc])),
-            ("status", 0.into()),
-        ]))))
+        let doc_type = self.doc_type.clone();
+        Ok(Unsigned::new(signed, move |signature| {
+            let signature = C::Array(vec![C::Bytes(protected), C::Map(vec![]), C::Null, C::Bytes(signature.to_vec())]);
+            let device = obj([("nameSpaces", own), ("deviceAuth", obj([("deviceSignature", signature)]))]);
+            let doc = obj([("docType", doc_type.into()), ("issuerSigned", issuer), ("deviceSigned", device)]);
+            b64url_encode(encode(&obj([("version", "1.0".into()), ("documents", C::Array(vec![doc])), ("status", 0.into())])))
+        }))
     }
 }
 

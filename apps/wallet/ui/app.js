@@ -955,6 +955,7 @@ async function refreshCredentials() {
           c.copies > 1
             ? el('div', { cls: 'muted small', text: `${c.copies} copies, so that verifiers can't tell by it that they saw the same person · ${c.unused_copies} not shown yet` })
             : null,
+          c.key_lost ? el('div', { cls: 'warn', text: 'Its key is not on this device, so it can\'t be used: get it from its issuer again' }) : null,
           statusLine(c),
           issuerTrustLine(c.issuer_trust),
           el(

@@ -562,7 +562,11 @@ impl Agent {
             .collect();
         let binding = Binding { audience: &request.client_id, nonce: &request.nonce, algs: &request.kb_algs, transactions: &transactions };
         let vp_token = self.dcql_vp_token(&query, &selected, &binding,
-            Some((&request.response_uri, request.encryption.as_ref().map(|(key, _)| key))))?;
+            Some((&request.response_uri, request.encryption.as_ref().map(|(key, _)| key)))).await?;
+        // The person may have declined instead of approving the signature
+        if self.openid_request(id)?.state != OpenIdRequestState::RequestReceived {
+            return Err(problem("the request was answered meanwhile"));
+        }
         let mut answer = json!({ "vp_token": vp_token });
         if let Some(state) = &request.request_state {
             answer["state"] = json!(state);
@@ -612,8 +616,10 @@ impl Agent {
         if request.state != OpenIdRequestState::RequestReceived {
             return Err(problem(format!("the request is {:?}", request.state)));
         }
+        // First of all, so that an answer that waits for the person's approval isn't sent
+        let declined = self.update_openid_request(id, |r| r.state = OpenIdRequestState::Declined)?;
         self.answer_with_error(&request.response_uri, request.request_state.as_deref(), "access_denied").await;
-        self.update_openid_request(id, |r| r.state = OpenIdRequestState::Declined)
+        Ok(declined)
     }
 }
 

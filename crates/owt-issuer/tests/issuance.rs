@@ -17,7 +17,7 @@ use owt_didcomm::message::now_seconds;
 use owt_didcomm::{jwe, Attachment, Ed25519KeyPair, Message, P256KeyPair, SigningKey};
 use owt_holder::oid4vci::LoopbackRedirect;
 use owt_holder::oid4vp::TrustUse;
-use owt_holder::{AgentEvent, AttestedBy, OpenIdOfferState};
+use owt_holder::{AgentEvent, AttestedBy, KeyChip, OpenIdOfferState, StandInChip, Unlock};
 use owt_issuer::lists::SignedList;
 use owt_issuer::{
     Attester, Client, CredentialKind, Disclosable, Format, Holder, Issuer, IssuerConfig, KeyManager, ListConfig, ListPublisher, LocalKeys, OpenIdConfig, OpenIdOffer,
@@ -182,8 +182,10 @@ impl Wallet {
         Self::with(world, owt_holder::AgentConfig { attester, ..Default::default() }).await
     }
 
+    /// With OWT_STAND_IN_CHIP set, all these wallets keep their credentials' keys in a chip.
     async fn with(world: &World, config: owt_holder::AgentConfig) -> Self {
-        let agent = owt_holder::Agent::open(owt_holder::AgentConfig { hosts: world.hosts.clone(), ..config }).unwrap();
+        let chip = config.chip.clone().or_else(|| std::env::var_os("OWT_STAND_IN_CHIP").map(|_| Arc::new(StandInChip::new()) as Arc<dyn KeyChip>));
+        let agent = owt_holder::Agent::open(owt_holder::AgentConfig { hosts: world.hosts.clone(), chip, ..config }).unwrap();
         agent.start_http_inbound("127.0.0.1:0".parse().unwrap()).await.unwrap();
         agent.trust_certificate_for(&file("ca.pem"), &[TrustUse::Issuers]).unwrap();
         let events = agent.subscribe();
@@ -749,6 +751,117 @@ async fn our_wallet_agrees_to_a_payment_with_an_mdoc() {
     // It has one place for a payment
     let (_, request) = ask(vec![payment("1.00"), payment("2.00")]).await;
     assert!(wallet.agent.openid_request_preview(&request, &Default::default()).is_err());
+}
+
+/// Credentials bound to keys that the wallet never has: from the issuer, to a verifier, and out of the wallet.
+#[tokio::test]
+async fn our_wallet_keeps_keys_in_a_chip() {
+    use owt_verifier::{OpenIdConfig, OpenIdOptions as Asking};
+    // The later credential is asked for again after a second
+    let world = World::with(|config| config.openid.as_mut().unwrap().poll_every = Duration::from_secs(1)).await;
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://localhost:{}", listener.local_addr().unwrap().port());
+    let key = P256KeyPair::generate();
+    let openid = OpenIdConfig::with_did(&url, &did_key_url(&key.public()), key.into()).unwrap();
+    let trusted_issuers = vec![TrustedIssuer::certificate(ca()), TrustedIssuer::did(&world.p256)];
+    let verifier = Verifier::new(&world.agent, VerifierConfig { openid: Some(openid), trusted_issuers, ..Default::default() }).unwrap();
+    let app = verifier.openid_router();
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let folder = std::env::temp_dir().join(format!("owt-chip-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let (path, unlock, chip) = (folder.join("wallet.owt.json"), Unlock::passphrase("correct horse battery"), StandInChip::new());
+    let config = |chip: Option<StandInChip>| owt_holder::AgentConfig {
+        data_file: Some(path.clone()),
+        unlock: Some(unlock.clone()),
+        hosts: world.hosts.clone(),
+        chip: chip.map(|chip| Arc::new(chip) as Arc<dyn KeyChip>),
+        ..Default::default()
+    };
+    let wallet = Wallet::with(&world, config(Some(chip.clone()))).await;
+    let agent = &wallet.agent;
+
+    // Not approved: no credential, and no keys left behind
+    let offered = world.issuer.offer_by_openid(vec![identity()], OpenIdOptions::default()).await.unwrap();
+    let offer = agent.receive_openid_offer(&offered.link).await.unwrap();
+    chip.refuse(true);
+    let error = agent.accept_openid_offer(&offer.id, None).await.unwrap_err().to_string();
+    assert!(error.contains("not approved"), "{error}");
+    assert_eq!((chip.keys(), agent.credentials().len()), (0, 0));
+    chip.refuse(false);
+
+    // Three copies of each, and three keys for the one that waits, until it doesn't
+    let offered = world.issuer.offer_by_openid(vec![identity(), mdl(), Order::later("certified")], OpenIdOptions::default()).await.unwrap();
+    let offer = agent.receive_openid_offer(&offered.link).await.unwrap();
+    let waiting = agent.accept_openid_offer(&offer.id, None).await.unwrap();
+    assert_eq!((waiting.state, agent.credentials().len(), chip.keys()), (OpenIdOfferState::Waiting, 2, 9), "{:?}", waiting.error);
+    agent.decline_openid_offer(&offer.id).unwrap();
+    assert_eq!((chip.keys(), chip.signatures()), (6, 9));
+
+    // The wallet has no private key of theirs, and says which key it is
+    let saved = owt_holder::vault::Vault::open(&std::fs::read(&path).unwrap(), &unlock).unwrap().1;
+    let saved: Value = serde_json::from_slice(&saved).unwrap();
+    let keys = saved["holder_keys"].as_array().unwrap();
+    assert_eq!(keys.len(), 6);
+    for key in keys {
+        assert_eq!(key["key"].as_object().unwrap().keys().collect::<Vec<_>>(), ["chip_key", "public"]);
+        assert!(key["key"]["public"].get("d").is_none());
+    }
+    drop(wallet);
+
+    // Opened again, it shows both: with one signature each
+    let wallet = Wallet::with(&world, config(Some(chip.clone()))).await;
+    let agent = &wallet.agent;
+    let dcql = json!({ "credentials": [
+        { "id": "identity", "format": "dc+sd-jwt", "meta": { "vct_values": [VCT] }, "claims": [{ "path": ["age_over_18"] }] },
+        { "id": "mdl", "format": "mso_mdoc", "meta": { "doctype_value": MDL }, "claims": [{ "path": [NS, "given_name"] }] },
+    ] });
+    let ask = || async {
+        let asked = verifier.request_by_openid(dcql.clone(), Asking::default()).await.unwrap();
+        (asked.session.id, agent.receive_openid_request(&asked.link).await.unwrap().id)
+    };
+    let (session, request) = ask().await;
+    chip.refuse(true);
+    assert!(agent.accept_openid_request(&request, &Default::default()).await.unwrap_err().to_string().contains("not approved"));
+    // Nothing was sent, and the person can still change their mind
+    chip.refuse(false);
+    agent.accept_openid_request(&request, &Default::default()).await.unwrap();
+    let answered = verifier.session(&session).await.unwrap();
+    let credentials = answered.credentials().unwrap_or_else(|| panic!("{answered:?}"));
+    assert!(credentials.len() == 2 && credentials.iter().all(|c| c.is_acceptable()), "{credentials:?}");
+    assert_eq!(chip.signatures(), 11);
+
+    // Declined while the chip asks: nothing is sent
+    let (session, request) = ask().await;
+    let chosen = Default::default();
+    let (accepted, declined) = tokio::join!(agent.accept_openid_request(&request, &chosen), agent.decline_openid_request(&request));
+    assert!(accepted.unwrap_err().to_string().contains("answered meanwhile"));
+    declined.unwrap();
+    assert!(verifier.session(&session).await.unwrap().credentials().is_none());
+
+    // The keys go with the credential
+    let ids: Vec<String> = agent.credentials().into_iter().map(|c| c.id).collect();
+    agent.delete_credential(&ids[1]).unwrap();
+    assert_eq!(chip.keys(), 3);
+
+    // The device lost the keys: it is found out when they are needed, and the credential isn't offered again
+    let single = json!({ "credentials": [dcql["credentials"][0]] });
+    let asked = verifier.request_by_openid(single.clone(), Asking::default()).await.unwrap();
+    let request = agent.receive_openid_request(&asked.link).await.unwrap().id;
+    chip.lose_keys();
+    assert!(!agent.credentials()[0].key_lost);
+    let error = agent.accept_openid_request(&request, &Default::default()).await.unwrap_err().to_string();
+    assert!(error.contains("not on this device any more"), "{error}");
+    assert!(agent.credentials()[0].key_lost);
+    assert!(agent.openid_request_preview(&request, &Default::default()).is_err());
+    drop(wallet);
+
+    // Likewise on a device without a chip, or with another: a restored backup
+    for chip in [None, Some(StandInChip::new())] {
+        let agent = owt_holder::Agent::open(config(chip)).unwrap();
+        assert!(agent.credentials()[0].key_lost);
+    }
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 /// From the issuer to the wallet to a verifier, which has it from the lists alone when a credential is revoked.

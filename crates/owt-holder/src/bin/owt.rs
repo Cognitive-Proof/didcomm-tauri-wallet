@@ -304,7 +304,8 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         "credentials" => {
             for c in agent.credentials() {
                 let copies = if c.copies > 1 { format!("  [{} copies, {} not shown yet]", c.copies, c.unused_copies) } else { String::new() };
-                println!("{}  {:?}  {}  from {}{}{}{copies}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c), issuer_text(&c));
+                let lost = if c.key_lost { "  [its key is not on this device: get it again]" } else { "" };
+                println!("{}  {:?}  {}  from {}{}{}{copies}{lost}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c), issuer_text(&c));
                 println!("          {}", serde_json::Value::Object(c.claims));
             }
         }

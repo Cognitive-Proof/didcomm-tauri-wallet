@@ -39,8 +39,8 @@ pub struct HolderKey {
     pub kid: Option<String>,
     /// The public JWK, when the binding carries the key itself.
     pub jwk: Option<Value>,
-    /// Ed25519, or P-256 for an OpenID4VCI issuer that takes ES256 proofs only.
-    pub key: owt_didcomm::SigningKey,
+    /// Ed25519, or P-256 for an OpenID4VCI issuer that takes ES256: this one may be in the device's chip.
+    pub key: crate::chip::CredentialKey,
     pub created_at: u64,
 }
 
@@ -68,6 +68,9 @@ pub struct CredentialRecord {
     /// How often `credential` was presented, if there are copies.
     #[serde(default)]
     pub uses: u32,
+    /// Whether it is bound to a key that is not on this device (see [`crate::chip`]). Found out anew whenever the wallet opens.
+    #[serde(skip)]
+    pub key_lost: bool,
 }
 
 /// Another copy of a credential (see [`CredentialRecord::copies`]).
@@ -108,8 +111,11 @@ impl CredentialRecord {
         self.holder_key_id.iter().chain(self.copies.iter().filter_map(|c| c.holder_key_id.as_ref()))
     }
 
-    /// Whether it may be presented: not known to be revoked or suspended.
+    /// Whether it may be presented: not known to be revoked or suspended, and its key is on this device.
     pub fn is_usable(&self) -> bool {
+        if self.key_lost {
+            return false;
+        }
         if let StoredCredential::Mdoc(doc) = &self.credential {
             let now = owt_didcomm::message::now_seconds();
             if now < doc.valid_from || now >= doc.valid_until || (doc.status.is_some()

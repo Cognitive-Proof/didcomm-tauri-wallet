@@ -344,20 +344,32 @@ impl VerifiedSdJwt {
     /// A presentation revealing the claims at `paths` and nothing else that is selectively disclosable, with a
     /// Key Binding JWT when `key_binding` is given.
     pub fn present(&self, paths: &[ClaimPath], key_binding: Option<KeyBinding<'_>>) -> Result<String> {
+        match key_binding {
+            Some(KeyBinding { audience, nonce, key, algs, transactions }) => {
+                Ok(self.prepare_presentation(paths, audience, nonce, key.alg_among(algs), transactions)?.sign(key))
+            }
+            None => self.disclosing(paths),
+        }
+    }
+
+    /// [`Self::present`] with a Key Binding JWT, for a holder key that isn't here: `alg` is its algorithm, as the verifier
+    /// names it.
+    pub fn prepare_presentation(&self, paths: &[ClaimPath], audience: &str, nonce: &str, alg: &str, transactions: &[String]) -> Result<Unsigned<String>> {
+        let shown = self.disclosing(paths)?;
+        let header = Map::from_iter([("typ".to_string(), json!(KB_TYP))]);
+        let mut payload = crate::transaction::claims(transactions);
+        payload.extend([("iat", json!(now_seconds())), ("aud", json!(audience)), ("nonce", json!(nonce)), ("sd_hash", json!(sha256_b64url(shown.as_bytes())))].map(|(k, v)| (k.to_string(), v)));
+        Ok(crate::signing::jwt(&header, &Value::Object(payload), alg)?.map(move |jwt| shown + &jwt))
+    }
+
+    /// The credential with only these disclosures, and no Key Binding JWT.
+    fn disclosing(&self, paths: &[ClaimPath]) -> Result<String> {
         let sd_jwt = SdJwt::parse(&self.compact)?;
         let keep = self.disclosures_for(paths);
         let mut out = format!("{}~", sd_jwt.jwt_compact);
         for index in keep {
             out.push_str(&sd_jwt.disclosures[index].encoded);
             out.push('~');
-        }
-        if let Some(kb) = key_binding {
-            let header = json!({ "typ": KB_TYP, "alg": kb.key.alg_among(kb.algs) });
-            let mut payload = crate::transaction::claims(kb.transactions);
-            payload.extend([("iat", json!(now_seconds())), ("aud", json!(kb.audience)), ("nonce", json!(kb.nonce)), ("sd_hash", json!(sha256_b64url(out.as_bytes())))].map(|(k, v)| (k.to_string(), v)));
-            let input = format!("{}.{}", b64url_encode(serde_json::to_vec(&header)?), b64url_encode(serde_json::to_vec(&payload)?));
-            let signature = kb.key.sign(input.as_bytes());
-            out.push_str(&format!("{input}.{}", b64url_encode(signature)));
         }
         Ok(out)
     }

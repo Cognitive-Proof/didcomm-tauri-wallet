@@ -422,6 +422,20 @@ passphrase. A plaintext wallet from an earlier version is encrypted the first ti
 still hold its keys. Apps can keep the wallet key elsewhere (a mobile keystore, Stronghold) with their own
 `vault::KeyStore`.
 
+### Keys in the device's chip
+
+An app can keep the keys of credentials in the device's secure hardware (Android's Keystore, Apple's Secure Enclave): it
+gives `AgentConfig::chip` a `chip::KeyChip`, which makes keys, signs with them and deletes them. Credentials that come by
+OpenID4VCI are then bound to keys in it whenever the issuer takes ES256, which is all that these chips do. The wallet file
+has only a key's name and its public half, and the wallet waits while the person approves a signature. A credential whose
+key is not on this device any more, as after restoring a backup on another phone, is marked (`key_lost`) and not offered to
+verifiers: it has to be issued again.
+
+**No app does this yet**: there is no `KeyChip` for a real chip, only `StandInChip`, for tests, which protects nothing.
+With `OWT_STAND_IN_CHIP=1`, the wallets of `owt-issuer`'s tests use it. Nor do we tell issuers where keys are (key
+attestations). Keys for DIDComm, for credentials that come over it and for CAWG certificates are Ed25519, and stay in the
+wallet file.
+
 ### Backups
 
 A backup is the whole wallet (keys, connections, credentials, mediator) in the same encrypted format, opened by a
@@ -517,8 +531,8 @@ the Credo peer isn't installed.
   loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted
   domain. The camera scanner needs a camera the system webview lets the app use.
 - **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but
-  the process holds them); no hardware-backed keys (Secure Enclave, StrongBox, TPM), whose curves DIDComm doesn't
-  use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
+  the process holds them); no app has hardware-backed keys (Secure Enclave, StrongBox, TPM) yet, though the wallet is
+  ready for them for credentials (see above). DIDComm doesn't use their curves. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
 - **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of `ecdsa-sd-2023` credentials and trust
