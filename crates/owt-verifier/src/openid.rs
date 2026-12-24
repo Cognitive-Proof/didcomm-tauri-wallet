@@ -133,7 +133,8 @@ pub struct OpenIdOptions {
     /// Where the wallet sends the user after it answered, on the same device. It gets a `response_code` parameter.
     pub redirect_uri: Option<String>,
     /// What the holder is to agree to, such as a payment: objects with a `type`, the `credential_ids` of the Credential
-    /// Queries whose credential may be used for it (SD-JWT VCs only), and what else the type has. An answer that doesn't
+    /// Queries whose credential may be used for it (SD-JWT VCs, and mdocs whose issuer lets them
+    /// agree to that type, each to one transaction of it), and what else the type has. An answer that doesn't
     /// agree to each is refused; who agreed is in [`crate::PresentedCredential::agreed_to`]. Wallets refuse types they
     /// don't know.
     pub transaction_data: Vec<Value>,

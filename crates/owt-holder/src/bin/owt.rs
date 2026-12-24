@@ -70,6 +70,8 @@ commands:
   signoffs                      list sign-off requests: what to sign, under which delegation, and how they ended
   approve <signoff> [enrollment]
                                 sign (or grant) with a signing certificate (default: the newest that fits)
+  approve-card <signoff> <credential>
+                                sign in, or sign a consent, with an identity card instead of a certificate
   decline-signoff <id> [reason] decline a sign-off request
   grants                        list delegations we granted, with notices of what was signed under them
   revoke-grant <grant> [reason] revoke a delegation we granted
@@ -304,7 +306,8 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         "credentials" => {
             for c in agent.credentials() {
                 let copies = if c.copies > 1 { format!("  [{} copies, {} not shown yet]", c.copies, c.unused_copies) } else { String::new() };
-                println!("{}  {:?}  {}  from {}{}{}{copies}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c), issuer_text(&c));
+                let lost = if c.key_lost { "  [its key is not on this device: get it again]" } else { "" };
+                println!("{}  {:?}  {}  from {}{}{}{copies}{lost}", &c.id[..8], c.format, c.credential_type, Agent::short_did(&c.issuer), status_text(&c), issuer_text(&c));
                 println!("          {}", serde_json::Value::Object(c.claims));
             }
         }
@@ -475,6 +478,13 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             };
             agent.approve_signoff(&id, enrollment.as_deref()).await?;
             println!("approved");
+        }
+        "approve-card" => {
+            let [id, card] = rest.as_slice() else { bail!("approve-card <signoff> <credential>") };
+            let id = find_id("sign-off", agent.signoffs().into_iter().map(|s| s.id), id)?;
+            let card = find_id("credential", agent.signoff_cards(&id)?.into_iter().map(|c| c.id), card)?;
+            agent.approve_signoff_with_card(&id, &card).await?;
+            println!("approved, showing your name from the card");
         }
         "decline-signoff" => {
             let [id, reason @ ..] = rest.as_slice() else { bail!("decline-signoff <id> [reason]") };

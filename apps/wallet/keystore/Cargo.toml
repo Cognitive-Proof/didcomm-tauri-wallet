@@ -1,0 +1,25 @@
+[package]
+name = "tauri-plugin-owt-keystore"
+description = "The wallet's keys in Android's Keystore: those of credentials, and the one that encrypts the wallet file"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+links = "tauri-plugin-owt-keystore"
+publish = false
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+owt-didcomm.workspace = true
+owt-holder.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+p256.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tauri = { version = "2", default-features = false }
+tokio.workspace = true
+tracing.workspace = true
+zeroize.workspace = true

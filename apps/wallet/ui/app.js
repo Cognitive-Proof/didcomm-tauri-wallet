@@ -7,6 +7,18 @@ const dialog = window.__TAURI__.dialog
 
 const $ = (id) => document.getElementById(id)
 
+/** Bytes to a command. Android's web view can't pass them on as they are: they would go as a list of numbers in JSON. */
+async function invokeBytes(command, bytes, options) {
+  if (!/Android/.test(navigator.userAgent)) return invoke(command, bytes, options)
+  const url = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(new Blob([bytes]))
+  })
+  return invoke(command, { base64: url.slice(url.indexOf(',') + 1) }, options)
+}
+
 /** An element with text and classes; children appended. */
 function el(tag, { text, cls, attrs } = {}, ...children) {
   const node = document.createElement(tag)
@@ -407,7 +419,7 @@ async function startScan() {
       const rgba = context.getImageData(0, 0, width, height).data
       const luma = new Uint8Array(width * height)
       for (let i = 0; i < luma.length; i++) luma[i] = (rgba[4 * i] * 77 + rgba[4 * i + 1] * 150 + rgba[4 * i + 2] * 29) >> 8
-      const text = await invoke('scan_frame', luma, { headers: { width: String(width), height: String(height) } })
+      const text = await invokeBytes('scan_frame', luma, { headers: { width: String(width), height: String(height) } })
       if (text && scanTimer) await scanned(text)
     } catch (e) {
       $('scan-status').textContent = String(e)
@@ -417,7 +429,7 @@ async function startScan() {
   }, 300)
 }
 async function scanImageBytes(bytes) {
-  const text = await invoke('scan_image', bytes)
+  const text = await invokeBytes('scan_image', bytes)
   if (!text) throw 'No QR code found in the image'
   await scanned(text)
 }
@@ -955,6 +967,7 @@ async function refreshCredentials() {
           c.copies > 1
             ? el('div', { cls: 'muted small', text: `${c.copies} copies, so that verifiers can't tell by it that they saw the same person · ${c.unused_copies} not shown yet` })
             : null,
+          c.key_lost ? el('div', { cls: 'warn', text: 'Its key is not on this device, so it can\'t be used: get it from its issuer again' }) : null,
           statusLine(c),
           issuerTrustLine(c.issuer_trust),
           el(
@@ -1134,7 +1147,7 @@ const signoffState = {
   failed: 'Failed',
 }
 
-const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', delegated: 'Sign as an agent' }
+const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', delegated: 'Sign as an agent', identify: 'Say who you are', cosign: 'Consent' }
 
 function dl(pairs) {
   const items = []
@@ -1156,7 +1169,8 @@ function signoffCard(s) {
   ]
   if (s.thumbnail) parts.push(el('img', { cls: 'signoff-thumb', attrs: { src: s.thumbnail, alt: 'The asset' } }))
   if (r.purpose && r.asset?.title) parts.push(el('div', { text: r.purpose }))
-  const assertions = (r.assertions ?? []).map((a) => `${a.label}${a.summary ? `: ${a.summary}` : ''}`)
+  const says = (a) => (a.content ? (a.content.registries?.map((g) => g.url).join(', ') ?? JSON.stringify(a.content)) : a.summary)
+  const assertions = (r.assertions ?? []).map((a) => `${a.label}${says(a) ? `: ${says(a)}` : ''}`)
   parts.push(dl([
     ['Asset SHA-256', r.asset?.sha256],
     ['Format', r.asset?.format],
@@ -1181,13 +1195,37 @@ function signoffCard(s) {
     parts.push(issuerTrustLine(s.consent_issuer) ?? el('div', { cls: 'muted small', text: `Consent issued by ${shortDid(s.consent.issuer?.id ?? s.consent.issuer)}, which no trust registry of yours vouches for` }))
     if (s.agreement) parts.push(el('div', { cls: 'actions' }, button('Private terms', async () => showDetail('Private terms (only their digest goes in the manifest)', JSON.stringify(s.agreement.agreement, null, 2)))))
   }
+  const consents = s.credentials ?? []
+  if (consents.length) {
+    const asking = !consents[0].proof
+    const texts = new Map()
+    for (const c of consents) {
+      const { contract, statement, ...terms } = c.credentialSubject?.consent ?? {}
+      const key = JSON.stringify([statement ?? contract, terms])
+      texts.set(key, (texts.get(key) ?? 0) + 1)
+    }
+    parts.push(el('div', { cls: 'muted small', text: asking ? 'You ask for (or give) these consents:' : 'You consent to this, and it is published with the file:' }))
+    for (const [key, count] of texts) {
+      const [statement, terms] = JSON.parse(key)
+      parts.push(el('div', { text: `“${statement}”${count > 1 ? ` (${count} people)` : ''}` }))
+      parts.push(dl(Object.entries(terms).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)])))
+    }
+    if (!asking) parts.push(dl([['Asked by', shortDid(consents[0].issuer)], ['Record', consents[0].credentialSubject?.consentRecord?.id ?? 'This consent can\'t be withdrawn']]))
+    parts.push(el('div', { cls: 'actions' }, button('All that is signed', async () => showDetail('Consent credentials', JSON.stringify(consents, null, 2)))))
+  }
+  const brief = s.mode === 'identify' || s.mode === 'cosign'
   if (s.state === 'request-received') {
+    if (brief && !s.blocker) parts.push(el('div', { cls: 'muted small', text: s.mode === 'cosign' && consents[0]?.proof ? 'Your certificate goes in the file, for anyone to read: your name, and your email if it has one.' : 'Your certificate is sent to the requester.' }))
     if (s.blocker) parts.push(el('div', { cls: 'warn', text: s.blocker }))
     parts.push(el('div', { cls: 'actions' },
-      button(s.mode === 'delegate' ? 'Grant' : 'Sign', async () => {
+      button({ delegate: 'Grant', identify: 'Continue with certificate', cosign: 'Sign with certificate' }[s.mode] ?? 'Sign', async () => {
         await invoke('approve_signoff', { id: s.id, enrollment: null })
         await refreshSignoffs()
       }, 'primary'),
+      ...(s.cards ?? []).map((c) => button(`Use ${credentialName(c.credential_type)} (shows only your name)`, async () => {
+        await invoke('approve_signoff_with_card', { id: s.id, credential: c.id })
+        await refreshSignoffs()
+      })),
       button('Decline', async () => {
         await invoke('decline_signoff', { id: s.id, reason: null })
         await refreshSignoffs()
@@ -1228,6 +1266,9 @@ function grantCard(g) {
 async function refreshSignoffs() {
   const [list, grants] = await Promise.all([invoke('signoffs'), invoke('grants')])
   list.sort((a, b) => b.created_at - a.created_at)
+  await Promise.all(list.filter((s) => s.state === 'request-received').map(async (s) => {
+    s.cards = await invoke('signoff_cards', { id: s.id })
+  }))
   $('signoff-list').replaceChildren(...list.map(signoffCard))
   $('signoffs-empty').hidden = list.length > 0
   grants.sort((a, b) => b.created_at - a.created_at)
@@ -1345,7 +1386,7 @@ async function refreshSettings() {
     : 'No mediator: peers can only reply on connections this wallet opened.'
   $('reach').textContent = status.endpoint ? `Listening on ${status.endpoint}` : m ? 'Reachable through the mediator' : 'Not reachable: set a mediator'
   const methods = status.unlock_methods
-  const words = { keychain: "this computer's keychain", passphrase: 'its passphrase' }
+  const words = { keychain: "this device's keychain", passphrase: 'its passphrase' }
   $('unlock-status').textContent = `Opens with ${methods.map((k) => words[k] ?? k).join(' or ')}.`
   const inKeychain = methods.includes('keychain')
   $('keychain-toggle').textContent = inKeychain ? 'Take the key out of the keychain' : 'Keep the key in the keychain'
@@ -1483,7 +1524,7 @@ $('passphrase-form').addEventListener('submit', async (e) => {
 })
 
 $('passphrase-remove').addEventListener('click', async () => {
-  if (!confirm('Remove the passphrase? The wallet then opens only on this computer, from its keychain.')) return
+  if (!confirm('Remove the passphrase? The wallet then opens only on this device, from its keychain.')) return
   try {
     await invoke('remove_passphrase')
     await refreshSettings()

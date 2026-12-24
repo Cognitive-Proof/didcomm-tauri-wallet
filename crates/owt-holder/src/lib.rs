@@ -15,6 +15,7 @@
 pub mod agent;
 pub mod backup;
 pub mod cawg;
+pub mod chip;
 pub mod credentials;
 pub mod ld;
 pub mod mediation;
@@ -34,6 +35,7 @@ pub use owt_agent::{error, protocols, transport, web};
 pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};
 pub use backup::{BackupStatus, RecoveryKey};
 pub use cawg::{Enrollment, EnrollmentState, SigningCertificate};
+pub use chip::{KeyChip, StandInChip};
 pub use credentials::{CredentialSummary, SharedCredential};
 pub use error::{AgentError, Result};
 pub use mediation::Migration;

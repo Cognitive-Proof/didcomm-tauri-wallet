@@ -61,6 +61,12 @@ fn hash_data(unsecured: &Value, proof: &Map<String, Value>) -> Result<Vec<u8>> {
 
 /// Add an `eddsa-jcs-2022` proof by `key` (named by its did:key) to the document's proof set.
 pub fn add_proof(doc: &mut Value, key: &Ed25519KeyPair, created: &str) -> Result<()> {
+    add_proof_as(doc, key, created, None)
+}
+
+/// [`add_proof`], saying who signs: `signerIdentity`, the certificate chain or identity card of the proof's key. The
+/// proof covers it.
+pub fn add_proof_as(doc: &mut Value, key: &Ed25519KeyPair, created: &str, signer_identity: Option<Value>) -> Result<()> {
     let unsecured = unsecured(doc)?;
     let mut proof = Map::new();
     proof.insert("type".into(), json!("DataIntegrityProof"));
@@ -68,6 +74,9 @@ pub fn add_proof(doc: &mut Value, key: &Ed25519KeyPair, created: &str) -> Result
     proof.insert("created".into(), json!(created));
     proof.insert("verificationMethod".into(), json!(did_key_url(&key.public())));
     proof.insert("proofPurpose".into(), json!("assertionMethod"));
+    if let Some(identity) = signer_identity {
+        proof.insert("signerIdentity".into(), identity);
+    }
     let signature = key.sign(&hash_data(&unsecured, &proof)?);
     proof.insert("proofValue".into(), json!(format!("z{}", base58_encode(signature))));
     let object = doc.as_object_mut().expect("checked above");
@@ -511,6 +520,101 @@ impl SignerPayload {
     }
 }
 
+/// The JUMBF content type of a CBOR assertion.
+const CBOR_BOX: [u8; 16] = [0x63, 0x62, 0x6f, 0x72, 0, 0x11, 0, 0x10, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+
+/// One JUMBF box at the start of `bytes`: its type, its content, and what follows it.
+fn read_box(bytes: &[u8]) -> Result<(&[u8], &[u8], &[u8])> {
+    let head = bytes.get(..8).ok_or_else(|| malformed("the assertion ends inside a box"))?;
+    let size = u32::from_be_bytes(head[..4].try_into().expect("4 bytes")) as usize;
+    if size < 8 || size > bytes.len() {
+        return Err(malformed("the assertion has a box of the wrong size"));
+    }
+    Ok((&head[4..], &bytes[8..size], &bytes[size..]))
+}
+
+/// The label and CBOR of an assertion's superbox payload: a `jumd` box (CBOR type, label, at most a salt), then one
+/// `cbor` box and nothing after it.
+fn read_cbor_assertion(payload: &[u8]) -> Result<(&str, &[u8])> {
+    let (kind, d, rest) = read_box(payload)?;
+    if kind != b"jumd" || d.len() < 18 || d[..16] != CBOR_BOX {
+        return Err(invalid("not a CBOR assertion"));
+    }
+    // Requestable (0x01), label (0x02) and private data (0x10, the salt); an id or a signature isn't used
+    let toggles = d[16];
+    if toggles & 0x02 == 0 || toggles & !0x13 != 0 {
+        return Err(invalid("an assertion description this wallet doesn't read"));
+    }
+    let end = d[17..].iter().position(|b| *b == 0).ok_or_else(|| malformed("the assertion's label does not end"))? + 17;
+    let label = std::str::from_utf8(&d[17..end]).map_err(|_| malformed("the assertion's label"))?;
+    let after = &d[end + 1..];
+    let only_salt = if toggles & 0x10 != 0 { matches!(read_box(after)?, (b"c2sh", _, [])) } else { after.is_empty() };
+    if !only_salt {
+        return Err(invalid("the assertion's description holds more than a label and a salt"));
+    }
+    match read_box(rest)? {
+        (b"cbor", cbor, []) => Ok((label, cbor)),
+        _ => Err(invalid("the assertion is not one CBOR box")),
+    }
+}
+
+/// CBOR that is JSON, and could not be read another way: keys are text and not repeated, and the encoding is the
+/// shortest.
+fn json_of_cbor(bytes: &[u8]) -> Result<Value> {
+    fn json(v: &Cbor) -> Option<Value> {
+        Some(match v {
+            Cbor::Null => Value::Null,
+            Cbor::Bool(b) => json!(b),
+            Cbor::Text(t) => json!(t),
+            Cbor::Float(f) => json!(f),
+            Cbor::Integer(i) => json!(i64::try_from(*i).ok()?),
+            Cbor::Array(a) => Value::Array(a.iter().map(json).collect::<Option<_>>()?),
+            Cbor::Map(m) => {
+                let mut out = Map::new();
+                for (k, v) in m {
+                    if out.insert(k.as_text()?.to_string(), json(v)?).is_some() {
+                        return None;
+                    }
+                }
+                Value::Object(out)
+            }
+            _ => return None,
+        })
+    }
+    let value: Cbor = ciborium::from_reader(bytes).map_err(|_| malformed("the assertion's CBOR"))?;
+    let mut again = Vec::new();
+    ciborium::into_writer(&value, &mut again).map_err(|_| malformed("the assertion's CBOR"))?;
+    if again != bytes {
+        return Err(invalid("the assertion's CBOR is not in its shortest form, or has bytes after it"));
+    }
+    json(&value).ok_or_else(|| invalid("the assertion's CBOR is not JSON"))
+}
+
+impl SignerPayload {
+    /// Checks an assertion that was announced with its content: `payload`, as the requester sent it, is what the
+    /// reference to `label` hashes, is that assertion, and says `content`.
+    pub fn check_assertion(&self, label: &str, content: &Value, payload: &[u8]) -> Result<()> {
+        let refs = self.payload.as_map().and_then(|m| cbor_field(m, "referenced_assertions")).and_then(Cbor::as_array);
+        let named = |r: &&Vec<(Cbor, Cbor)>| cbor_field(r, "url").and_then(Cbor::as_text).and_then(|u| u.rsplit_once("c2pa.assertions/")).is_some_and(|(_, l)| l == label);
+        let reference = refs.into_iter().flatten().filter_map(Cbor::as_map).find(named).ok_or_else(|| invalid(format!("{label} is not referenced")))?;
+        if cbor_field(reference, "alg").is_some_and(|a| a.as_text() != Some("sha256")) {
+            return Err(invalid(format!("{label} is referenced with a hash other than sha256")));
+        }
+        let hash = Sha256::digest(payload);
+        if cbor_field(reference, "hash").and_then(Cbor::as_bytes).map(Vec::as_slice) != Some(hash.as_slice()) {
+            return Err(invalid(format!("the bytes of {label} are not what is being signed")));
+        }
+        let (own, cbor) = read_cbor_assertion(payload)?;
+        if own != label {
+            return Err(invalid(format!("the bytes sent for {label} are {own}")));
+        }
+        if json_of_cbor(cbor)? != *content {
+            return Err(invalid(format!("{label} does not say what the request said")));
+        }
+        Ok(())
+    }
+}
+
 /// Every map's entries in key order, so two encodings of one map compare equal.
 fn sorted(v: &Cbor) -> Cbor {
     match v {
@@ -638,6 +742,54 @@ mod tests {
         changed["credentialSubject"]["id"] = json!("mailto:b@example.com");
         assert!(verify_proofs(&changed).unwrap().iter().all(|c| !c.valid));
         assert!(!only_proofs_added(&issued, &changed));
+    }
+
+    #[test]
+    fn a_proof_covers_who_signed() {
+        let key = Ed25519KeyPair::from_secret([2; 32]);
+        let mut credential = json!({ "@context": ["https://www.w3.org/ns/credentials/v2"], "issuer": "x" });
+        add_proof_as(&mut credential, &key, "2026-12-18T00:00:00Z", Some(json!({ "type": "x509", "x5c": ["AA=="] }))).unwrap();
+        assert!(verify_proofs(&credential).unwrap()[0].valid);
+        credential["proof"][0]["signerIdentity"]["x5c"][0] = json!("AQ==");
+        assert!(!verify_proofs(&credential).unwrap()[0].valid);
+    }
+
+    #[test]
+    fn announced_content() {
+        const LABEL: &str = "cawg.registry";
+        let boxed = |kind: &[u8], content: &[u8]| [&(content.len() as u32 + 8).to_be_bytes()[..], kind, content].concat();
+        let assertion = |label: &str, content: &[u8]| {
+            let salt = boxed(b"c2sh", &[9; 16]);
+            boxed(b"jumd", &[&CBOR_BOX[..], &[0x13], label.as_bytes(), &[0], &salt].concat()).into_iter().chain(boxed(b"cbor", content)).collect::<Vec<u8>>()
+        };
+        let payload_of = |bytes: &[u8]| {
+            let hash = Sha256::digest(bytes).to_vec();
+            let reference = Cbor::Map(vec![(text("url"), text(&format!("self#jumbf=c2pa.assertions/{LABEL}"))), (text("hash"), Cbor::Bytes(hash))]);
+            SignerPayload {
+                sig_type: String::new(),
+                referenced: vec![],
+                roles: vec![],
+                extra_fields: vec![],
+                alg: None,
+                x5chain: None,
+                protected: vec![],
+                payload: Cbor::Map(vec![(text("referenced_assertions"), Cbor::Array(vec![reference]))]),
+            }
+        };
+        let says = json!({ "registries": [{ "url": "https://r.example/m/1" }] });
+        let url = |u: &str| Cbor::Map(vec![(text("url"), text(u))]);
+        let content = |u: &str| cbor(&Cbor::Map(vec![(text("registries"), Cbor::Array(vec![url(u)]))]));
+        let good = assertion(LABEL, &content("https://r.example/m/1"));
+        payload_of(&good).check_assertion(LABEL, &says, &good).unwrap();
+
+        let refused = |bytes: &[u8]| payload_of(bytes).check_assertion(LABEL, &says, bytes).is_err();
+        assert!(refused(&assertion(LABEL, &content("https://evil.example/m/1"))), "another link");
+        assert!(refused(&assertion("cawg.other", &content("https://r.example/m/1"))), "another assertion");
+        assert!(refused(&[good.clone(), vec![0]].concat()), "bytes after it");
+        assert!(refused(&good[..good.len() - 1]), "cut short");
+        let twice = cbor(&Cbor::Map(vec![(text("registries"), Cbor::Null), (text("registries"), Cbor::Array(vec![url("https://r.example/m/1")]))]));
+        assert!(refused(&assertion(LABEL, &twice)), "a repeated key");
+        assert!(payload_of(b"other").check_assertion(LABEL, &says, &good).is_err(), "not what is signed");
     }
 
     #[test]

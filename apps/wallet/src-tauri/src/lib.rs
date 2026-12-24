@@ -71,6 +71,31 @@ async fn status(wallet: State<'_, Wallet>) -> CmdResult<Status> {
     Ok(status_of(&wallet).await)
 }
 
+/// Where the system keeps keys for apps: that of Android is behind a plugin.
+#[cfg(target_os = "android")]
+fn keystore<R: Runtime>(app: &AppHandle<R>) -> std::sync::Arc<tauri_plugin_owt_keystore::Keystore<R>> {
+    app.state::<std::sync::Arc<tauri_plugin_owt_keystore::Keystore<R>>>().inner().clone()
+}
+
+fn keychain<R: Runtime>(_app: &AppHandle<R>) -> Unlock {
+    #[cfg(target_os = "android")]
+    return Unlock::KeyStore(keystore(_app));
+    #[cfg(not(target_os = "android"))]
+    Unlock::os_keychain()
+}
+
+fn config<R: Runtime>(_app: &AppHandle<R>, wallet: PathBuf, unlock: Unlock) -> AgentConfig {
+    AgentConfig {
+        data_file: Some(wallet),
+        unlock: Some(unlock),
+        hosts: Hosts::from_env(),
+        transaction_types: TransactionType::known(),
+        #[cfg(target_os = "android")]
+        chip: Some(keystore(_app)),
+        ..Default::default()
+    }
+}
+
 /// Opens the wallet: from the keychain without a passphrase, else with it. A new wallet's key goes to the keychain,
 /// or, given a passphrase, behind it only.
 #[tauri::command]
@@ -79,9 +104,9 @@ async fn open_wallet<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, p
     if slot.is_none() {
         let unlock = match passphrase {
             Some(p) if !p.is_empty() => Unlock::passphrase(p),
-            _ => Unlock::os_keychain(),
+            _ => keychain(&app),
         };
-        let config = AgentConfig { data_file: Some(wallet.path.clone()), unlock: Some(unlock), hosts: Hosts::from_env(), transaction_types: TransactionType::known(), ..Default::default() };
+        let config = config(&app, wallet.path.clone(), unlock);
         // Argon2id and the keychain block: off the async workers
         let agent = tokio::task::spawn_blocking(move || Agent::open(config)).await.map_err(err)?.map_err(err)?;
         start(&app, &agent).await;
@@ -108,13 +133,14 @@ async fn restore_backup<R: Runtime>(
     let unlock = match passphrase {
         Some(p) if p.chars().count() >= 8 => Unlock::passphrase(p),
         Some(p) if !p.is_empty() => return Err("use at least 8 characters".into()),
-        _ => Unlock::os_keychain(),
+        _ => keychain(&app),
     };
     let path = wallet.path.clone();
+    let config = config(&app, path.clone(), unlock.clone());
     let agent = tokio::task::spawn_blocking(move || {
         let bytes = std::fs::read(&file).map_err(|e| format!("cannot read {file}: {e}"))?;
         backup::restore(&bytes, &recovery_key, &path, &unlock).map_err(err)?;
-        Agent::open(AgentConfig { data_file: Some(path), unlock: Some(unlock), hosts: Hosts::from_env(), transaction_types: TransactionType::known(), ..Default::default() }).map_err(err)
+        Agent::open(config).map_err(err)
     })
     .await
     .map_err(err)??;
@@ -187,11 +213,12 @@ async fn set_passphrase(wallet: State<'_, Wallet>, passphrase: String) -> CmdRes
 }
 
 #[tauri::command]
-async fn use_keychain(wallet: State<'_, Wallet>, on: bool) -> CmdResult<Vec<SlotKind>> {
+async fn use_keychain<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, on: bool) -> CmdResult<Vec<SlotKind>> {
     let agent = agent(&wallet).await?;
+    let keychain = keychain(&app);
     tokio::task::spawn_blocking(move || {
         if on {
-            agent.add_unlock(&Unlock::os_keychain())?;
+            agent.add_unlock(&keychain)?;
         } else {
             agent.remove_unlock(SlotKind::Keychain)?;
         }
@@ -506,6 +533,17 @@ async fn approve_signoff(wallet: State<'_, Wallet>, id: String, enrollment: Opti
     agent(&wallet).await?.approve_signoff(&id, enrollment.as_deref()).await.map(|s| s.public()).map_err(err)
 }
 
+/// The identity cards that can answer a sign-off request instead of a certificate.
+#[tauri::command]
+async fn signoff_cards(wallet: State<'_, Wallet>, id: String) -> CmdResult<Vec<CredentialSummary>> {
+    agent(&wallet).await?.signoff_cards(&id).map_err(err)
+}
+
+#[tauri::command]
+async fn approve_signoff_with_card(wallet: State<'_, Wallet>, id: String, credential: String) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_signoff_with_card(&id, &credential).await.map(|s| s.public()).map_err(err)
+}
+
 #[tauri::command]
 async fn decline_signoff(wallet: State<'_, Wallet>, id: String, reason: Option<String>) -> CmdResult<Value> {
     agent(&wallet).await?.decline_signoff(&id, reason.as_deref()).await.map(|s| s.public()).map_err(err)
@@ -612,6 +650,8 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             trqp_query,
             signoffs,
             approve_signoff,
+            signoff_cards,
+            approve_signoff_with_card,
             decline_signoff,
             grants,
             revoke_grant,
@@ -662,6 +702,8 @@ pub fn run() {
             let _ = window.set_focus();
         }
     }));
+    #[cfg(target_os = "android")]
+    let builder = builder.plugin(tauri_plugin_owt_keystore::init()).plugin(tauri_plugin_opener::init());
     let builder = builder.plugin(tauri_plugin_deep_link::init()).plugin(
         tauri::plugin::Builder::<tauri::Wry>::new("owt-links")
             .setup(|app, _| {

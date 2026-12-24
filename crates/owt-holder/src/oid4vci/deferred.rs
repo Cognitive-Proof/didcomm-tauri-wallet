@@ -121,6 +121,7 @@ impl Agent {
             }
             let asked = self.ask_for_deferred(&mut offer, &one, &mut renewed).await;
             self.update_openid_offer(id, |o| o.asked(&one, asked))?;
+            self.forget_keys(&one.keys);
         }
         let offer = self.openid_offer(id)?;
         match (&offer.state, &offer.error) {
@@ -225,6 +226,11 @@ impl OpenIdOffer {
         if may_pass.is_some() {
             self.error = may_pass;
         }
+    }
+
+    /// The keys that the credentials still to come will be bound to.
+    pub(crate) fn waiting_keys(&self) -> impl Iterator<Item = &HolderKey> {
+        self.collection.iter().flat_map(|c| &c.waiting).flat_map(|w| &w.keys)
     }
 
     /// Take a credential that came off the list of those we wait for.

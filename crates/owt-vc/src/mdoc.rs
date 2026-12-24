@@ -4,6 +4,7 @@ use crate::{
     path::{ClaimPath, PathElement::Key},
     signing::Unsigned,
     status::{cose::Sign1, StatusReference},
+    transaction::{Transaction, SHA_256},
     x509::{verify_chain, Certificate},
 };
 use ciborium::Value as C;
@@ -19,6 +20,10 @@ use sha2::{Digest, Sha256};
 pub const MDL_DOCTYPE: &str = "org.iso.18013.5.1.mDL";
 /// id-mdl-kp-mdlDS: the key purpose of an mDL document signer certificate (ISO 18013-5 B.1.4).
 pub const MDL_DOCUMENT_SIGNER: &str = "1.0.18013.5.1.2";
+
+/// What a device signs to agree to a transaction, in a namespace named as the transaction's type.
+const TRANSACTION_HASH: &str = "transaction_data_hash";
+const TRANSACTION_HASH_ALG: &str = "transaction_data_hash_alg";
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VerifiedMdoc {
@@ -240,6 +245,8 @@ pub struct Document<'a> {
     pub valid_until: u64,
     /// The URI of a Token Status List, and the document's index in it.
     pub status: Option<(&'a str, u32)>,
+    /// The types of transaction ([`crate::transaction`]) that the holder may agree to with it.
+    pub transaction_types: &'a [String],
 }
 
 /// The document (IssuerSigned, in base64url), to be signed with `alg` by the document signer whose certificate `chain`
@@ -276,12 +283,22 @@ pub fn prepare(document: &Document<'_>, chain: &[Certificate], alg: &str) -> Res
     if namespaces.is_empty() {
         return Err(invalid("a document without elements"));
     }
+    if let Some(taken) = document.transaction_types.iter().find(|t| document.claims.contains_key(*t)) {
+        return Err(invalid(format!("the namespace {taken} is both the issuer's and of a type of transaction")));
+    }
+    let mut device = vec![("deviceKey".into(), cose_key(document.device)?)];
+    if !document.transaction_types.is_empty() {
+        // Only what it takes to agree: nothing else in these namespaces
+        let elements = C::Array(vec![TRANSACTION_HASH.into(), TRANSACTION_HASH_ALG.into()]);
+        let allowed = document.transaction_types.iter().map(|t| (t.as_str().into(), elements.clone())).collect();
+        device.push(("keyAuthorizations".into(), obj([("dataElements", C::Map(allowed))])));
+    }
     let time = |seconds: u64| tdate(&crate::time::format_datetime(seconds as i64));
     let mut mso = vec![
         ("version".into(), "1.0".into()),
         ("digestAlgorithm".into(), "SHA-256".into()),
         ("valueDigests".into(), C::Map(digests)),
-        ("deviceKeyInfo".into(), obj([("deviceKey", cose_key(document.device)?)])),
+        ("deviceKeyInfo".into(), C::Map(device)),
         ("docType".into(), document.doc_type.into()),
         (
             "validityInfo".into(),
@@ -377,15 +394,12 @@ impl DeviceResponse {
     }
 
     /// Verify the document as [`VerifiedMdoc::verify`] does, and that the device it was issued to signed this
-    /// `handover`. Returns that device's key too.
-    pub fn verify(&self, handover: &Handover<'_>, anchors: &[Certificate], now: u64) -> Result<(VerifiedMdoc, PublicKey)> {
+    /// `handover`. Returns that device's key too, and the transactions it agreed to.
+    pub fn verify(&self, handover: &Handover<'_>, anchors: &[Certificate], now: u64) -> Result<(VerifiedMdoc, PublicKey, Vec<Agreement>)> {
         let (verified, device) = VerifiedMdoc::verify_issued(get(&self.document, "issuerSigned")?, &self.doc_type, anchors, now)?;
         let signed = get(&self.document, "deviceSigned")?;
         let namespaces = get(signed, "nameSpaces")?;
-        // What the device says itself, its issuer didn't: nothing here asks for that
-        if !map(&inner(namespaces)?)?.is_empty() {
-            return Err(crate::error::Error::Unsupported("elements signed by the device, not the issuer".into()));
-        }
+        let agreements = agreements(&inner(namespaces)?, &verified)?;
         let signature = get(get(signed, "deviceAuth")?, "deviceSignature")
             .map_err(|_| crate::error::Error::Unsupported("an mdoc without a device signature".into()))?;
         let parts = match signature {
@@ -407,8 +421,39 @@ impl DeviceResponse {
         };
         let message = device_authentication(protected.clone(), handover.transcript(), &self.doc_type, namespaces);
         device.verify(alg, &message, signature).map_err(|_| invalid("the mdoc's device didn't sign this presentation"))?;
-        Ok((verified, device))
+        Ok((verified, device, agreements))
     }
+}
+
+/// A transaction that a device agreed to: its type, and the hash of its entry ([`crate::transaction::hash`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Agreement {
+    pub r#type: String,
+    pub hash: String,
+}
+
+/// What a device says itself, its issuer didn't: we take only that it agrees to transactions, of types that its issuer let
+/// it agree to.
+fn agreements(namespaces: &C, document: &VerifiedMdoc) -> Result<Vec<Agreement>> {
+    let mut all = vec![];
+    for (namespace, elements) in map(namespaces)? {
+        let r#type = text(namespace)?;
+        for (name, _) in map(elements)? {
+            let name = text(name)?;
+            if ![TRANSACTION_HASH, TRANSACTION_HASH_ALG].contains(&name) {
+                return Err(crate::error::Error::Unsupported("elements signed by the device, not the issuer".into()));
+            }
+            if !document.may_sign(r#type, name)? {
+                return Err(invalid("the mdoc's device signed what its issuer doesn't let it"));
+            }
+        }
+        if get(elements, TRANSACTION_HASH_ALG).is_ok_and(|alg| alg.as_text() != Some(SHA_256)) {
+            return Err(crate::error::Error::Unsupported("transaction data hashed by another algorithm than sha-256".into()));
+        }
+        let hash = get(elements, TRANSACTION_HASH)?.as_bytes().ok_or_else(bad)?;
+        all.push(Agreement { r#type: r#type.into(), hash: b64url_encode(hash) });
+    }
+    Ok(all)
 }
 
 impl VerifiedMdoc {
@@ -503,15 +548,58 @@ impl VerifiedMdoc {
         Ok((verified, device))
     }
 
-    pub fn present(
-        &self,
-        key: &SigningKey,
-        paths: &[ClaimPath],
-        client: &str,
-        nonce: &str,
-        uri: &str,
-        encryption: Option<&Value>,
-    ) -> Result<String> {
+    /// Whether its issuer lets the device sign this element itself (KeyAuthorizations, ISO/IEC 18013-5 9.1.2.4).
+    fn may_sign(&self, namespace: &str, element: &str) -> Result<bool> {
+        let issued = decode(&b64url_decode(&self.compact).map_err(|_| bad())?)?;
+        let auth = match get(&issued, "issuerAuth")? {
+            C::Tag(18, v) => v.as_array(),
+            v => v.as_array(),
+        }
+        .ok_or_else(bad)?;
+        let mso = inner(&decode(auth.get(2).and_then(C::as_bytes).ok_or_else(bad)?)?)?;
+        let Ok(allowed) = get(get(&mso, "deviceKeyInfo")?, "keyAuthorizations") else { return Ok(false) };
+        let has = |list: &C, name: &str| list.as_array().is_some_and(|list| list.iter().any(|one| one.as_text() == Some(name)));
+        Ok(get(allowed, "nameSpaces").is_ok_and(|all| has(all, namespace))
+            || get(allowed, "dataElements").and_then(|some| get(some, namespace)).is_ok_and(|elements| has(elements, element)))
+    }
+
+    /// Whether the holder can agree to this transaction with it: whether its issuer allows that.
+    pub fn may_agree_to(&self, transaction: &Transaction) -> Result<bool> {
+        Ok(self.may_sign(&transaction.r#type, TRANSACTION_HASH)?
+            && (!crate::transaction::names_hash_alg(&transaction.encoded)? || self.may_sign(&transaction.r#type, TRANSACTION_HASH_ALG)?))
+    }
+
+    /// What the device signs to agree to these entries of transaction data. OpenID4VP leaves it to each type of transaction
+    /// (B.2.1): this is how walt.id has it. A document can agree to one transaction of each type.
+    fn agreeing_to(&self, transactions: &[String]) -> Result<C> {
+        let mut namespaces: Vec<(C, C)> = vec![];
+        for entry in transactions {
+            let data = crate::transaction::decode(entry)?;
+            let r#type = data["type"].as_str().ok_or_else(|| invalid("transaction data without a type"))?;
+            if namespaces.iter().any(|(taken, _)| taken.as_text() == Some(r#type)) {
+                return Err(invalid("two transactions of one type to agree to with an mdoc"));
+            }
+            let mut elements = vec![(TRANSACTION_HASH, C::Bytes(Sha256::digest(entry).to_vec()))];
+            if crate::transaction::names_hash_alg(entry)? {
+                elements.push((TRANSACTION_HASH_ALG, SHA_256.into()));
+            }
+            for (name, _) in &elements {
+                if !self.may_sign(r#type, name)? {
+                    return Err(invalid("the mdoc's issuer doesn't let it agree to this type of transaction"));
+                }
+            }
+            namespaces.push((r#type.into(), C::Map(elements.into_iter().map(|(name, value)| (name.into(), value)).collect())));
+        }
+        Ok(C::Map(namespaces))
+    }
+
+    /// Show the elements at `paths` to the verifier of this `handover`, and agree to these entries of its transaction data.
+    pub fn present(&self, key: &SigningKey, paths: &[ClaimPath], handover: &Handover<'_>, transactions: &[String]) -> Result<String> {
+        Ok(self.prepare_presentation(key.alg(), paths, handover, transactions)?.sign(key))
+    }
+
+    /// [`Self::present`], for a device key that isn't here: `alg` is its algorithm.
+    pub fn prepare_presentation(&self, alg: &str, paths: &[ClaimPath], handover: &Handover<'_>, transactions: &[String]) -> Result<Unsigned<String>> {
         let issued = decode(&b64url_decode(&self.compact).map_err(|_| bad())?)?;
         let mut spaces = vec![];
         for (ns, items) in map(get(&issued, "nameSpaces")?)? {
@@ -532,35 +620,21 @@ impl VerifiedMdoc {
         let auth = ("issuerAuth", get(&issued, "issuerAuth")?.clone());
         // ISO/IEC 18013-5 has it with something in it, or not at all
         let issuer = if spaces.is_empty() { obj([auth]) } else { obj([("nameSpaces", C::Map(spaces)), auth]) };
-        let transcript = Handover { client_id: client, nonce, response_uri: uri, encryption_key: encryption }.transcript();
-        let empty = tagged(C::Map(vec![]));
-        let alg = match key.alg() {
+        let own = tagged(self.agreeing_to(transactions)?);
+        let alg = match alg {
             "ES256" => -7,
             "EdDSA" => -8,
             other => return Err(crate::error::Error::Unsupported(format!("an mdoc device key for {other}"))),
         };
         let protected = encode(&C::Map(vec![(1.into(), alg.into())]));
-        let signed = device_authentication(protected.clone(), transcript, &self.doc_type, &empty);
-        let signature = C::Array(vec![
-            C::Bytes(protected),
-            C::Map(vec![]),
-            C::Null,
-            C::Bytes(key.sign(&signed)),
-        ]);
-        let device = obj([
-            ("nameSpaces", empty),
-            ("deviceAuth", obj([("deviceSignature", signature)])),
-        ]);
-        let doc = obj([
-            ("docType", self.doc_type.clone().into()),
-            ("issuerSigned", issuer),
-            ("deviceSigned", device),
-        ]);
-        Ok(b64url_encode(encode(&obj([
-            ("version", "1.0".into()),
-            ("documents", C::Array(vec![doc])),
-            ("status", 0.into()),
-        ]))))
+        let signed = device_authentication(protected.clone(), handover.transcript(), &self.doc_type, &own);
+        let doc_type = self.doc_type.clone();
+        Ok(Unsigned::new(signed, move |signature| {
+            let signature = C::Array(vec![C::Bytes(protected), C::Map(vec![]), C::Null, C::Bytes(signature.to_vec())]);
+            let device = obj([("nameSpaces", own), ("deviceAuth", obj([("deviceSignature", signature)]))]);
+            let doc = obj([("docType", doc_type.into()), ("issuerSigned", issuer), ("deviceSigned", device)]);
+            b64url_encode(encode(&obj([("version", "1.0".into()), ("documents", C::Array(vec![doc])), ("status", 0.into())])))
+        }))
     }
 }
 
@@ -680,6 +754,7 @@ mod tests {
             valid_from: NOW - 10,
             valid_until: NOW + 1000,
             status: Some(("https://status.example/1", 77)),
+            transaction_types: &[],
         };
         let unsigned = prepare(&document, &[cert("mdl")], "ES256").unwrap();
         let (_, signature) = issuer_sign("mdl", unsigned.bytes());
@@ -756,7 +831,7 @@ mod tests {
             let issue = Issue::default();
             let doc = VerifiedMdoc::verify(&issue.to(&holder.public()), issue.doc_type, &holder.public(), &[cert("ca")], NOW).unwrap();
             let chosen = vec![vec![Key(NS.into()), Key("age_over_18".into())]];
-            let response = doc.present(&holder, &chosen, "x509_san_dns:verifier.example", "n-0S6", "https://verifier.example/post", None).unwrap();
+            let response = doc.present(&holder, &chosen, &Handover { client_id: "x509_san_dns:verifier.example", nonce: "n-0S6", response_uri: "https://verifier.example/post", encryption_key: None }, &[]).unwrap();
             let response = decode(&b64url_decode(&response).unwrap()).unwrap();
             let document = &get(&response, "documents").unwrap().as_array().unwrap()[0];
 
@@ -787,10 +862,10 @@ mod tests {
         let (holder, issue) = (holder_p256(), Issue::default());
         let handover = Handover { client_id: "x509_san_dns:verifier.example", nonce: "n-0S6", response_uri: "https://verifier.example/post", encryption_key: None };
         let doc = VerifiedMdoc::verify(&issue.to(&holder.public()), issue.doc_type, &holder.public(), &[cert("ca")], NOW).unwrap();
-        let response = doc.present(&holder, &[], handover.client_id, handover.nonce, handover.response_uri, None).unwrap();
+        let response = doc.present(&holder, &[], &handover, &[]).unwrap();
         let shown = DeviceResponse::parse(&response).unwrap();
         assert!(get(get(&shown.document, "issuerSigned").unwrap(), "nameSpaces").is_err());
-        let (verified, device) = shown.verify(&handover, &[cert("ca")], NOW).unwrap();
+        let (verified, device, _) = shown.verify(&handover, &[cert("ca")], NOW).unwrap();
         assert!(verified.claims.is_empty());
         assert_eq!(device, holder.public());
     }
@@ -804,10 +879,10 @@ mod tests {
             let doc = VerifiedMdoc::verify(&issue.to(&holder.public()), issue.doc_type, &holder.public(), &[cert("ca")], NOW).unwrap();
             let chosen = vec![vec![Key(NS.into()), Key("age_over_18".into())]];
             for session in [nonce, Handover { encryption_key: Some(&jwk), ..nonce }] {
-                let compact = doc.present(&holder, &chosen, session.client_id, session.nonce, session.response_uri, session.encryption_key).unwrap();
+                let compact = doc.present(&holder, &chosen, &session, &[]).unwrap();
                 let response = DeviceResponse::parse(&compact).unwrap();
                 assert_eq!(response.issuer_chain().unwrap(), vec![cert("pid")]);
-                let (shown, device) = response.verify(&session, &[cert("ca")], NOW).unwrap();
+                let (shown, device, _) = response.verify(&session, &[cert("ca")], NOW).unwrap();
                 assert_eq!(device, holder.public());
                 assert_eq!(shown.claims, json!({ NS: { "age_over_18": true } }).as_object().unwrap().clone());
                 // Another session, verifier, address or encryption key; another CA; later than the document lasts
@@ -824,8 +899,73 @@ mod tests {
                 assert!(response.verify(&session, &[cert("ca")], NOW * 2).is_err());
             }
             // Signed by another device than the one it was issued to
-            let thief = doc.present(&holder_p256(), &chosen, nonce.client_id, nonce.nonce, nonce.response_uri, None).unwrap();
+            let thief = doc.present(&holder_p256(), &chosen, &nonce, &[]).unwrap();
             assert!(DeviceResponse::parse(&thief).unwrap().verify(&nonce, &[cert("ca")], NOW).is_err());
+        }
+    }
+
+    #[test]
+    fn a_device_agrees_to_what_its_issuer_lets_it() {
+        const PAYMENT: &str = "org.example.payment";
+        let holder = holder_p256();
+        let device = holder.public();
+        let claims = json!({ (NS): { "age_over_18": true } });
+        let types = ElementTypes::default();
+        let allowed = [PAYMENT.to_string(), "org.example.access".to_string()];
+        let document = |transaction_types| Document {
+            doc_type: MDL_DOCTYPE,
+            claims: claims.as_object().unwrap(),
+            types: &types,
+            device: &device,
+            valid_from: NOW - 10,
+            valid_until: NOW + 1000,
+            status: None,
+            transaction_types,
+        };
+        let issue = |transaction_types| {
+            let unsigned = prepare(&document(transaction_types), &[cert("mdl")], "ES256").unwrap();
+            let (_, signature) = issuer_sign("mdl", unsigned.bytes());
+            VerifiedMdoc::verify(&unsigned.finish(&signature), MDL_DOCTYPE, &device, &[cert("ca")], NOW).unwrap()
+        };
+        let (doc, plain) = (issue(&allowed), issue(&[]));
+        assert!(prepare(&document(&[NS.to_string()]), &[cert("mdl")], "ES256").is_err(), "a namespace of the issuer's");
+
+        let entry = |r#type: &str, amount: &str| b64url_encode(json!({ "type": r#type, "credential_ids": ["mdl"], "transaction_data_hashes_alg": ["sha-256"], "amount": amount }).to_string());
+        let handover = Handover { client_id: "x509_san_dns:verifier.example", nonce: "n-0S6", response_uri: "https://verifier.example/post", encryption_key: None };
+        let both = [entry(PAYMENT, "42.00"), entry("org.example.access", "1")];
+        let shown = DeviceResponse::parse(&doc.present(&holder, &[], &handover, &both).unwrap()).unwrap();
+        let agreed = |entry: &str, r#type: &str| Agreement { r#type: r#type.into(), hash: crate::transaction::hash(entry) };
+        assert_eq!(shown.verify(&handover, &[cert("ca")], NOW).unwrap().2, [agreed(&both[0], PAYMENT), agreed(&both[1], "org.example.access")]);
+
+        assert!(plain.present(&holder, &[], &handover, &both[..1]).is_err(), "not allowed any");
+        assert!(doc.present(&holder, &[], &handover, &[entry("org.example.other", "1")]).is_err(), "not allowed this type");
+        assert!(doc.present(&holder, &[], &handover, &[entry(PAYMENT, "1"), entry(PAYMENT, "2")]).is_err(), "two of a type");
+
+        // By a wallet that signs whatever it likes
+        let forged = |doc: &VerifiedMdoc, own: C, signed: C| {
+            let issued = decode(&b64url_decode(&doc.compact).unwrap()).unwrap();
+            let protected = encode(&C::Map(vec![(1.into(), (-7).into())]));
+            let signature = holder.sign(&device_authentication(protected.clone(), handover.transcript(), MDL_DOCTYPE, &tagged(signed)));
+            let signature = C::Array(vec![C::Bytes(protected), C::Map(vec![]), C::Null, C::Bytes(signature)]);
+            let device = obj([("nameSpaces", tagged(own)), ("deviceAuth", obj([("deviceSignature", signature)]))]);
+            let document = obj([("issuerSigned", obj([("issuerAuth", get(&issued, "issuerAuth").unwrap().clone())])), ("deviceSigned", device)]);
+            DeviceResponse { document, doc_type: MDL_DOCTYPE.into() }.verify(&handover, &[cert("ca")], NOW).map(|(_, _, agreed)| agreed)
+        };
+        let own = |r#type: &str, elements: C| obj([(r#type, elements)]);
+        let hash = |byte| (TRANSACTION_HASH, C::Bytes(vec![byte; 32]));
+        let good = own(PAYMENT, obj([hash(1)]));
+        assert_eq!(forged(&doc, good.clone(), good.clone()).unwrap().len(), 1);
+        for (what, doc, own, signed) in [
+            ("changed after signing", &doc, own(PAYMENT, obj([hash(2)])), good.clone()),
+            ("left out after signing", &doc, C::Map(vec![]), good.clone()),
+            ("not allowed", &plain, good.clone(), good),
+            ("another type", &doc, own("org.example.other", obj([hash(1)])), own("org.example.other", obj([hash(1)]))),
+            ("another element", &doc, own(PAYMENT, obj([hash(1), ("age", 21.into())])), own(PAYMENT, obj([hash(1), ("age", 21.into())]))),
+            ("an issuer's element", &doc, own(NS, obj([("age_over_18", C::Bool(true))])), own(NS, obj([("age_over_18", C::Bool(true))]))),
+            ("another hash", &doc, own(PAYMENT, obj([hash(1), (TRANSACTION_HASH_ALG, "sha-512".into())])), own(PAYMENT, obj([hash(1), (TRANSACTION_HASH_ALG, "sha-512".into())]))),
+            ("no hash", &doc, own(PAYMENT, obj([(TRANSACTION_HASH_ALG, SHA_256.into())])), own(PAYMENT, obj([(TRANSACTION_HASH_ALG, SHA_256.into())]))),
+        ] {
+            assert!(forged(doc, own, signed).is_err(), "{what}");
         }
     }
 

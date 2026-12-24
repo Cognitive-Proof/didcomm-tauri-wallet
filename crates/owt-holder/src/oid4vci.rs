@@ -493,13 +493,16 @@ impl Agent {
     /// Decline an offer: nothing is sent (the issuer learns nothing), and its code is forgotten. One that waits for
     /// credentials stops waiting: they won't come, and what came already stays.
     pub fn decline_openid_offer(&self, id: &str) -> Result<OpenIdOffer> {
-        self.update_openid_offer(id, |o| {
+        let keys: Vec<HolderKey> = self.openid_offer(id)?.waiting_keys().cloned().collect();
+        let declined = self.update_openid_offer(id, |o| {
             o.collection = None;
             o.check_at = None;
             o.state = OpenIdOfferState::Declined;
             o.pre_authorized_code = None;
             o.pending = None;
-        })
+        })?;
+        self.forget_keys(&keys);
+        Ok(declined)
     }
 
     /// Start the sign-in an offer needs: returns the URL to open in the user's browser. The issuer sends the browser
@@ -766,6 +769,14 @@ impl Agent {
 
     /// Ask for one of an offer's credentials: as many copies as the issuer gives at once, up to [`MAX_COPIES`].
     async fn request_credential(&self, offer: &mut OpenIdOffer, index: usize, grant: &mut Grant, c_nonce: Option<&str>) -> Result<()> {
+        let mut keys = Vec::new();
+        let result = self.request_with_new_keys(offer, index, grant, c_nonce, &mut keys).await;
+        self.forget_keys(&keys);
+        result
+    }
+
+    /// Leaves in `keys` the keys that it made, used or not.
+    async fn request_with_new_keys(&self, offer: &mut OpenIdOffer, index: usize, grant: &mut Grant, c_nonce: Option<&str>, keys: &mut Vec<HolderKey>) -> Result<()> {
         let offered = offer.credentials[index].clone();
         let methods = offer.binding_methods.get(index).map(Vec::as_slice).unwrap_or_default();
         let algs = offer.proof_algs.get(index).map(Vec::as_slice).unwrap_or_default();
@@ -783,18 +794,18 @@ impl Agent {
         if let Some(nonce) = c_nonce {
             claims["nonce"] = json!(nonce);
         }
-        let mut keys = Vec::new();
         let mut proofs = Vec::new();
         for _ in 0..offer.batch_size.clamp(1, MAX_COPIES) {
-            let key = new_key(alg);
-            let mut header = json!({ "typ": PROOF_TYP, "alg": alg });
+            let key = self.new_credential_key(alg).await?;
+            let mut header = Map::from_iter([("typ".to_string(), json!(PROOF_TYP))]);
             let (kid, jwk) = if by_did { (Some(did_key_url(&key.public())), None) } else { (None, Some(key.public().to_jwk())) };
             match &kid {
-                Some(kid) => header["kid"] = json!(kid),
-                None => header["jwk"] = json!(jwk),
-            }
-            proofs.push(sign_jwt(&key, &header, &claims));
-            keys.push(HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key, created_at: now_seconds() });
+                Some(kid) => header.insert("kid".into(), json!(kid)),
+                None => header.insert("jwk".into(), json!(jwk)),
+            };
+            let proof = owt_vc::signing::jwt(&header, &claims, alg).map_err(|e| problem(e.to_string()))?;
+            keys.push(HolderKey { id: uuid::Uuid::new_v4().to_string(), kid, jwk, key: key.clone(), created_at: now_seconds() });
+            proofs.push(self.sign_with(&key, proof).await?);
         }
 
         let request = json!({ "credential_configuration_id": offered.configuration_id, "proofs": { "jwt": proofs } });
@@ -803,7 +814,7 @@ impl Agent {
         if !status.is_success() {
             return Err(oauth_error("the issuer refused the credential request", &answer));
         }
-        if let Some(waiting) = Waiting::from_answer(index, &keys, &answer) {
+        if let Some(waiting) = Waiting::from_answer(index, keys, &answer) {
             if offer.deferred_credential_endpoint.is_none() {
                 return Err(problem("the issuer will issue later (deferred issuance), but names no place to ask"));
             }
@@ -815,7 +826,7 @@ impl Agent {
             })?;
             return Ok(());
         }
-        let taken = self.take_credential(offer, index, keys, &answer).await;
+        let taken = self.take_credential(offer, index, keys.clone(), &answer).await;
         self.notify_issuer(offer, grant, &answer, taken.is_ok()).await;
         taken
     }
@@ -907,6 +918,7 @@ impl Agent {
             issuer_trust: None,
             copies,
             uses,
+            key_lost: false,
         };
         record.next_copy();
         record.issuer_trust = self.issuer_trust_of(&record).await;
@@ -1112,7 +1124,7 @@ fn pick_alg(offered: &[String]) -> Option<&'static str> {
     ["ES256", "Ed25519", "EdDSA"].into_iter().find(|alg| offered.iter().any(|a| a == alg))
 }
 
-fn new_key(alg: &str) -> SigningKey {
+pub(crate) fn new_key(alg: &str) -> SigningKey {
     match alg {
         "ES256" => P256KeyPair::generate().into(),
         _ => Ed25519KeyPair::generate().into(),

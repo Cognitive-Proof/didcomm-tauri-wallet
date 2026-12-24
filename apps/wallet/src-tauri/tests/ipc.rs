@@ -341,6 +341,9 @@ fn links_sign_in_and_trusted_verifiers() {
     assert_eq!(frame, json!(link));
     let mut png = Vec::new();
     image::GrayImage::from_raw(side as u32, side as u32, luma).unwrap().write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    // As Android's web view sends it
+    let base64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, &png);
+    assert_eq!(ok(&w, "scan_image", json!({ "base64": base64 })), json!(link));
     assert_eq!(invoke_raw(&w, "scan_image", png, &[]).unwrap(), json!(link));
     let blank = invoke_raw(&w, "scan_frame", vec![255; 100 * 100], &[("width", "100".into()), ("height", "100".into())]).unwrap();
     assert_eq!(blank, Value::Null);

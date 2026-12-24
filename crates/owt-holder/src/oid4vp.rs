@@ -21,7 +21,7 @@
 //! Not yet: verifier attestations, trust lists (LoTL), certificate revocation, Presentation Exchange over
 //! OpenID4VP, the Digital Credentials API, and formats other than SD-JWT VC.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use owt_didcomm::did::{did_of, same_did, DidResolver};
 use owt_didcomm::jwe::ecdh_es_compact;
@@ -38,6 +38,7 @@ use crate::agent::{Agent, AgentEvent};
 use crate::credentials::{as_chosen, problem, Binding, SharedCredential};
 use crate::error::{AgentError, Result};
 use crate::oid4vci::checked_url;
+use crate::store::StoredCredential;
 
 /// Schemes a request link may use: the generic one and the profiles' own.
 /// The link schemes of presentation requests.
@@ -492,10 +493,41 @@ impl Agent {
     }
 
     fn request_preview(&self, request: &OpenIdRequest, query: &DcqlQuery, chosen: &BTreeMap<String, String>) -> Result<BTreeMap<String, SharedCredential>> {
-        let mut preview = self.dcql_preview(query, chosen, true, &request.kb_algs)?;
-        // Each transaction is agreed to with one credential
+        let preview = self.dcql_preview(query, chosen, true, &request.kb_algs)?;
+        let error = match self.agreeing(request, preview) {
+            Ok(preview) => return Ok(preview),
+            Err(error) => error,
+        };
+        // Another mdoc may do, whose issuer lets it agree. Not instead of one that was chosen.
+        let ids: Vec<String> = self.store().data.credentials.iter().filter(|c| matches!(c.credential, StoredCredential::Mdoc(_))).map(|c| c.id.clone()).collect();
+        let open: BTreeSet<&String> = request.transactions.iter().flat_map(|t| &t.credential_ids).filter(|id| !chosen.contains_key(*id)).collect();
+        for query_id in open {
+            for id in &ids {
+                let mut other = chosen.clone();
+                other.insert(query_id.clone(), id.clone());
+                if let Ok(preview) = self.dcql_preview(query, &other, true, &request.kb_algs).and_then(|preview| self.agreeing(request, preview)) {
+                    return Ok(preview);
+                }
+            }
+        }
+        Err(error)
+    }
+
+    /// Which credential of an answer agrees to each transaction: one does.
+    fn agreeing(&self, request: &OpenIdRequest, mut preview: BTreeMap<String, SharedCredential>) -> Result<BTreeMap<String, SharedCredential>> {
         for (place, transaction) in request.transactions.iter().enumerate() {
-            let id = transaction.credential_ids.iter().find(|id| preview.contains_key(*id)).ok_or_else(|| {
+            let able = |shared: &SharedCredential| {
+                let store = self.store();
+                match store.data.credentials.iter().find(|c| c.id == shared.credential_id).map(|c| &c.credential) {
+                    // To one of each type, that its issuer allows
+                    Some(StoredCredential::Mdoc(doc)) => {
+                        doc.may_agree_to(transaction).unwrap_or(false) && !shared.agrees_to.iter().any(|other| request.transactions[*other].r#type == transaction.r#type)
+                    }
+                    Some(_) => true,
+                    None => false,
+                }
+            };
+            let id = transaction.credential_ids.iter().find(|id| preview.get(*id).is_some_and(able)).ok_or_else(|| {
                 problem(format!("nothing that would be shared is a credential to agree to the {} with", transaction.title.to_lowercase()))
             })?;
             preview.get_mut(id).unwrap().agrees_to.push(place);
@@ -516,7 +548,7 @@ impl Agent {
         // Refresh status only for selected mdocs. Never silently substitute a different credential after consent.
         for shared in preview.values() {
             let refresh = self.store().data.credentials.iter().any(|c| c.id == shared.credential_id &&
-                matches!(&c.credential, crate::store::StoredCredential::Mdoc(doc) if doc.status.is_some()));
+                matches!(&c.credential, StoredCredential::Mdoc(doc) if doc.status.is_some()));
             if refresh {
                 let checked = self.check_credential_status(&shared.credential_id).await?;
                 if !checked.is_some_and(|s| s.error.is_none() && s.status == Some(owt_vc::status::Status::Valid)) {
@@ -530,7 +562,11 @@ impl Agent {
             .collect();
         let binding = Binding { audience: &request.client_id, nonce: &request.nonce, algs: &request.kb_algs, transactions: &transactions };
         let vp_token = self.dcql_vp_token(&query, &selected, &binding,
-            Some((&request.response_uri, request.encryption.as_ref().map(|(key, _)| key))))?;
+            Some((&request.response_uri, request.encryption.as_ref().map(|(key, _)| key)))).await?;
+        // The person may have declined instead of approving the signature
+        if self.openid_request(id)?.state != OpenIdRequestState::RequestReceived {
+            return Err(problem("the request was answered meanwhile"));
+        }
         let mut answer = json!({ "vp_token": vp_token });
         if let Some(state) = &request.request_state {
             answer["state"] = json!(state);
@@ -580,8 +616,10 @@ impl Agent {
         if request.state != OpenIdRequestState::RequestReceived {
             return Err(problem(format!("the request is {:?}", request.state)));
         }
+        // First of all, so that an answer that waits for the person's approval isn't sent
+        let declined = self.update_openid_request(id, |r| r.state = OpenIdRequestState::Declined)?;
         self.answer_with_error(&request.response_uri, request.request_state.as_deref(), "access_denied").await;
-        self.update_openid_request(id, |r| r.state = OpenIdRequestState::Declined)
+        Ok(declined)
     }
 }
 

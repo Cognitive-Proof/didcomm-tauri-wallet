@@ -230,6 +230,7 @@ impl Agent {
             issuer_trust: None,
             copies: Vec::new(),
             uses: 0,
+            key_lost: false,
         };
         self.store_credential(connection_id, &exchange, record).await
     }

@@ -104,10 +104,11 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
     `direct_post.jwt` (encrypted with ECDH-ES to the verifier's P-256 key, Credo's default); Credo decrypts and
     verifies it. Declining tells the verifier (`access_denied`) and shares nothing
   - A request may ask the user to agree to something with a credential, such as a payment (`transaction_data`). The app
-    shows all that it says, and a hash of it is signed in the Key Binding JWT of the SD-JWT VC used. The wallet takes
+    shows all that it says, and a hash of it is signed in the Key Binding JWT of the SD-JWT VC used, or by the device key
+    of the mdoc. An mdoc can agree only to the types that its issuer allowed in it, and to one of each. The wallet takes
     only types it can show: walt.id's payment and account access in the app and CLI, and those that other apps give in
-    `AgentConfig::transaction_types` (by default none). An unknown type or field, a value that could mislead, or an mdoc
-    to agree with is refused (`invalid_transaction_data`). In the CLI, agreeing takes `present <id> --agree`
+    `AgentConfig::transaction_types` (by default none). An unknown type or field, or a value that could mislead,
+    is refused (`invalid_transaction_data`). In the CLI, agreeing takes `present <id> --agree`
   - Every URL must be https, except on the loopback interface, where the tests' issuer and verifier run
 
 - Revocation (credential status), checked when a credential arrives, when the app opens, and on request:
@@ -238,13 +239,17 @@ let good = session.credentials().is_some_and(|all| all.iter().all(|c| c.is_accep
 - To wallets the verifier is a DID, a DNS name or a certificate. Wallets fetch and answer at `openid_router`
 - With OpenID4VP across devices, whoever answers need not be who was shown the link. On one device, give a
   `redirect_uri` and use `Verifier::returned`
-- `OpenIdOptions::transaction_data` asks the holder to agree to something, such as a payment, with an SD-JWT VC. An answer
-  that doesn't agree to all of it is refused; `agreed_to` has it with the credential that did. Wallets refuse types they
+- `OpenIdOptions::transaction_data` asks the holder to agree to something, such as a payment, with an SD-JWT VC, or an
+  mdoc whose issuer allows it. An answer that doesn't agree to all of it is refused; `agreed_to` has it with the credential that did. Wallets refuse types they
   don't know, so agree on one with them
 - Sessions hold what holders disclosed: call `delete_expired` regularly
 - JSON-LD contexts are never fetched: configure those that the bundled ones don't cover. Trust registries (TRQP) are not
   asked. Constraints that wouldn't be checked (`trusted_authorities`, `limit_disclosure: required`, unknown filter
   keywords) are refused when asking
+
+An mdoc agrees to a transaction by an element that its device signs, `transaction_data_hash`, in a namespace named as the
+type. OpenID4VP leaves this to each type; this is how walt.id has it. `owt-issuer` allows it with
+`Format::Mdoc { transaction_types, .. }`, only in documents issued from then on.
 
 `tests/presentations.rs` has the wrong answers: replayed, expired, for another verifier, altered, revoked, by another
 key or connection, and several at once. `tests/credo_interop.rs` has Credo and our own wallet present each format over
@@ -417,6 +422,40 @@ passphrase. A plaintext wallet from an earlier version is encrypted the first ti
 still hold its keys. Apps can keep the wallet key elsewhere (a mobile keystore, Stronghold) with their own
 `vault::KeyStore`.
 
+### Keys in the device's chip
+
+An app can keep the keys of credentials in the device's secure hardware (Android's Keystore, Apple's Secure Enclave): it
+gives `AgentConfig::chip` a `chip::KeyChip`, which makes keys, signs with them and deletes them. Credentials that come by
+OpenID4VCI are then bound to keys in it whenever the issuer takes ES256, which is all that these chips do. The wallet file
+has only a key's name and its public half, and the wallet waits while the person approves a signature. A credential whose
+key is not on this device any more, as after restoring a backup on another phone, is marked (`key_lost`) and not offered to
+verifiers: it has to be issued again.
+
+The Android app does this ([`apps/wallet/keystore`](apps/wallet/keystore/src/lib.rs)); there is nothing for iPhones yet. For tests there is `StandInChip`,
+which protects nothing: with `OWT_STAND_IN_CHIP=1`, the wallets of `owt-issuer`'s tests use it. We don't tell issuers where keys are (key
+attestations). Keys for DIDComm, for credentials that come over it and for CAWG certificates are Ed25519, and stay in the
+wallet file.
+
+### Android
+
+The app needs Android 11 or later, and a screen lock before it takes credentials by OpenID4VCI. It takes Android's SDK and NDK,
+JDK 17 and `rustup target add aarch64-linux-android`; with `ANDROID_HOME`, `NDK_HOME` and `JAVA_HOME` set:
+
+```bash
+cd apps/wallet/src-tauri
+cargo tauri android build --debug --apk --target aarch64
+```
+
+- Credential keys are in the Keystore, and sign only after a fingerprint, a face or the screen lock. One approval is good for
+  10 seconds, so that an issuer can give several copies. If the screen lock is taken off, Android drops the keys, and the
+  credentials have to be issued again.
+- The wallet file's key is encrypted with a Keystore key. The system's own backups are off for the app.
+- To try it without a real issuer: `cargo run -p owt-issuer --example phone`.
+
+What it lacks: backups (the app can't write to the places that Android's file dialog gives), key attestations, a notice when
+messages arrive while it is closed, and a signing key for releases. An offer whose approval the person cancels is used up, as the
+issuer's code has been redeemed by then: they need a new one.
+
 ### Backups
 
 A backup is the whole wallet (keys, connections, credentials, mediator) in the same encrypted format, opened by a
@@ -508,19 +547,18 @@ the Credo peer isn't installed.
   OpenID4VCI; renewing credentials, or topping up copies that were all shown. Verifiers identified by verifier attestations or OpenID Federation;
   certificate revocation (CRLs, OCSP) for X.509 verifiers and issuers, and trust lists (the wallet trusts only the CAs the user
   adds); Presentation Exchange over OpenID4VP; the EU's payment type
-  (`urn:eudi:sca:payment:1`), for which the wallet must also sign by which two means it identified the user; transaction
-  data with an mdoc; the Digital Credentials API; mdoc device MACs. The sign-in redirect uses a
+  (`urn:eudi:sca:payment:1`), for which the wallet must also sign by which two means it identified the user; the Digital Credentials API; mdoc device MACs. The sign-in redirect uses a
   loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted
   domain. The camera scanner needs a camera the system webview lets the app use.
 - **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but
-  the process holds them); no hardware-backed keys (Secure Enclave, StrongBox, TPM), whose curves DIDComm doesn't
-  use. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
+  the process holds them); only the Android app has hardware-backed keys, and only for
+  credentials (see above). DIDComm doesn't use their curves. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
 - **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of `ecdsa-sd-2023` credentials and trust
   registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
-- Mobile builds (Tauri iOS/Android) of the app.
+- An iOS build of the app, and what the Android one lacks (see [Android](#android)).
 
 ## License
 

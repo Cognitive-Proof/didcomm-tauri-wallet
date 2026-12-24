@@ -14,12 +14,13 @@ use owt_didcomm::encoding::b64url_encode;
 use owt_didcomm::message::now_seconds;
 use owt_didcomm::{Attachment, Ed25519KeyPair, Message};
 use owt_vc::dcql::{Candidate, DcqlQuery, SD_JWT_VC_FORMAT};
-use owt_vc::sdjwt::{KeyBinding, SdJwt, TYP};
+use owt_vc::sdjwt::{SdJwt, TYP};
 use owt_vc::{ClaimPath, VerifiedSdJwt};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 
 use crate::agent::{Agent, AgentEvent};
+use crate::chip::CredentialKey;
 use crate::error::{AgentError, Result};
 use crate::protocols::*;
 use crate::store::{
@@ -54,6 +55,8 @@ pub struct CredentialSummary {
     /// several: see [`crate::store::CredentialRecord::copies`]).
     pub copies: usize,
     pub unused_copies: usize,
+    /// Whether it can't be used, as its key is not on this device (see [`crate::chip`]): get it again.
+    pub key_lost: bool,
 }
 
 impl StoredCredential {
@@ -115,6 +118,7 @@ impl From<&CredentialRecord> for CredentialSummary {
             issuer_trust: r.issuer_trust.clone(),
             copies: 1 + r.copies.len(),
             unused_copies: usize::from(r.uses == 0) + r.copies.iter().filter(|c| c.uses == 0).count(),
+            key_lost: r.key_lost,
         }
     }
 }
@@ -285,8 +289,14 @@ impl Agent {
         let record = store.data.credentials.remove(index);
         // The key of selective-disclosure credentials outlives them: others, now or later, are bound to it
         let kept = store.data.sd_holder_key_id.clone();
-        store.data.holder_keys.retain(|k| Some(&k.id) == kept.as_ref() || !record.holder_key_ids().any(|id| id == &k.id));
-        store.save()
+        let (needed, over) = std::mem::take(&mut store.data.holder_keys)
+            .into_iter()
+            .partition(|k| Some(&k.id) == kept.as_ref() || !record.holder_key_ids().any(|id| id == &k.id));
+        store.data.holder_keys = needed;
+        store.save()?;
+        drop(store);
+        self.forget_keys(&over);
+        Ok(())
     }
 
     pub fn credential_exchanges(&self) -> Vec<CredentialExchange> {
@@ -597,6 +607,7 @@ impl Agent {
             issuer_trust: None,
             copies: Vec::new(),
             uses: 0,
+            key_lost: false,
         };
         self.store_credential(connection_id, &exchange, record).await
     }
@@ -789,7 +800,11 @@ impl Agent {
         let query = DcqlQuery::parse(&exchange.request["dcql_query"]).map_err(|e| problem(e.to_string()))?;
         let nonce = exchange.request["nonce"].as_str().unwrap_or_default().to_string();
         let audience = exchange.request["audience"].as_str().unwrap_or_default().to_string();
-        let vp_token = self.dcql_vp_token(&query, &shown, &Binding { audience: &audience, nonce: &nonce, algs: &[], transactions: &BTreeMap::new() }, None)?;
+        let vp_token = self.dcql_vp_token(&query, &shown, &Binding { audience: &audience, nonce: &nonce, algs: &[], transactions: &BTreeMap::new() }, None).await?;
+        // The person may have declined instead of approving the signature
+        if self.proof_exchange(exchange_id)?.state != exchange.state {
+            return Err(problem("the request was answered meanwhile"));
+        }
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments =
             Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_DCQL_PRESENTATION, json!({ "vp_token": vp_token }))]);
@@ -798,35 +813,52 @@ impl Agent {
 
     /// A DCQL `vp_token`: for each Credential Query, the chosen credential (`chosen` names them all) with only the claims asked for, and a
     /// Key Binding JWT when it is bound to a key of ours.
-    pub(crate) fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, binding: &Binding<'_>,
+    pub(crate) async fn dcql_vp_token(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, binding: &Binding<'_>,
         response: Option<(&str, Option<&Value>)>) -> Result<Map<String, Value>> {
+        let mut vp_token = Map::new();
+        for (query_id, prepared) in self.prepare_dcql(query, chosen, binding, response)? {
+            let presentation = match prepared {
+                Prepared::Bearer(presentation) => presentation,
+                Prepared::Bound(key, unsigned) => self.sign_with(&key, unsigned).await?,
+            };
+            vp_token.insert(query_id, json!([presentation]));
+        }
+        Ok(vp_token)
+    }
+
+    fn prepare_dcql(&self, query: &DcqlQuery, chosen: &BTreeMap<String, String>, binding: &Binding<'_>,
+        response: Option<(&str, Option<&Value>)>) -> Result<Vec<(String, Prepared)>> {
         let Binding { audience, nonce, algs, transactions } = *binding;
         let anchors = self.trust_anchors(crate::oid4vp::TrustUse::Issuers);
         let mut store = self.store();
         let selection = Self::dcql_selection(&store, query, chosen, response.is_some(), algs)?;
         only_chosen(selection.iter().map(|(id, m)| (id, &m.credential_id)), chosen)?;
-        let mut vp_token = Map::new();
+        let mut all = Vec::new();
         let mut presented = BTreeSet::new();
         for (query_id, m) in selection {
             let record = store.data.credentials.iter().find(|c| c.id == m.credential_id).unwrap();
             let holder = record.holder_key_id.as_ref().and_then(|id| store.data.holder_keys.iter().find(|k| &k.id == id));
             let agreed = transactions.get(&query_id).map(Vec::as_slice).unwrap_or_default();
-            if !agreed.is_empty() && (holder.is_none() || !matches!(record.credential, StoredCredential::SdJwt(_))) {
+            if !agreed.is_empty() && (holder.is_none() || !matches!(record.credential, StoredCredential::SdJwt(_) | StoredCredential::Mdoc(_))) {
                 return Err(problem("the credential can't sign what is agreed to with it"));
             }
-            let key_binding = holder.map(|h| KeyBinding { audience, nonce, key: &h.key, algs, transactions: agreed });
-            let presentation = match &record.credential {
-                StoredCredential::SdJwt(vc) => vc.present(&m.disclose, key_binding),
+            let bound = |unsigned| Prepared::Bound(holder.expect("a holder key").key.clone(), unsigned);
+            let prepared = match &record.credential {
+                StoredCredential::SdJwt(vc) => match holder {
+                    Some(holder) => vc.prepare_presentation(&m.disclose, audience, nonce, holder.key.alg_among(algs), agreed).map(bound),
+                    None => vc.present(&m.disclose, None).map(Prepared::Bearer),
+                },
                 StoredCredential::Mdoc(doc) => {
                     let (uri, encryption) = response.ok_or_else(|| problem("mdoc requires OpenID4VP"))?;
                     let key = &holder.ok_or_else(|| problem("missing device key"))?.key;
                     let verified = owt_vc::mdoc::VerifiedMdoc::verify(&doc.compact, &doc.doc_type, &key.public(), &anchors, now_seconds())
                         .map_err(|e| problem(e.to_string()))?;
-                    verified.present(key, &m.disclose, audience, nonce, uri, encryption)
+                    let handover = owt_vc::mdoc::Handover { client_id: audience, nonce, response_uri: uri, encryption_key: encryption };
+                    verified.prepare_presentation(key.alg(), &m.disclose, &handover, agreed).map(bound)
                 }
                 _ => unreachable!(),
             }.map_err(|e| problem(e.to_string()))?;
-            vp_token.insert(query_id, json!([presentation]));
+            all.push((query_id, prepared));
             presented.insert(m.credential_id);
         }
         // The next verifier gets another copy, whether or not this one says it got the presentation
@@ -838,7 +870,7 @@ impl Agent {
         if moved_on {
             store.save()?;
         }
-        Ok(vp_token)
+        Ok(all)
     }
 
     pub async fn decline_proof_request(&self, exchange_id: &str, reason: Option<&str>) -> Result<ProofExchange> {
@@ -847,6 +879,12 @@ impl Agent {
         self.send(&exchange.connection_id, report).await?;
         self.update_proof_exchange(exchange_id, |e| e.state = ProofExchangeState::Declined)
     }
+}
+
+/// A presentation: ready, or to be signed with the credential's key.
+enum Prepared {
+    Bearer(String),
+    Bound(CredentialKey, owt_vc::signing::Unsigned<String>),
 }
 
 fn problem_report_text(message: &Message) -> String {
