@@ -1147,7 +1147,7 @@ const signoffState = {
   failed: 'Failed',
 }
 
-const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', delegated: 'Sign as an agent' }
+const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', delegated: 'Sign as an agent', identify: 'Say who you are', cosign: 'Consent' }
 
 function dl(pairs) {
   const items = []
@@ -1169,7 +1169,8 @@ function signoffCard(s) {
   ]
   if (s.thumbnail) parts.push(el('img', { cls: 'signoff-thumb', attrs: { src: s.thumbnail, alt: 'The asset' } }))
   if (r.purpose && r.asset?.title) parts.push(el('div', { text: r.purpose }))
-  const assertions = (r.assertions ?? []).map((a) => `${a.label}${a.summary ? `: ${a.summary}` : ''}`)
+  const says = (a) => (a.content ? (a.content.registries?.map((g) => g.url).join(', ') ?? JSON.stringify(a.content)) : a.summary)
+  const assertions = (r.assertions ?? []).map((a) => `${a.label}${says(a) ? `: ${says(a)}` : ''}`)
   parts.push(dl([
     ['Asset SHA-256', r.asset?.sha256],
     ['Format', r.asset?.format],
@@ -1194,13 +1195,37 @@ function signoffCard(s) {
     parts.push(issuerTrustLine(s.consent_issuer) ?? el('div', { cls: 'muted small', text: `Consent issued by ${shortDid(s.consent.issuer?.id ?? s.consent.issuer)}, which no trust registry of yours vouches for` }))
     if (s.agreement) parts.push(el('div', { cls: 'actions' }, button('Private terms', async () => showDetail('Private terms (only their digest goes in the manifest)', JSON.stringify(s.agreement.agreement, null, 2)))))
   }
+  const consents = s.credentials ?? []
+  if (consents.length) {
+    const asking = !consents[0].proof
+    const texts = new Map()
+    for (const c of consents) {
+      const { contract, statement, ...terms } = c.credentialSubject?.consent ?? {}
+      const key = JSON.stringify([statement ?? contract, terms])
+      texts.set(key, (texts.get(key) ?? 0) + 1)
+    }
+    parts.push(el('div', { cls: 'muted small', text: asking ? 'You ask for (or give) these consents:' : 'You consent to this, and it is published with the file:' }))
+    for (const [key, count] of texts) {
+      const [statement, terms] = JSON.parse(key)
+      parts.push(el('div', { text: `“${statement}”${count > 1 ? ` (${count} people)` : ''}` }))
+      parts.push(dl(Object.entries(terms).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)])))
+    }
+    if (!asking) parts.push(dl([['Asked by', shortDid(consents[0].issuer)], ['Record', consents[0].credentialSubject?.consentRecord?.id ?? 'This consent can\'t be withdrawn']]))
+    parts.push(el('div', { cls: 'actions' }, button('All that is signed', async () => showDetail('Consent credentials', JSON.stringify(consents, null, 2)))))
+  }
+  const brief = s.mode === 'identify' || s.mode === 'cosign'
   if (s.state === 'request-received') {
+    if (brief && !s.blocker) parts.push(el('div', { cls: 'muted small', text: s.mode === 'cosign' && consents[0]?.proof ? 'Your certificate goes in the file, for anyone to read: your name, and your email if it has one.' : 'Your certificate is sent to the requester.' }))
     if (s.blocker) parts.push(el('div', { cls: 'warn', text: s.blocker }))
     parts.push(el('div', { cls: 'actions' },
-      button(s.mode === 'delegate' ? 'Grant' : 'Sign', async () => {
+      button({ delegate: 'Grant', identify: 'Continue with certificate', cosign: 'Sign with certificate' }[s.mode] ?? 'Sign', async () => {
         await invoke('approve_signoff', { id: s.id, enrollment: null })
         await refreshSignoffs()
       }, 'primary'),
+      ...(s.cards ?? []).map((c) => button(`Use ${credentialName(c.credential_type)} (shows only your name)`, async () => {
+        await invoke('approve_signoff_with_card', { id: s.id, credential: c.id })
+        await refreshSignoffs()
+      })),
       button('Decline', async () => {
         await invoke('decline_signoff', { id: s.id, reason: null })
         await refreshSignoffs()
@@ -1241,6 +1266,9 @@ function grantCard(g) {
 async function refreshSignoffs() {
   const [list, grants] = await Promise.all([invoke('signoffs'), invoke('grants')])
   list.sort((a, b) => b.created_at - a.created_at)
+  await Promise.all(list.filter((s) => s.state === 'request-received').map(async (s) => {
+    s.cards = await invoke('signoff_cards', { id: s.id })
+  }))
   $('signoff-list').replaceChildren(...list.map(signoffCard))
   $('signoffs-empty').hidden = list.length > 0
   grants.sort((a, b) => b.created_at - a.created_at)

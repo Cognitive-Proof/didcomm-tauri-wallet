@@ -21,6 +21,8 @@ use crate::sdjwt::{sha256_b64url, SdJwt};
 pub const SHA_256: &str = "sha-256";
 /// Longer values than this are not for a person to read.
 const MAX_TEXT: usize = 300;
+pub const CONSENT_TRANSACTION: &str = "urn:consent-o-tron:transaction:consent:1";
+pub const WITHDRAWAL_TRANSACTION: &str = "urn:consent-o-tron:transaction:withdrawal:1";
 const HASHES_ALG: &str = "transaction_data_hashes_alg";
 
 /// A type of transaction: what it is to a person, and all that one of them may say.
@@ -67,7 +69,7 @@ impl TransactionType {
         self
     }
 
-    /// The types we know of: walt.id's payment and account access.
+    /// The types we know of: walt.id's payment and account access, and the Consent Registry's consent and withdrawal.
     ///
     /// Not the EU's payments (`urn:eudi:sca:payment:1`): with those the wallet also signs by which two means it made sure of
     /// the person, for that payment.
@@ -81,6 +83,19 @@ impl TransactionType {
             Self::new("org.waltid.transaction-data.account-access", "Access to an account")
                 .with("account_identifier", "Account", FieldKind::Text)
                 .with("access_scope", "Access to", FieldKind::Text),
+            // The Consent Registry's: a consent given with an mdoc, which the registry keeps, and its withdrawal
+            Self::new(CONSENT_TRANSACTION, "Consent")
+                .with("statement", "You say", FieldKind::Text)
+                .with("media", "File", FieldKind::Text)
+                .with("media_sha256", "File's SHA-256", FieldKind::Text)
+                .with("asked_by", "Asked by", FieldKind::Text)
+                .with_optional("terms", "Terms", FieldKind::Text)
+                .with("credential", "Consent credential", FieldKind::Text)
+                .with("credential_sha256", "Its SHA-256", FieldKind::Text),
+            Self::new(WITHDRAWAL_TRANSACTION, "Withdrawal of a consent")
+                .with("statement", "You no longer say", FieldKind::Text)
+                .with("media", "File", FieldKind::Text)
+                .with("credential", "Consent credential", FieldKind::Text),
         ]
     }
 }

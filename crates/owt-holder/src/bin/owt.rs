@@ -70,6 +70,8 @@ commands:
   signoffs                      list sign-off requests: what to sign, under which delegation, and how they ended
   approve <signoff> [enrollment]
                                 sign (or grant) with a signing certificate (default: the newest that fits)
+  approve-card <signoff> <credential>
+                                sign in, or sign a consent, with an identity card instead of a certificate
   decline-signoff <id> [reason] decline a sign-off request
   grants                        list delegations we granted, with notices of what was signed under them
   revoke-grant <grant> [reason] revoke a delegation we granted
@@ -476,6 +478,13 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             };
             agent.approve_signoff(&id, enrollment.as_deref()).await?;
             println!("approved");
+        }
+        "approve-card" => {
+            let [id, card] = rest.as_slice() else { bail!("approve-card <signoff> <credential>") };
+            let id = find_id("sign-off", agent.signoffs().into_iter().map(|s| s.id), id)?;
+            let card = find_id("credential", agent.signoff_cards(&id)?.into_iter().map(|c| c.id), card)?;
+            agent.approve_signoff_with_card(&id, &card).await?;
+            println!("approved, showing your name from the card");
         }
         "decline-signoff" => {
             let [id, reason @ ..] = rest.as_slice() else { bail!("decline-signoff <id> [reason]") };

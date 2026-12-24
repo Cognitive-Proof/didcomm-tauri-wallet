@@ -533,6 +533,17 @@ async fn approve_signoff(wallet: State<'_, Wallet>, id: String, enrollment: Opti
     agent(&wallet).await?.approve_signoff(&id, enrollment.as_deref()).await.map(|s| s.public()).map_err(err)
 }
 
+/// The identity cards that can answer a sign-off request instead of a certificate.
+#[tauri::command]
+async fn signoff_cards(wallet: State<'_, Wallet>, id: String) -> CmdResult<Vec<CredentialSummary>> {
+    agent(&wallet).await?.signoff_cards(&id).map_err(err)
+}
+
+#[tauri::command]
+async fn approve_signoff_with_card(wallet: State<'_, Wallet>, id: String, credential: String) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_signoff_with_card(&id, &credential).await.map(|s| s.public()).map_err(err)
+}
+
 #[tauri::command]
 async fn decline_signoff(wallet: State<'_, Wallet>, id: String, reason: Option<String>) -> CmdResult<Value> {
     agent(&wallet).await?.decline_signoff(&id, reason.as_deref()).await.map(|s| s.public()).map_err(err)
@@ -639,6 +650,8 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             trqp_query,
             signoffs,
             approve_signoff,
+            signoff_cards,
+            approve_signoff_with_card,
             decline_signoff,
             grants,
             revoke_grant,
