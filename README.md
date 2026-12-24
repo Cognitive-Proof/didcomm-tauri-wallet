@@ -431,10 +431,30 @@ has only a key's name and its public half, and the wallet waits while the person
 key is not on this device any more, as after restoring a backup on another phone, is marked (`key_lost`) and not offered to
 verifiers: it has to be issued again.
 
-**No app does this yet**: there is no `KeyChip` for a real chip, only `StandInChip`, for tests, which protects nothing.
-With `OWT_STAND_IN_CHIP=1`, the wallets of `owt-issuer`'s tests use it. Nor do we tell issuers where keys are (key
+The Android app does this ([`apps/wallet/keystore`](apps/wallet/keystore/src/lib.rs)); there is nothing for iPhones yet. For tests there is `StandInChip`,
+which protects nothing: with `OWT_STAND_IN_CHIP=1`, the wallets of `owt-issuer`'s tests use it. We don't tell issuers where keys are (key
 attestations). Keys for DIDComm, for credentials that come over it and for CAWG certificates are Ed25519, and stay in the
 wallet file.
+
+### Android
+
+The app needs Android 11 or later, and a screen lock before it takes credentials by OpenID4VCI. It takes Android's SDK and NDK,
+JDK 17 and `rustup target add aarch64-linux-android`; with `ANDROID_HOME`, `NDK_HOME` and `JAVA_HOME` set:
+
+```bash
+cd apps/wallet/src-tauri
+cargo tauri android build --debug --apk --target aarch64
+```
+
+- Credential keys are in the Keystore, and sign only after a fingerprint, a face or the screen lock. One approval is good for
+  10 seconds, so that an issuer can give several copies. If the screen lock is taken off, Android drops the keys, and the
+  credentials have to be issued again.
+- The wallet file's key is encrypted with a Keystore key. The system's own backups are off for the app.
+- To try it without a real issuer: `cargo run -p owt-issuer --example phone`.
+
+What it lacks: backups (the app can't write to the places that Android's file dialog gives), key attestations, a notice when
+messages arrive while it is closed, and a signing key for releases. An offer whose approval the person cancels is used up, as the
+issuer's code has been redeemed by then: they need a new one.
 
 ### Backups
 
@@ -531,14 +551,14 @@ the Credo peer isn't installed.
   loopback address; issuers that only allow claimed `https` redirects need a universal link, which needs a hosted
   domain. The camera scanner needs a camera the system webview lets the app use.
 - **Keys at rest**: keys are decrypted into memory for the life of the agent (secrets are zeroized when dropped, but
-  the process holds them); no app has hardware-backed keys (Secure Enclave, StrongBox, TPM) yet, though the wallet is
-  ready for them for credentials (see above). DIDComm doesn't use their curves. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
+  the process holds them); only the Android app has hardware-backed keys, and only for
+  credentials (see above). DIDComm doesn't use their curves. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
 - **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of `ecdsa-sd-2023` credentials and trust
   registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
-- Mobile builds (Tauri iOS/Android) of the app.
+- An iOS build of the app, and what the Android one lacks (see [Android](#android)).
 
 ## License
 

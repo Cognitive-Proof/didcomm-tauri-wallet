@@ -7,6 +7,18 @@ const dialog = window.__TAURI__.dialog
 
 const $ = (id) => document.getElementById(id)
 
+/** Bytes to a command. Android's web view can't pass them on as they are: they would go as a list of numbers in JSON. */
+async function invokeBytes(command, bytes, options) {
+  if (!/Android/.test(navigator.userAgent)) return invoke(command, bytes, options)
+  const url = await new Promise((resolve, reject) => {
+    const reader = new FileReader()
+    reader.onload = () => resolve(reader.result)
+    reader.onerror = () => reject(reader.error)
+    reader.readAsDataURL(new Blob([bytes]))
+  })
+  return invoke(command, { base64: url.slice(url.indexOf(',') + 1) }, options)
+}
+
 /** An element with text and classes; children appended. */
 function el(tag, { text, cls, attrs } = {}, ...children) {
   const node = document.createElement(tag)
@@ -407,7 +419,7 @@ async function startScan() {
       const rgba = context.getImageData(0, 0, width, height).data
       const luma = new Uint8Array(width * height)
       for (let i = 0; i < luma.length; i++) luma[i] = (rgba[4 * i] * 77 + rgba[4 * i + 1] * 150 + rgba[4 * i + 2] * 29) >> 8
-      const text = await invoke('scan_frame', luma, { headers: { width: String(width), height: String(height) } })
+      const text = await invokeBytes('scan_frame', luma, { headers: { width: String(width), height: String(height) } })
       if (text && scanTimer) await scanned(text)
     } catch (e) {
       $('scan-status').textContent = String(e)
@@ -417,7 +429,7 @@ async function startScan() {
   }, 300)
 }
 async function scanImageBytes(bytes) {
-  const text = await invoke('scan_image', bytes)
+  const text = await invokeBytes('scan_image', bytes)
   if (!text) throw 'No QR code found in the image'
   await scanned(text)
 }
@@ -1346,7 +1358,7 @@ async function refreshSettings() {
     : 'No mediator: peers can only reply on connections this wallet opened.'
   $('reach').textContent = status.endpoint ? `Listening on ${status.endpoint}` : m ? 'Reachable through the mediator' : 'Not reachable: set a mediator'
   const methods = status.unlock_methods
-  const words = { keychain: "this computer's keychain", passphrase: 'its passphrase' }
+  const words = { keychain: "this device's keychain", passphrase: 'its passphrase' }
   $('unlock-status').textContent = `Opens with ${methods.map((k) => words[k] ?? k).join(' or ')}.`
   const inKeychain = methods.includes('keychain')
   $('keychain-toggle').textContent = inKeychain ? 'Take the key out of the keychain' : 'Keep the key in the keychain'
@@ -1484,7 +1496,7 @@ $('passphrase-form').addEventListener('submit', async (e) => {
 })
 
 $('passphrase-remove').addEventListener('click', async () => {
-  if (!confirm('Remove the passphrase? The wallet then opens only on this computer, from its keychain.')) return
+  if (!confirm('Remove the passphrase? The wallet then opens only on this device, from its keychain.')) return
   try {
     await invoke('remove_passphrase')
     await refreshSettings()

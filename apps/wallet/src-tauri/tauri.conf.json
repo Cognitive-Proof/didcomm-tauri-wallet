@@ -23,6 +23,9 @@
   },
   "bundle": {
     "active": true,
+    "android": {
+      "minSdkVersion": 30
+    },
     "targets": "all",
     "icon": [
       "icons/32x32.png",
@@ -34,6 +37,18 @@
   },
   "plugins": {
     "deep-link": {
+      "mobile": [
+        {
+          "scheme": [
+            "openid-credential-offer",
+            "haip-vci",
+            "openid4vp",
+            "haip-vp",
+            "org.openwallet.owt"
+          ],
+          "appLink": false
+        }
+      ],
       "desktop": {
         "schemes": [
           "openid-credential-offer",

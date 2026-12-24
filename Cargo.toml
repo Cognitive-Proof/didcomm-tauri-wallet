@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "crates/owt-holder", "crates/owt-issuer", "crates/owt-verifier", "apps/wallet/src-tauri"]
+members = ["crates/owt-didcomm", "crates/owt-vc", "crates/owt-agent", "crates/owt-holder", "crates/owt-issuer", "crates/owt-verifier", "apps/wallet/keystore", "apps/wallet/src-tauri"]
 
 [workspace.package]
 version = "0.1.0"

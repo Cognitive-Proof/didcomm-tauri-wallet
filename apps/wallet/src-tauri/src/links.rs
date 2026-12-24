@@ -5,9 +5,12 @@
 //! The OS can hand over a link before the wallet is open: links wait in [`Links`] until the window takes them
 //! (`take_links`, after `links-waiting`).
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 use std::time::Duration;
 
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
 use owt_holder::oid4vci::{self, LoopbackRedirect};
 use owt_holder::protocols::{GOAL_CODE_ISSUE, GOAL_CODE_REQUEST_PROOF};
 use owt_holder::{oid4vp, Agent, OutOfBandInvitation};
@@ -109,7 +112,7 @@ pub async fn sign_in_openid_offer<R: Runtime>(app: AppHandle<R>, wallet: State<'
     let agent = agent(&wallet).await?;
     let redirect = LoopbackRedirect::bind().await.map_err(err)?;
     let url = agent.begin_openid_sign_in(&id, &redirect.redirect_uri()).await.map_err(err)?;
-    open_in_browser(&url)?;
+    open_in_browser(&app, &url)?;
     tauri::async_runtime::spawn(async move {
         let outcome = match tokio::time::timeout(SIGN_IN_WAIT, redirect.wait()).await {
             Ok(Ok(back)) => agent.complete_openid_sign_in(&back).await.map_err(err),
@@ -126,7 +129,7 @@ pub async fn sign_in_openid_offer<R: Runtime>(app: AppHandle<R>, wallet: State<'
 }
 
 /// Open a web page in the user's default browser.
-fn open_in_browser(url: &str) -> CmdResult<()> {
+fn open_in_browser<R: Runtime>(_app: &AppHandle<R>, url: &str) -> CmdResult<()> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {
         return Err("only web pages are opened".into());
     }
@@ -134,26 +137,44 @@ fn open_in_browser(url: &str) -> CmdResult<()> {
         // Tests: the page is fetched by the test instead
         return Ok(());
     }
-    #[cfg(target_os = "macos")]
-    let mut command = std::process::Command::new("open");
-    #[cfg(target_os = "windows")]
-    let mut command = {
-        let mut c = std::process::Command::new("rundll32");
-        c.arg("url.dll,FileProtocolHandler");
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut command = std::process::Command::new("xdg-open");
-    command.arg(url).spawn().map(|_| ()).map_err(|e| format!("couldn't open the browser: {e}"))
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_opener::OpenerExt;
+        _app.opener().open_url(url, None::<&str>).map_err(|e| format!("couldn't open the browser: {e}"))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        #[cfg(target_os = "macos")]
+        let mut command = std::process::Command::new("open");
+        #[cfg(target_os = "windows")]
+        let mut command = {
+            let mut c = std::process::Command::new("rundll32");
+            c.arg("url.dll,FileProtocolHandler");
+            c
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let mut command = std::process::Command::new("xdg-open");
+        command.arg(url).spawn().map(|_| ()).map_err(|e| format!("couldn't open the browser: {e}"))
+    }
 }
 
 // ---- QR codes
 
+/// The bytes the window sent: as they are, or as `{ "base64": … }` where the web view can't do that (Android).
+fn bytes<'a>(request: &'a Request<'_>) -> CmdResult<Cow<'a, [u8]>> {
+    match request.body() {
+        InvokeBody::Raw(bytes) => Ok(Cow::Borrowed(bytes)),
+        InvokeBody::Json(value) => {
+            let text = value["base64"].as_str().ok_or("send the image as bytes")?;
+            STANDARD.decode(text).map(Cow::Owned).map_err(|_| "the image isn't base64".into())
+        }
+    }
+}
+
 /// Read a QR code from an image file's bytes (PNG or JPEG, as the raw request body).
 #[tauri::command]
 pub fn scan_image(request: Request<'_>) -> CmdResult<Option<String>> {
-    let InvokeBody::Raw(bytes) = request.body() else { return Err("send the image as bytes".into()) };
-    let image = image::load_from_memory(bytes).map_err(|e| format!("not an image this wallet reads: {e}"))?.to_luma8();
+    let image = image::load_from_memory(&bytes(&request)?).map_err(|e| format!("not an image this wallet reads: {e}"))?.to_luma8();
     let (width, height) = image.dimensions();
     Ok(decode(width as usize, height as usize, image.as_raw()))
 }
@@ -162,13 +183,13 @@ pub fn scan_image(request: Request<'_>) -> CmdResult<Option<String>> {
 /// headers.
 #[tauri::command]
 pub fn scan_frame(request: Request<'_>) -> CmdResult<Option<String>> {
-    let InvokeBody::Raw(luma) = request.body() else { return Err("send the frame as bytes".into()) };
+    let luma = bytes(&request)?;
     let header = |name: &str| request.headers().get(name).and_then(|v| v.to_str().ok()).and_then(|v| v.parse::<usize>().ok());
     let (Some(width), Some(height)) = (header("width"), header("height")) else { return Err("the frame's width and height are missing".into()) };
     if width.checked_mul(height) != Some(luma.len()) {
         return Err("the frame's size doesn't match its width and height".into());
     }
-    Ok(decode(width, height, luma))
+    Ok(decode(width, height, &luma))
 }
 
 /// The widest picture that is tried again at twice its size.

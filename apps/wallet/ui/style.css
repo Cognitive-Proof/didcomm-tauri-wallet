@@ -130,3 +130,23 @@ dialog pre { max-height: 60vh; overflow: auto; background: var(--bg); padding: 1
 .card.wide { grid-column: 1 / -1; }
 .asked { border-top: 1px solid var(--border); padding-top: 8px; margin-top: 4px; }
 .asked .reason { font-size: 15px; font-weight: 600; margin-bottom: 6px; }
+
+/* A phone: the tabs at the bottom, one column, and clear of the system's bars */
+@media (max-width: 640px) {
+  body { padding-top: env(safe-area-inset-top); }
+  .lock { height: calc(100vh - env(safe-area-inset-top)); }
+  .lock-card { width: min(360px, 92vw); }
+  .app { grid-template-columns: 1fr; grid-template-rows: 1fr auto; height: calc(100vh - env(safe-area-inset-top)); }
+  .sidebar { order: 1; flex-direction: row; border-right: none; border-top: 1px solid var(--border); padding: 4px 4px calc(4px + env(safe-area-inset-bottom)); }
+  .brand, .reach { display: none; }
+  .tab { flex: 1; justify-content: center; padding: 10px 2px; font-size: 12px; min-width: 0; }
+  .badge { margin-left: 3px; padding: 0 5px; }
+  .content { padding: 14px; }
+  .page-head { flex-wrap: wrap; gap: 8px; }
+  .split { grid-template-columns: 1fr; }
+  .conversation { height: 70vh; }
+  .cards { grid-template-columns: 1fr; }
+  button { min-height: 40px; }
+  /* Smaller, and the system zooms in on the field */
+  input, textarea { font-size: 16px; }
+}
