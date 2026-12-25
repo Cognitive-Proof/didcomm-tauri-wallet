@@ -333,6 +333,19 @@ $('show-invite').addEventListener('click', () => {
   $('invite-result').hidden = true
 })
 
+// Whether a link has one of these schemes, or an https link's parameters pass `test` (as the wallet itself decides)
+function linkIs(text, schemes, test) {
+  try {
+    const url = new URL(text.trim())
+    return schemes.includes(url.protocol.slice(0, -1)) || test((name) => url.searchParams.has(name))
+  } catch {
+    return false
+  }
+}
+const isOfferLink = (text) => linkIs(text, ['openid-credential-offer', 'haip-vci'], (has) => has('credential_offer') || has('credential_offer_uri'))
+const isRequestLink = (text) =>
+  linkIs(text, ['openid4vp', 'haip-vp', 'eudi-openid4vp', 'mdoc-openid4vp'], (has) => has('client_id') && (has('request_uri') || has('request') || has('dcql_query')))
+
 // A credential offer, a presentation request, or the issuer's answer to a sign-in: whatever the link is
 async function openOfferLink(link) {
   const opened = await invoke('open_link', { link })
