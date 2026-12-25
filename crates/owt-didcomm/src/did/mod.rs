@@ -93,7 +93,7 @@ impl DidDoc {
             let id = service
                 .get("id")
                 .and_then(Value::as_str)
-                .map(&abs)
+                .map(abs)
                 .unwrap_or_else(|| format!("{did}#service-{index}"));
             let endpoints: Vec<&Value> = match service.get("serviceEndpoint") {
                 Some(Value::Array(items)) => items.iter().collect(),
