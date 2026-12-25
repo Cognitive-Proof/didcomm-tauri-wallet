@@ -1,7 +1,7 @@
 # Open Wallet Tauri
 
-A DIDComm v2 and OpenID4VC wallet agent in pure Rust, meant to sit behind a Tauri app. No AnonCreds. No UI yet: a command
-line wallet (`owt`) stands in for one.
+A DIDComm v2 and OpenID4VC wallet in pure Rust: an agent, a Tauri app over it for the desktop (and
+[Android](#android)), and a command line wallet (`owt`). No AnonCreds.
 
 It is tested for interop against [Credo](https://github.com/openwallet-foundation/credo-ts) 0.8
 (`@credo-ts/node`), the DIDComm stack under Bifold, at the versions Bifold pins.
@@ -18,6 +18,8 @@ It is tested for interop against [Credo](https://github.com/openwallet-foundatio
 | `crates/owt-issuer` | The issuer's side, for services on that framework: Issue Credential 2.0 over DIDComm and OpenID4VCI 1.0, status lists and revocation. See [Issuing credentials](#issuing-credentials) |
 | `apps/wallet` | The desktop wallet: a Tauri 2 shell (`src-tauri`, crate `owt-wallet`) over the agent, with a plain HTML/JS UI (`ui`, no build step): unlock, connections and chat, mediator, credential offers and proof requests (DIDComm and OpenID4VC links), credentials, backups, wallet-file security |
 | `interop/credo` | A Credo peer (also an issuer, verifier or mediator, over DIDComm and OpenID4VC) with a JSON control API that the interop tests drive |
+| `interop/trqp` | A trust registry for the TRQP tests |
+| `interop/utopia` | A service made with Utopia World's `utopia-didcomm-kit`, for the [selective disclosure](#selective-disclosure-credentials-utopia-world) tests, and the app's window in a browser, to test it scanning QR codes |
 
 ## What works with Credo
 
@@ -97,7 +99,7 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
     GET or POST) and checked: signed with a key of the DID its `client_id` names (`decentralized_identifier:`); or
     by an X.509 certificate (`x509_san_dns:`, whose DNS name the certificate must hold and the `response_uri` must
     be on, or `x509_hash:`, the certificate's hash), whose `x5c` chain must lead to a certificate the user trusts
-    (Settings → Trusted verifiers, or `owt trust`), checked for validity and CA constraints; or unsigned only from a
+    (Settings → Trusted certificates, or `owt trust`), checked for validity and CA constraints; or unsigned only from a
     `redirect_uri:` client whose answer goes back to that URI. An untrusted verifier is refused with the CA to
     trust. The DCQL query is answered with
     only the claims asked for and a Key Binding JWT for the verifier's `client_id` and nonce, by `direct_post` or
@@ -128,6 +130,26 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
   - A credential known to be revoked or suspended isn't offered to verifiers (DCQL, Presentation Exchange,
     OpenID4VP). A list that can't be fetched keeps the last known status and records why. Lists are cached as long as
     the issuer says (`ttl`, `exp`), else five minutes
+
+## Selective-disclosure credentials: Utopia World
+
+The wallet takes and shows W3C VC 2.0 credentials signed with the Data Integrity cryptosuite `ecdsa-sd-2023`, as the
+services of [Utopia World](https://utopia-world.dev) issue them (`crates/owt-vc/src/sdvc.rs`, `crates/owt-holder/src/sdvc.rs`):
+
+- Issue Credential 2.0 and Present Proof 2.0 over DIDComm v2, with the `utopia/sd-vc-*@v1` and `utopia/sd-vp-*@v1`
+  attachments. The credential must be the one offered
+- A presentation shows the fields asked for, plus those that every presentation shows: issuer, validity, status entry and
+  holder ID. The wallet lists them all first. It is signed `eddsa-rdfc-2022`
+- All of these credentials are bound to one standing did:key of the wallet, so verifiers can link them
+- Their services answer through a mediator, so set one up first (Settings → Mediator)
+
+The tests need Utopia World's repositories beside this one, with `utopia-didcomm-kit` built, and a MongoDB. Without them they
+are skipped, unless `OWT_REQUIRE_UTOPIA=1`:
+
+```bash
+docker run -d --rm --name owt-interop-mongo -p 127.0.0.1:27100:27017 mongo:8
+cargo test -p owt-holder --test utopia_interop
+```
 
 ## Signing certificates from a CAWG CA
 
@@ -492,7 +514,8 @@ cd apps/wallet/src-tauri && cargo tauri dev  # or: cargo run -p owt-wallet
 The wallet file lives in the app data folder (`~/Library/Application Support/org.openwallet.owt/wallet.owt` on
 macOS); `OWT_WALLET=path` uses another one. It opens from the keychain on its own, or asks for the passphrase.
 Without a mediator (Settings) the app is reachable only if it listens itself, for local testing:
-`OWT_BIND=127.0.0.1:7070`. `OWT_LOG=debug` for logs. `cargo tauri build` makes the installer.
+`OWT_BIND=127.0.0.1:7070`. `OWT_LOG=debug` for logs. `cargo tauri build` makes the
+[installer](#giving-the-app-to-a-tester-macos).
 
 For a mediator, the app works with
 [didcomm-mediator-durable-object](https://github.com/Cognitive-Proof/didcomm-mediator-durable-object), a Cloudflare
@@ -508,21 +531,41 @@ The app opens `openid-credential-offer://`, `haip-vci://`, `openid4vp://` and `h
 anywhere (and its own `org.openwallet.owt:` scheme). On macOS this needs the bundled app (`cargo tauri build`):
 the schemes are in its Info.plist. Windows and Linux register them when the app runs. A link that comes while the
 wallet is locked waits until it is open. Requests → Scan QR code reads a QR code from the camera or from an image
-(chosen, or pasted into the link box). An offer that needs a sign-in opens the issuer's page in the default
+(chosen, or pasted into the link box). Links and invitations can also be pasted, under Requests → Paste a link or
+Connections → Accept invitation. An offer that needs a sign-in opens the issuer's page in the default
 browser, and the wallet fetches the credential when the browser comes back.
 
 `cargo test -p owt-wallet` drives the app's commands (Tauri's mock runtime, the same IPC the UI uses) against a
 Credo peer: unlock, connect, chat, accept a JSON-LD credential, answer a Presentation Exchange request, and checks
 the file on disk is encrypted; and QR codes, links, the sign-in flow and trusted X.509 verifiers. It skips when
-the Credo peer isn't installed.
+the Credo peer isn't installed. No test in CI runs the window's own JavaScript (`apps/wallet/ui`): after changing it, try
+it in the app.
+
+#### Giving the app to a tester (macOS)
+
+```bash
+cd apps/wallet/src-tauri
+APPLE_SIGNING_IDENTITY="-" cargo tauri build --bundles app,dmg
+```
+
+The installer is `target/release/bundle/dmg/Open Wallet_<version>_<arch>.dmg`, for the kind of Mac it was built on.
+`APPLE_SIGNING_IDENTITY="-"` signs the whole app ad hoc. Without it the app's signature isn't valid (`codesign --verify
+--deep --strict` fails), and macOS may call a downloaded copy damaged.
+
+An ad hoc signature isn't notarized: that takes a Developer ID certificate. So the tester has to:
+
+1. Open the app once, then allow it with System Settings → Privacy & Security → Open Anyway
+2. Create a wallet, and paste a mediator invitation into Settings → Mediator. Each invitation is for one wallet, and
+   expires (after 72 hours, by default)
+3. To get a signing certificate, add the CA's root under Settings → Trusted certificates, trusted for signing certificates
 
 ## Not yet
 
 - **Acting as a mediator** ourselves (we are a mediation client only). More than one mediator at a time.
 - **Reusable invitations** don't move to a new mediator: their DID is in the invitation, so it stays registered at
   the mediator it names (kept as a retired mediator, still picked up from).
-- **More credential formats**: Data Integrity (`DataIntegrityProof` cryptosuites such as `eddsa-rdfc-2022`), BBS+
-  selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc proximity exchange. Issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
+- **More credential formats**: the wallet takes no credentials with a Data Integrity cryptosuite other than
+  `ecdsa-sd-2023` (`owt-vc` itself also signs and verifies `eddsa-rdfc-2022` and `ecdsa-rdfc-2019`); BBS+ selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc proximity exchange. Issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
   CWT list signed with a DID (Credo signs CWT lists only with X.509), separate trusted certificates for status
   lists, and status lists for X.509 issuers of JSON-LD credentials.
 - **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
