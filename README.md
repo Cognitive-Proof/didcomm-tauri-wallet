@@ -193,6 +193,9 @@ CAWG Sign-off 1.0 ([did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o
 - Invitations with goal code `cawg.signoff` or `cawg.delegate`, from a link, a QR code or the Certificates tab. The
   wallet connects on the requester's WebSocket, pings, and shows the `request`: the asset (thumbnail, hash), the
   purpose, the assertions it will sign over, the roles, any consent credential and private terms, any delegation
+- Who asks: the requester signs its `request` with a key of its did:web (`requester-proof`), and only then does the wallet
+  show the host as verified. Without a proof, or when the host can't be asked for its keys, it warns that nothing shows
+  who asks. A proof that is wrong refuses the request (`…requester-unverified`)
 - `direct`: approving sends `consent` (the certificate chain, a proof by its key, the consent credential cosigned
   with `eddsa-jcs-2022`). The `sign-request` that follows is signed only if its COSE `Sig_structure` is
   `cawg.x509.cose` with EdDSA, references exactly the announced assertions plus a hard binding, has the requested

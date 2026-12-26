@@ -11,7 +11,7 @@ use owt_didcomm::did::DidDoc;
 use serde_json::Value;
 use url::Url;
 
-use crate::error::{problem, AgentError, Result};
+use crate::error::{problem, Result};
 
 const MAX_DID_DOCUMENT_BYTES: usize = 256 * 1024;
 /// How long a peer's did:web document is used before it is fetched again, and how long a failure to fetch it is.
@@ -209,8 +209,15 @@ impl Web {
 
     /// The DID document of a did:web.
     pub async fn did_web(&self, did: &str) -> Result<DidDoc> {
-        let document = self.did_web_document(self.hosts.locate(did_web_url(did)?.as_str())?, did).await?;
-        DidDoc::from_json(did, &document).map_err(AgentError::from)
+        self.did_web_answer(did).await?
+    }
+
+    /// As [`Self::did_web`], but tells a host that can't be asked (the outer error) from one that answers with something
+    /// that is not the DID's document (the inner one).
+    pub async fn did_web_answer(&self, did: &str) -> Result<Result<DidDoc>> {
+        let url = self.hosts.locate(did_web_url(did)?.as_str())?;
+        let body = self.fetch_did_document(&url).await?;
+        Ok(did_document(&url, did, &body).and_then(|document| Ok(DidDoc::from_json(did, &document)?)))
     }
 
     /// As [`Self::did_web`], for a peer's DID, which each of its messages asks for: kept for a few minutes.
@@ -238,13 +245,22 @@ impl Web {
     }
 
     async fn did_web_document(&self, url: Url, did: &str) -> Result<Value> {
-        let body = self.fetch(url.clone(), "application/did+json, application/did+ld+json, application/json", MAX_DID_DOCUMENT_BYTES).await?;
-        let document: Value = serde_json::from_slice(&body).map_err(|_| problem(format!("{url} is not JSON")))?;
-        if document.get("id").and_then(Value::as_str) != Some(did) {
-            return Err(problem(format!("the DID document at {url} is not that of {did}")));
-        }
-        Ok(document)
+        let body = self.fetch_did_document(&url).await?;
+        did_document(&url, did, &body)
     }
+
+    async fn fetch_did_document(&self, url: &Url) -> Result<Vec<u8>> {
+        self.fetch(url.clone(), "application/did+json, application/did+ld+json, application/json", MAX_DID_DOCUMENT_BYTES).await
+    }
+}
+
+/// What `url` answered, if it is the document of `did`.
+fn did_document(url: &Url, did: &str, body: &[u8]) -> Result<Value> {
+    let document: Value = serde_json::from_slice(body).map_err(|_| problem(format!("{url} is not JSON")))?;
+    if document.get("id").and_then(Value::as_str) != Some(did) {
+        return Err(problem(format!("the DID document at {url} is not that of {did}")));
+    }
+    Ok(document)
 }
 
 #[cfg(test)]

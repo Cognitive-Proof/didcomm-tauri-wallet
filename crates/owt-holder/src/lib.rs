@@ -22,6 +22,7 @@ pub mod mediation;
 pub mod oid4vci;
 pub mod oid4vp;
 pub mod sdvc;
+pub mod requester;
 pub mod signoff;
 pub mod status;
 mod storage;
@@ -41,6 +42,7 @@ pub use error::{AgentError, Result};
 pub use mediation::Migration;
 pub use oid4vci::{AttestedBy, Attester, OpenIdOffer, OpenIdOfferState};
 pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
+pub use requester::RequesterCheck;
 pub use signoff::{Grant, Signoff, SignoffState};
 pub use store::{
     BasicMessageRecord, Connection, ConnectionRole, ConnectionState, CredentialExchange, CredentialExchangeState, CredentialFormat,
