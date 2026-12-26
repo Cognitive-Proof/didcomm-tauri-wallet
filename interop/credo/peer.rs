@@ -29,6 +29,12 @@ impl Credo {
         Self::start_with(&["--mediator"]).await
     }
 
+    /// A mediator listening on `port`, which peers reach on `told`.
+    #[allow(dead_code)]
+    pub async fn start_mediator_behind(port: u16, told: u16) -> Option<Self> {
+        Self::start_with(&["--mediator", &format!("--didcomm={port},{told}")]).await
+    }
+
     /// Credo as holder: it takes offers when told to.
     pub async fn start_holder() -> Option<Self> {
         Self::start_with(&["--holder"]).await

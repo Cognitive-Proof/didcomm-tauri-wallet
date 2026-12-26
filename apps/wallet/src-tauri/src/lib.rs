@@ -178,8 +178,12 @@ async fn start<R: Runtime>(app: &AppHandle<R>, agent: &Agent) {
     let agent = agent.clone();
     tauri::async_runtime::spawn(async move {
         agent.resume_live_delivery().await;
+        let mut picked_up = std::time::Instant::now();
         loop {
-            if agent.mediation().is_some() && !agent.live_delivery_connected() {
+            // Now and then with live delivery too: the mediator may have stopped pushing, and neither side would know
+            let due = !agent.live_delivery_connected() || picked_up.elapsed() >= LIVE_PICKUP_INTERVAL;
+            if agent.mediation().is_some() && due {
+                picked_up = std::time::Instant::now();
                 if let Err(e) = agent.pickup().await {
                     tracing::debug!("pickup: {e}");
                 }
@@ -188,6 +192,9 @@ async fn start<R: Runtime>(app: &AppHandle<R>, agent: &Agent) {
         }
     });
 }
+
+/// How often to pick up although the mediator pushes messages to us.
+const LIVE_PICKUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
 /// How often to pick up from a mediator without live delivery: `OWT_PICKUP_SECONDS`, else 20 s.
 pub fn pickup_interval() -> std::time::Duration {

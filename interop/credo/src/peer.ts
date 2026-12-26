@@ -82,8 +82,10 @@ async function freePort(): Promise<number> {
 
 const isMediator = process.argv.includes('--mediator')
 const isHolder = process.argv.includes('--holder')
-const didcommPort = await freePort()
-const didcommEndpoint = `${isMediator ? 'ws' : 'http'}://127.0.0.1:${didcommPort}`
+// --didcomm=<port>,<port to tell peers>: for a test that puts something between
+const [givenPort, toldPort] = process.argv.find((arg) => arg.startsWith('--didcomm='))?.slice('--didcomm='.length).split(',').map(Number) ?? []
+const didcommPort = givenPort ?? (await freePort())
+const didcommEndpoint = `${isMediator ? 'ws' : 'http'}://127.0.0.1:${toldPort ?? didcommPort}`
 // OpenID4VCI issuer (and OpenID4VP verifier) endpoints, served by Express
 const openidPort = await freePort()
 // localhost, not 127.0.0.1: the verifier's X.509 certificate names it (a DNS name), and the answer must go there

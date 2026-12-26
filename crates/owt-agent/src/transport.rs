@@ -5,7 +5,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message as Frame, WebSocket, WebSocketUpgrade};
@@ -27,6 +29,16 @@ const MAX_MESSAGE_BYTES: usize = 10 * 1024 * 1024;
 
 /// Messages of one socket that wait to be handled. More make the peer wait.
 const MAX_WAITING: usize = 32;
+
+/// How long opening a WebSocket may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// When to ping a WebSocket of ours: first after one interval, and never in a burst to catch up.
+fn pings(every: Duration) -> tokio::time::Interval {
+    let mut pings = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    pings.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    pings
+}
 
 /// A message in a request: refused, answered in the response if the peer asks for that, or accepted.
 async fn inbound(State(agent): State<Agent>, body: Bytes) -> Response {
@@ -203,21 +215,31 @@ impl WsPool {
         let mut auth = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| fail())?;
         auth.set_sensitive(true);
         request.headers_mut().insert("authorization", auth);
-        let (mut socket, _) = tokio::time::timeout(std::time::Duration::from_secs(10),
+        let (mut socket, _) = tokio::time::timeout(CONNECT_TIMEOUT,
             tokio_tungstenite::connect_async(request)).await.map_err(|_| fail())?.map_err(|_| fail())?;
         let (tx, mut rx) = mpsc::channel::<String>(16);
         let weak_tx = tx.downgrade();
         self.of_connections.lock().unwrap().insert(id.to_owned(), tx);
         let weak = std::sync::Arc::downgrade(&agent.inner);
         let id = id.to_owned();
+        let mut pings = pings(agent.inner.ping_every);
         tokio::spawn(async move {
+            let mut heard = true;
             loop {
                 tokio::select! {
+                    _ = pings.tick() => {
+                        if !std::mem::replace(&mut heard, false) {
+                            tracing::debug!(%url, "WebSocket silent");
+                            break;
+                        }
+                        if socket.send(WsMessage::Ping(Default::default())).await.is_err() { break }
+                    }
                     outgoing = rx.recv() => {
                         let Some(text) = outgoing else { break };
                         if socket.send(WsMessage::Text(text.into())).await.is_err() { break }
                     }
                     incoming = socket.next() => {
+                        heard = true;
                         let data = match incoming {
                             Some(Ok(WsMessage::Text(text))) if text.len() <= 1024 * 1024 => text.as_bytes().to_vec(),
                             Some(Ok(WsMessage::Ping(_) | WsMessage::Pong(_))) => continue,
@@ -240,7 +262,8 @@ impl WsPool {
                     agent.inner.hooks.connection_socket_lost(&id, url.as_str());
                 }
             }
-            let _ = socket.close(None).await;
+            // A dead one can't be told
+            let _ = tokio::time::timeout(CONNECT_TIMEOUT, socket.close(None)).await;
         });
         Ok(())
     }
@@ -256,28 +279,52 @@ impl WsPool {
     }
 
     async fn connect(&self, agent: &Agent, uri: &str) -> Result<mpsc::UnboundedSender<String>> {
-        let (socket, _) = tokio_tungstenite::connect_async(uri)
+        let (socket, _) = tokio::time::timeout(CONNECT_TIMEOUT, tokio_tungstenite::connect_async(uri))
             .await
+            .map_err(|_| AgentError::Send(format!("WebSocket to {uri}: no answer")))?
             .map_err(|e| AgentError::Send(format!("WebSocket to {uri}: {e}")))?;
         tracing::debug!(%uri, "WebSocket open");
         let (mut write, mut read) = socket.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         self.sockets.lock().unwrap().insert(uri.to_string(), tx.clone());
 
-        tokio::spawn(async move {
-            while let Some(payload) = rx.recv().await {
-                if write.send(WsMessage::Text(payload.into())).await.is_err() {
-                    break;
+        let heard = Arc::new(AtomicBool::new(true));
+        let mut pings = pings(agent.inner.ping_every);
+        let mut writer = tokio::spawn({
+            let heard = heard.clone();
+            async move {
+                loop {
+                    let frame = tokio::select! {
+                        payload = rx.recv() => match payload {
+                            Some(payload) => WsMessage::Text(payload.into()),
+                            None => break,
+                        },
+                        _ = pings.tick() => match heard.swap(false, Ordering::Relaxed) {
+                            true => WsMessage::Ping(Default::default()),
+                            false => break,
+                        },
+                    };
+                    if write.send(frame).await.is_err() {
+                        break;
+                    }
                 }
+                // Not waited for: a dead one can't be told
+                tokio::spawn(async move { tokio::time::timeout(CONNECT_TIMEOUT, write.close()).await });
             }
-            let _ = write.close().await;
         });
 
         let agent = agent.clone();
         let uri = uri.to_string();
         let reader_tx = tx.clone();
         tokio::spawn(async move {
-            while let Some(frame) = read.next().await {
+            loop {
+                // The writer ends first when the peer is silent, or can't be written to
+                let frame = tokio::select! {
+                    frame = read.next() => frame,
+                    _ = &mut writer => break,
+                };
+                let Some(frame) = frame else { break };
+                heard.store(true, Ordering::Relaxed);
                 let data = match frame {
                     Ok(WsMessage::Text(text)) => text.as_bytes().to_vec(),
                     Ok(WsMessage::Binary(bytes)) => bytes.to_vec(),
