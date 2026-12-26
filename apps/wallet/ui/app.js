@@ -1172,13 +1172,25 @@ function scopeText(scope) {
   return scope ? `${scope.production} · ${scope.domain} · ${(scope.uses ?? []).join(', ')}` : ''
 }
 
+/** Who asks: a host only when it is proven, since anyone can say that they are one. */
+function requesterLine(s) {
+  const claimed = s.request?.requester_did
+  if (!s.request) return null
+  if (s.requester?.state === 'verified') return el('div', { text: `Asked by ${s.requester.host} · verified` })
+  if (s.state !== 'request-received') return claimed ? el('div', { cls: 'muted small', text: `Asked by someone who said they are ${claimed} · not proven` }) : null
+  return el('div', { cls: 'warn' },
+    el('div', { text: 'Not proven who asks for this. Continue only if you know where the invitation came from.' }),
+    claimed ? el('div', { cls: 'small', text: `It says it is ${claimed}${s.requester?.reason ? `, but ${s.requester.reason}` : ''}.` }) : null)
+}
+
 function signoffCard(s) {
   const r = s.request ?? {}
   const d = r.delegation
   const parts = [
     el('span', { cls: 'kind', text: signoffKind[s.mode] ?? 'Sign-off' }),
     el('div', { cls: 'row' }, el('span', { cls: 'title', text: r.asset?.title || r.purpose || 'Sign-off request' }), el('span', { cls: 'state', text: signoffState[s.state] ?? s.state })),
-    el('div', { cls: 'muted small', text: `${r.requester_did ? `${shortDid(r.requester_did)} · ` : ''}${when(s.created_at)}` }),
+    el('div', { cls: 'muted small', text: when(s.created_at) }),
+    requesterLine(s),
   ]
   if (s.thumbnail) parts.push(el('img', { cls: 'signoff-thumb', attrs: { src: s.thumbnail, alt: 'The asset' } }))
   if (r.purpose && r.asset?.title) parts.push(el('div', { text: r.purpose }))

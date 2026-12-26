@@ -444,6 +444,11 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
                 if let Some(purpose) = body["purpose"].as_str() {
                     print!("  {purpose:?}");
                 }
+                match &s.requester {
+                    Some(owt_holder::RequesterCheck::Verified { host }) => print!("  asked by {host} (verified)"),
+                    _ if s.request.is_some() => print!("  asked by someone who says it is {}, which is not proven", body["requester_did"]),
+                    _ => {}
+                }
                 if let Some(title) = body["asset"]["title"].as_str() {
                     print!("  asset {title}");
                 }

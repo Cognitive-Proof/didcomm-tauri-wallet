@@ -21,7 +21,7 @@ mod saved;
 use std::time::Duration;
 
 use owt_holder::oid4vp::TrustUse;
-use owt_holder::{Agent, AgentConfig, Enrollment, EnrollmentState, SignoffState};
+use owt_holder::{Agent, AgentConfig, Enrollment, EnrollmentState, Hosts, RequesterCheck, SignoffState};
 use serde_json::{json, Value};
 
 struct Servers {
@@ -61,7 +61,9 @@ impl Servers {
 
     /// A wallet with a signing certificate for a fresh email, enrolled with an emailed code.
     async fn wallet(&self) -> (Agent, Enrollment) {
-        let agent = Agent::open(AgentConfig::default()).unwrap();
+        // A requester on this machine has a did:web that is only fetched when it is mapped
+        let hosts = self.requester.strip_prefix("http://").map(|host| Hosts::parse(&format!("{host}={}", self.requester)).unwrap());
+        let agent = Agent::open(AgentConfig { hosts: hosts.unwrap_or_default(), ..Default::default() }).unwrap();
         let root = self.http.get(format!("{}/ca.pem", self.ca)).send().await.unwrap().text().await.unwrap();
         agent.trust_certificate_for(&root, &[TrustUse::Signing]).unwrap();
         let email = format!("owt-{}@example.com", &uuid::Uuid::new_v4().to_string()[..8]);
@@ -111,6 +113,11 @@ impl Servers {
         (session, view["invitation_url"].as_str().unwrap().to_string())
     }
 
+    /// The requester, as the wallet shows it once it has proven its did:web.
+    fn verified(&self) -> Option<RequesterCheck> {
+        Some(RequesterCheck::Verified { host: self.requester.split_once("://").unwrap().1.into() })
+    }
+
     async fn session(&self, session: &str) -> Value {
         self.get(format!("{}/api/sessions/{session}", self.requester)).await
     }
@@ -158,6 +165,7 @@ async fn direct_signoff_with_and_without_consent() {
     let signoff = agent.accept_signoff_invitation(&invitation).await.unwrap();
     let shown = wait_state(&agent, &signoff.id, SignoffState::RequestReceived).await;
     assert_eq!(shown.mode.as_deref(), Some("direct"));
+    assert_eq!(shown.requester, s.verified());
     assert!(shown.blocker.is_none(), "{:?}", shown.blocker);
     assert!(shown.thumbnail.is_some());
     assert!(shown.request.as_ref().unwrap()["purpose"].is_string());
@@ -213,6 +221,7 @@ async fn delegation_notices_and_revocation() {
     let signoff = agent.accept_signoff_invitation(invitation).await.unwrap();
     let shown = wait_state(&agent, &signoff.id, SignoffState::RequestReceived).await;
     assert_eq!(shown.mode.as_deref(), Some("delegate"));
+    assert_eq!(shown.requester, s.verified());
     assert_eq!(shown.request.as_ref().unwrap()["delegation"]["scope"]["production"], SHOOT);
     agent.approve_signoff(&signoff.id, None).await.unwrap();
     wait_state(&agent, &signoff.id, SignoffState::Granted).await;
@@ -266,6 +275,7 @@ async fn a_remote_agent_signs_under_the_delegation() {
     let job = agent.accept_signoff_invitation(&invitation).await.unwrap();
     let shown = wait_state(&agent, &job.id, SignoffState::RequestReceived).await;
     assert_eq!(shown.mode.as_deref(), Some("delegated"));
+    assert_eq!(shown.requester, s.verified());
     assert!(shown.delegation.is_some() && shown.consent.is_some());
     assert!(shown.blocker.is_none(), "{:?}", shown.blocker);
     agent.approve_signoff(&job.id, None).await.unwrap();

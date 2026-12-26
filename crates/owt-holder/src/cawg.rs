@@ -164,7 +164,7 @@ fn problem(message: impl Into<String>) -> AgentError {
     AgentError::Protocol(message.into())
 }
 
-fn jcs(value: &Value) -> Result<Vec<u8>> {
+pub(crate) fn jcs(value: &Value) -> Result<Vec<u8>> {
     serde_json_canonicalizer::to_vec(value).map_err(|e| problem(format!("JCS: {e}")))
 }
 
@@ -179,9 +179,14 @@ fn statement(message: &Message) -> Result<Value> {
 }
 
 pub(crate) fn statement_of(message: &Message, statement_type: &str) -> Result<Value> {
+    statement_without(message, statement_type, &[PROOF, PRIOR_PROOF])
+}
+
+/// The statement about a message without its proofs: the attachments with these ids.
+pub(crate) fn statement_without(message: &Message, statement_type: &str, proofs: &[&str]) -> Result<Value> {
     let mut attachments = Map::new();
     for (n, a) in message.attachments.iter().flatten().enumerate() {
-        if matches!(a.id.as_deref(), Some(PROOF | PRIOR_PROOF)) {
+        if a.id.as_deref().is_some_and(|id| proofs.contains(&id)) {
             continue;
         }
         attachments.insert(a.id.clone().unwrap_or_else(|| format!("#{n}")), json!(digest(&a.data)?));

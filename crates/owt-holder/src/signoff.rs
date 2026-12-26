@@ -12,7 +12,7 @@
 //!   (the credentials' issuer), or as one who gives it, with a certificate or an identity card. Same messages
 //!
 //! A requester invites (goal code `cawg.signoff` or `cawg.delegate`), the wallet connects on its WebSocket and pings,
-//! and the requester sends its `request`, which waits for [`Agent::approve_signoff`] or [`Agent::decline_signoff`].
+//! and the requester sends its `request`. The wallet checks who asks (see [`crate::requester`]), and the request waits for [`Agent::approve_signoff`] or [`Agent::decline_signoff`].
 //! The `sign-request` that follows is checked against what was shown (the announced assertions plus the hard
 //! binding, the roles, `cawg.x509.cose` with EdDSA, our certificate) and signed without asking again, as the
 //! person approved it. The `ack` returns the finished identity assertion, which the wallet confirms against what it
@@ -34,6 +34,7 @@ use crate::agent::{Agent, AgentEvent, OutOfBandInvitation};
 use crate::cawg::{attach_typed_proofs, Enrollment, EnrollmentState};
 use crate::credentials::CredentialSummary;
 use crate::error::{AgentError, Result};
+use crate::requester::RequesterCheck;
 use crate::store::{CredentialRecord, StoredCredential};
 
 pub const PIURI: &str = "https://cawg.io/protocols/cawg-signoff/1.0";
@@ -77,6 +78,7 @@ pub mod problem {
     pub const ASSERTION_MISMATCH: &str = "e.p.msg.cawg-signoff.assertion-mismatch";
     pub const UNSUPPORTED_MODE: &str = "e.p.msg.cawg-signoff.unsupported-mode";
     pub const TOO_LARGE: &str = "e.p.msg.cawg-signoff.too-large";
+    pub const REQUESTER_UNVERIFIED: &str = "e.p.msg.cawg-signoff.requester-unverified";
 }
 
 /// Where a sign-off is.
@@ -123,6 +125,9 @@ pub struct Signoff {
     pub mode: Option<String>,
     /// The request's body (purpose, requester, asset, assertions, roles, delegation…).
     pub request: Option<Value>,
+    /// Whether the requester is the `requester_did` it says it is. None before its request, and in older records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requester: Option<RequesterCheck>,
     pub expires_time: Option<u64>,
     /// The thumbnail's media type and standard base64.
     pub thumbnail: Option<(String, String)>,
@@ -186,6 +191,7 @@ impl Signoff {
             "goal": self.goal,
             "mode": self.mode,
             "request": self.request,
+            "requester": self.requester,
             "expires_time": self.expires_time,
             "thumbnail": self.thumbnail.as_ref().map(|(t, b)| format!("data:{t};base64,{b}")),
             "consent": self.consent,
@@ -226,6 +232,7 @@ fn problem_text(code: &str) -> &'static str {
     match code {
         problem::EMAIL_MISMATCH => "the consent is for someone else",
         problem::OUT_OF_SCOPE => "outside the delegation",
+        problem::REQUESTER_UNVERIFIED => "it may be pretending to be someone else",
         _ => "",
     }
 }
@@ -288,6 +295,7 @@ impl Agent {
             request_id: None,
             mode: None,
             request: None,
+            requester: None,
             expires_time: None,
             thumbnail: None,
             consent: None,
@@ -669,7 +677,13 @@ impl Agent {
         updated.agreement = json_attachment(message, "agreement");
         updated.delegation = json_attachment(message, "delegation");
         updated.credentials = (0..=MAX_CREDENTIALS).map_while(|n| json_attachment(message, &credential_attachment(n))).collect();
-        let checked = check_request(&updated, message);
+        let mut checked = check_request(&updated, message);
+        if checked.is_ok() {
+            match self.check_requester(&signoff.connection_id, message).await {
+                Ok(requester) => updated.requester = Some(requester),
+                Err(why) => checked = Err(Refusal(problem::REQUESTER_UNVERIFIED, why)),
+            }
+        }
         if checked.is_ok() {
             if let Some(question) = updated.consent.as_ref().and_then(owt_vc::trqp::w3c_issuer_question) {
                 updated.consent_issuer = self.issuer_trust(&question).await;
