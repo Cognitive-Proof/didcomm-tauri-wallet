@@ -1,5 +1,7 @@
 //! A service on the framework: peers reach it, over HTTP and WebSockets, and it reaches nobody.
 
+mod network;
+
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -304,4 +306,61 @@ async fn test_certificates_are_trusted_only_when_named() {
     // Nor does it open our own network to what a peer names
     assert!(trusting.web().get(&url, "*/*", 100).await.is_err());
     assert!(agent(vec!["not a certificate".into()]).is_err());
+}
+
+/// Tells which sockets of ours closed.
+struct Closed(tokio::sync::mpsc::UnboundedSender<String>, bool);
+
+impl Hooks for Closed {
+    fn websocket_only(&self, _: &str) -> bool {
+        self.1
+    }
+    fn socket_closed(&self, uri: &str) {
+        self.0.send(uri.into()).unwrap();
+    }
+    fn connection_socket_lost(&self, connection_id: &str, _: &str) {
+        self.0.send(connection_id.into()).unwrap();
+    }
+}
+
+/// A silent WebSocket is closed, whether it is shared or of one connection. An idle one whose peer is there stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_dead_websocket_is_noticed() {
+    let every = Duration::from_millis(300);
+    for ticketed in [false, true] {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = network::Proxy::to(listener.local_addr().unwrap()).await;
+        let url = format!("http://{}/didcomm", proxy.addr);
+        let service = Agent::new(AgentConfig::service(&url)).unwrap();
+        let app = axum::Router::new().nest("/didcomm", service.router());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let invitation = service.create_invitation(None, None, false).await.unwrap();
+
+        let (tx, mut closed) = tokio::sync::mpsc::unbounded_channel();
+        let wallet = Agent::new(AgentConfig { hooks: Arc::new(Closed(tx, !ticketed)), ping_every: every, ..Default::default() }).unwrap();
+        let c = wallet.accept_invitation(&invitation.url).await.unwrap();
+        let ws = format!("{url}/ws");
+        let shared = ws.replace("http", "ws");
+        let open = || if ticketed { wallet.has_connection_socket(&c.id) } else { wallet.has_socket(&shared) };
+        if ticketed {
+            wallet.open_connection_socket(&c.id, &ws, "ticket").await.unwrap();
+        }
+        assert!(open());
+        tokio::time::sleep(every * 6).await;
+        assert!(open(), "an idle WebSocket was closed (ticketed: {ticketed})");
+        assert!(closed.try_recv().is_err());
+
+        proxy.kill_first(proxy.opened());
+        let lost = tokio::time::timeout(every * 4, closed.recv()).await.expect("nobody noticed").unwrap();
+        assert_eq!(lost, if ticketed { c.id.clone() } else { shared.clone() });
+        assert!(!open());
+
+        // And another can be opened at once
+        if ticketed {
+            wallet.open_connection_socket(&c.id, &ws, "ticket").await.unwrap();
+        } else {
+            assert_eq!(wallet.send_and_wait(&c.id, trust_ping(true)).await.unwrap().type_, TRUST_PING_RESPONSE);
+        }
+        assert!(open());
+    }
 }

@@ -35,7 +35,9 @@ The tests in `crates/owt-holder/tests/credo_interop.rs` check each of these agai
 - A Credo mediator (`peer.ts --mediator`): Coordinate Mediation 2.0 grant and keylist updates; our DIDs name its
   routing DID as their endpoint, and Credo peers forward through it
   - Message Pickup 4.0 by polling (status-request, delivery-request, messages-received)
-  - Live delivery: the mediator pushes messages over our WebSocket (reopened, with backoff, if it drops)
+  - Live delivery: the mediator pushes messages over our WebSocket (reopened, with backoff, if it drops). We ping it every
+    15 s, and one that doesn't answer is dropped: a connection can die without a sign, when the computer slept or the
+    network changed. The app also picks up every 5 minutes, in case the mediator stopped pushing
   - As invitee and as inviter, with the Rust wallet not listening at all
   - Moving existing connections onto a mediator, first or replacement: we rotate our DID (`from_prior`), Credo
     follows, and the DIDs left behind come off the old mediator's keylist once it is drained

@@ -54,6 +54,9 @@ pub struct AgentConfig {
     pub hosts: crate::web::Hosts,
     /// CAs (PEM) to trust for https besides the public ones, for tests against services with certificates of their own.
     pub test_roots: Vec<String>,
+    /// How often to ping the WebSockets we opened. One that is silent from one ping to the next is dead: it is closed,
+    /// and the hooks hear of it. Nothing else tells, when the network changed or the computer slept.
+    pub ping_every: Duration,
 }
 
 impl Default for AgentConfig {
@@ -71,6 +74,7 @@ impl Default for AgentConfig {
             invitation_base_url: "https://owt.invalid/".into(),
             hosts: Default::default(),
             test_roots: vec![],
+            ping_every: Duration::from_secs(15),
         }
     }
 }
@@ -147,6 +151,7 @@ pub(crate) struct Inner {
     peer_method: PeerMethod,
     pub(crate) connections_only: bool,
     dials: bool,
+    pub(crate) ping_every: Duration,
     reports_unsupported: bool,
     invitation_base_url: String,
     http: reqwest::Client,
@@ -215,7 +220,9 @@ impl OutOfBandInvitation {
 impl Agent {
     /// An agent that speaks the core protocols; [`Self::register`] adds others.
     pub fn new(config: AgentConfig) -> Result<Self> {
-        let http = crate::web::trusting(reqwest::Client::builder().timeout(Duration::from_secs(30)), &config.test_roots)?.build()?;
+        // An idle connection may have died unseen, and a request on it would wait in vain: keep them for a moment only
+        let http = reqwest::Client::builder().timeout(Duration::from_secs(30)).connect_timeout(Duration::from_secs(10)).pool_idle_timeout(Duration::from_secs(10));
+        let http = crate::web::trusting(http, &config.test_roots)?.build()?;
         let (events, _) = broadcast::channel(256);
         Ok(Self {
             inner: Arc::new(Inner {
@@ -226,6 +233,7 @@ impl Agent {
                 peer_method: config.peer_method,
                 connections_only: config.connections_only,
                 dials: config.dials,
+                ping_every: config.ping_every,
                 reports_unsupported: config.reports_unsupported,
                 invitation_base_url: config.invitation_base_url,
                 http,

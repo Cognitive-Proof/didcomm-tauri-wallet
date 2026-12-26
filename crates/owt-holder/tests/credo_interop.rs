@@ -5,6 +5,8 @@
 //! unless OWT_REQUIRE_INTEROP=1 makes that a failure.
 
 mod common;
+#[path = "../../owt-agent/tests/network/mod.rs"]
+mod network;
 #[path = "../../../interop/credo/peer.rs"]
 mod peer;
 #[path = "common/saved.rs"]
@@ -302,6 +304,40 @@ async fn mediated_wallet_live_delivery() {
     assert_eq!(message.content, "pushed");
     credo.assert_no_failures().await;
     mediator.assert_no_failures().await;
+}
+
+/// The WebSocket to the mediator dies and nobody is told, as when the computer slept: the wallet notices, reconnects, and
+/// gets what the mediator pushed into the dead one.
+#[tokio::test]
+async fn live_delivery_outlives_a_dead_connection() {
+    let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap();
+    let proxy = network::Proxy::to(port).await;
+    let Some(mediator) = Credo::start_mediator_behind(port.port(), proxy.addr.port()).await else { return };
+    let (agent, mut events) = mediated_wallet(&mediator).await;
+    agent.start_live_delivery().await.unwrap();
+    assert!(agent.live_delivery_connected());
+    let wallets = proxy.opened();
+
+    let Some(credo) = Credo::start().await else { return };
+    let invitation = credo.call("POST", "/invitation", json!({})).await;
+    let connection = agent.accept_invitation(invitation["url"].as_str().unwrap()).await.unwrap();
+    let credo_connection = credo.wait_for_connection(|d| same(d, &connection.our_did)).await;
+
+    // Credo has connections of its own to the mediator, which go on
+    proxy.kill_first(wallets);
+    credo.call("POST", "/basic-message", json!({ "connectionId": credo_connection["id"], "content": "are you there?" })).await;
+
+    let message = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let AgentEvent::BasicMessageReceived { message } = events.recv().await.unwrap() {
+                return message;
+            }
+        }
+    })
+    .await
+    .expect("the message was lost with the connection");
+    assert_eq!(message.content, "are you there?");
+    assert!(agent.live_delivery_connected());
 }
 
 /// Mediated, as inviter: Credo accepts the wallet's invitation and its first message comes through the mediator.
