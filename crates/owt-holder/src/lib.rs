@@ -17,6 +17,7 @@ pub mod backup;
 pub mod cawg;
 pub mod chip;
 pub mod credentials;
+pub mod exchange;
 pub mod ld;
 pub mod mediation;
 pub mod oid4vci;
@@ -30,6 +31,7 @@ pub mod store;
 pub mod trqp;
 pub mod vault;
 mod wallet;
+pub mod zcap;
 
 pub use owt_agent::{error, protocols, transport, web};
 
@@ -44,6 +46,7 @@ pub use oid4vci::{AttestedBy, Attester, OpenIdOffer, OpenIdOfferState};
 pub use oid4vp::{OpenIdRequest, OpenIdRequestState};
 pub use requester::RequesterCheck;
 pub use signoff::{Grant, Signoff, SignoffState};
+pub use zcap::{Attribution, Evidence, GrantIdentity};
 pub use store::{
     BasicMessageRecord, Connection, ConnectionRole, ConnectionState, CredentialExchange, CredentialExchangeState, CredentialFormat,
     Invitation, Mediation, ProofExchange, ProofExchangeState, ProofFormat, StoredCredential,

@@ -26,12 +26,59 @@ const ECDSA_WITH_SHA256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.84
 const SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.17");
 const BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 const KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
+const CERTIFICATE_POLICIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32");
 const EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 /// id-kp-oauthStatusSigning: a certificate delegated to sign status lists (draft-ietf-oauth-status-list).
 pub const OAUTH_STATUS_SIGNING: &str = "1.3.6.1.5.5.7.3.45";
 
 fn invalid(message: impl Into<String>) -> Error {
     Error::Invalid(message.into())
+}
+
+/// The policies in a certificatePolicies extension: SEQUENCE OF SEQUENCE { OID, … }. `x509_cert` reads no OID with a part
+/// over 32 bits, which those made from a UUID (2.25.…) have.
+fn read_policies(der: &[u8]) -> Option<Vec<String>> {
+    /// The contents of the first element, which must have this tag, and what follows it.
+    fn element(der: &[u8], tag: u8) -> Option<(&[u8], &[u8])> {
+        let (&[found, first], rest) = der.split_first_chunk::<2>()?;
+        let (len, rest) = match first {
+            0..=0x7f => (usize::from(first), rest),
+            0x81 => (usize::from(*rest.first()?), &rest[1..]),
+            0x82 => (usize::from(u16::from_be_bytes(*rest.first_chunk()?)), &rest[2..]),
+            _ => return None,
+        };
+        (found == tag).then_some(())?;
+        rest.split_at_checked(len)
+    }
+    let (mut list, []) = element(der, 0x30)? else { return None };
+    let mut policies = vec![];
+    while !list.is_empty() {
+        let (policy, rest) = element(list, 0x30)?;
+        policies.push(dotted(element(policy, 0x06)?.0)?);
+        list = rest;
+    }
+    Some(policies)
+}
+
+/// An OID's contents as dotted text, with parts of up to 128 bits.
+fn dotted(oid: &[u8]) -> Option<String> {
+    let mut parts: Vec<u128> = vec![];
+    let mut part: Option<u128> = None;
+    for byte in oid {
+        let high = part.unwrap_or_default();
+        // A part has no leading zeros
+        if (part.is_none() && *byte == 0x80) || high >> 121 != 0 {
+            return None;
+        }
+        let value = high << 7 | u128::from(byte & 0x7f);
+        part = (byte & 0x80 != 0).then_some(value);
+        if part.is_none() {
+            parts.push(value);
+        }
+    }
+    let (first, rest) = parts.split_first().filter(|_| part.is_none())?;
+    let top = (*first / 40).min(2);
+    Some([top, first - top * 40].iter().chain(rest).map(u128::to_string).collect::<Vec<_>>().join("."))
 }
 
 /// A parsed certificate and its DER encoding.
@@ -187,6 +234,11 @@ impl Certificate {
             .and_then(|der| ExtendedKeyUsage::from_der(der).ok())
             .map(|eku| eku.0.iter().map(ToString::to_string).collect())
             .unwrap_or_default()
+    }
+
+    /// Its certificate policies (OIDs, dotted): among them how a CA checked who it is for.
+    pub fn policies(&self) -> Vec<String> {
+        self.extension(CERTIFICATE_POLICIES).and_then(read_policies).unwrap_or_default()
     }
 
     /// Whether it says what it is for (extended key usage), be it something we can't read.
@@ -362,6 +414,22 @@ mod tests {
     const LEAF: &str = include_str!("../tests/x509/leaf.pem");
     const OTHER: &str = include_str!("../tests/x509/other-root.pem");
     const NOW: u64 = 1_800_000_000;
+
+    #[test]
+    fn policies_of_any_size() {
+        assert_eq!(dotted(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x24]).as_deref(), Some("1.3.6.1.5.5.7.3.36"));
+        // 2.25 and the largest UUID
+        let mut uuid = vec![0x69, 0x83];
+        uuid.extend([0xff; 17]);
+        uuid.push(0x7f);
+        assert_eq!(dotted(&uuid).unwrap(), format!("2.25.{}", u128::MAX));
+        uuid[1] = 0x87;
+        assert_eq!(dotted(&uuid), None, "over 128 bits");
+        assert_eq!(dotted(&[0x2b, 0x86]), None, "not finished");
+        let one = [0x30, 0x06, 0x30, 0x04, 0x06, 0x02, 0x2b, 0x05];
+        assert_eq!(read_policies(&one), Some(vec!["1.3.5".to_string()]));
+        assert_eq!(read_policies(&one[..7]), None);
+    }
 
     #[test]
     fn ed25519_certificate_requests() {

@@ -80,7 +80,7 @@ impl Servers {
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         };
-        agent.submit_enrollment_code(&e.id, &code).await.unwrap();
+        agent.submit_enrollment_code(&e.id, &code, true).await.unwrap();
         wait(|| agent.enrollment(&e.id).unwrap().state == EnrollmentState::Issued).await;
         let e = agent.enrollment(&e.id).unwrap();
         (agent, e)

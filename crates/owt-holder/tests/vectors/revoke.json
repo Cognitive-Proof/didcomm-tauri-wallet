@@ -1,0 +1,61 @@
+{
+  "stored": {
+    "grant_id": "urn:uuid:399cfd1a-2862-574f-9d64-53026fffb85b",
+    "authorized_key": "did:key:z6MksY5V2Kgrw8mNABeNi6ELcLDUAQv2Ya1ANZCD7zNWPQWc"
+  },
+  "messages": [
+    {
+      "id": "revoke",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/revoke",
+      "from": "did:peer:2.wallet",
+      "to": [
+        "did:peer:2.service"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "grant_id": "urn:uuid:399cfd1a-2862-574f-9d64-53026fffb85b"
+      },
+      "attachments": [
+        {
+          "id": "proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-signoff/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "revoke",
+                "type": "https://cawg.io/protocols/cawg-signoff/1.0/revoke",
+                "from": "did:peer:2.wallet",
+                "to": [
+                  "did:peer:2.service"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300
+              },
+              "body_sha256": "bQZXP_D81aUd9R05FdwMqVNA4qR4PRD32sAQ8lic7as",
+              "attachments_sha256": {}
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDprZXk6ejZNa3NZNVYyS2dydzhtTkFCZU5pNkVMY0xEVUFRdjJZYTFBTlpDRDd6TldQUVdjI3o2TWtzWTVWMktncnc4bU5BQmVOaTZFTGNMRFVBUXYyWWExQU5aQ0Q3ek5XUFFXYyJ9..yBnzBRp0-3kmfVClerSfEITKjhRc-hau7jj7DO0lORnTx79j1hq7y0iu6P2CWiIS9CkCFTWlKXAbzpuKD6ijAw"
+          }
+        }
+      ]
+    },
+    {
+      "id": "revoke-ack",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/ack",
+      "from": "did:peer:2.service",
+      "to": [
+        "did:peer:2.wallet"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "status": "revoked",
+        "grant_id": "urn:uuid:399cfd1a-2862-574f-9d64-53026fffb85b"
+      },
+      "thid": "revoke"
+    }
+  ]
+}

@@ -206,6 +206,46 @@ impl Agent {
         }
     }
 
+    /// Whether a CAWG delegation or consent still stands, by the list its status entry points to: signed now by the
+    /// `statusListIssuer` that the entry names, whoever hosts it. Read again each time, as something depends on it.
+    pub(crate) async fn authority_status(&self, credential: &Value) -> Result<Status> {
+        let references = status::ld_status(credential).map_err(|e| problem(e.to_string()))?;
+        let [reference @ StatusReference::Bitstring { list: url, purpose, .. }] = references.as_slice() else {
+            return Err(problem("the credential has no status entry"));
+        };
+        if purpose != "revocation" {
+            return Err(problem("the credential's status entry is not for revocation"));
+        }
+        let issuer = credential["credentialStatus"]["statusListIssuer"].as_str().ok_or_else(|| problem("the status entry doesn't say who signs its list"))?;
+        checked_url(url, "status list")?;
+        self.inner.status_lists.0.lock().unwrap().remove(url);
+        let body = self.status_list_body(url, "application/vc+ld+json, application/vc+json, application/ld+json, application/json").await?;
+        let list: Value = serde_json::from_slice(&body).map_err(|_| problem(format!("the status list at {url} is not JSON")))?;
+        let document = self.web_document(issuer).await.map_err(problem)?;
+        let proofs = owt_vc::cawg::verify_proofs_by(&list, |kid| {
+            document.assertion_key(kid).map(|m| m.key.clone()).filter(|_| kid.starts_with(&format!("{issuer}#")))
+        });
+        if !matches!(proofs.as_deref(), Ok([p]) if p.valid) {
+            return Err(problem(format!("the status list at {url} is not signed by {issuer}")));
+        }
+        let time = |name: &str| list[name].as_str().map(|t| owt_vc::time::parse_datetime(t).ok_or_else(|| problem("the status list's dates are malformed"))).transpose();
+        let now = now_seconds() as i64;
+        if time("validFrom")?.is_some_and(|t| t > now + 60) || time("validUntil")?.is_some_and(|t| t <= now) {
+            return Err(problem(format!("the status list at {url} is not valid now")));
+        }
+        let list = owt_vc::w3c::VerifiedLdCredential {
+            issuer: issuer.into(),
+            types: list["type"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
+            subject_ids: vec![],
+            proof_type: "DataIntegrityProof".into(),
+            verification_method: String::new(),
+            issued: None,
+            expires: None,
+            credential: list,
+        };
+        status::read_bitstring_status(&list, reference, issuer).map_err(|e| problem(e.to_string()))
+    }
+
     /// A list's body: from the cache while it is fresh, else fetched.
     async fn status_list_body(&self, url: &str, accept: &str) -> Result<Vec<u8>> {
         if let Some(body) = self.kept_status_list(url) {

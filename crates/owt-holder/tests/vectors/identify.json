@@ -1,0 +1,150 @@
+{
+  "messages": [
+    {
+      "id": "identify",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/request",
+      "from": "did:peer:2.service",
+      "to": [
+        "did:peer:2.holder"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "mode": "identify",
+        "purpose": "Test identify",
+        "requester_did": "did:web:example.org",
+        "challenge": "D3gLXHNecCUag-WNowbIGVGWFZbJq1Q6eSm_Zzgbkyg",
+        "x509": {
+          "accepted_roots": [
+            "t8OMPDp04TtG4os7Pp1gdyjPaVW-EycuJ91G1Ah4vVg"
+          ],
+          "alg": [
+            "Ed25519"
+          ]
+        },
+        "cards": [
+          {
+            "issuer": "did:key:z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg",
+            "type": "NameCard"
+          }
+        ]
+      },
+      "pthid": "identify-invitation",
+      "attachments": [
+        {
+          "id": "requester-proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-signoff/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "identify",
+                "type": "https://cawg.io/protocols/cawg-signoff/1.0/request",
+                "from": "did:peer:2.service",
+                "to": [
+                  "did:peer:2.holder"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300,
+                "pthid": "identify-invitation"
+              },
+              "body_sha256": "qndS17ldDxRz-7ELy_n2Xne8EULw_9P4GueSFIersDM",
+              "attachments_sha256": {}
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDp3ZWI6ZXhhbXBsZS5vcmcjcmVxdWVzdCJ9..QlS1PtQ9gwdz4b5dTiiwRk3UEsEF1pjQkG7WVGnGLdnmXS6WJS0n_d70aCV3OVbaznYAAFPc8_KDgCB6Am1_Bw"
+          }
+        }
+      ]
+    },
+    {
+      "id": "identify-consent",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/consent",
+      "from": "did:peer:2.holder",
+      "to": [
+        "did:peer:2.service"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "challenge": "D3gLXHNecCUag-WNowbIGVGWFZbJq1Q6eSm_Zzgbkyg",
+        "signer_key": "did:key:z6MkvCoE1LBj165XuKfqLnYQimPKQZ4sLpdSP2C5EtMzyG94"
+      },
+      "thid": "identify",
+      "attachments": [
+        {
+          "id": "card",
+          "media_type": "application/vc",
+          "data": {
+            "json": {
+              "@context": [
+                "https://www.w3.org/ns/credentials/v2"
+              ],
+              "type": [
+                "VerifiableCredential",
+                "NameCard"
+              ],
+              "issuer": "did:key:z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg",
+              "validFrom": "2027-01-15T08:00:00Z",
+              "credentialSubject": {
+                "id": "did:key:z6MkvCoE1LBj165XuKfqLnYQimPKQZ4sLpdSP2C5EtMzyG94",
+                "name": "Test Person"
+              },
+              "proof": {
+                "@context": [
+                  "https://www.w3.org/ns/credentials/v2"
+                ],
+                "type": "DataIntegrityProof",
+                "cryptosuite": "eddsa-jcs-2022",
+                "verificationMethod": "did:key:z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg#z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg",
+                "proofPurpose": "assertionMethod",
+                "created": "2027-01-15T08:00:00Z",
+                "proofValue": "z4koE645b96dxHHnu2WMgfpM8AeWd21tmeHmcYP2AwyTu3cxF4ihvRo8qCzyPdAjUDS3DsuzQqcsJVCwqvPr3YaHk"
+              }
+            }
+          }
+        },
+        {
+          "id": "proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-signoff/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "identify-consent",
+                "type": "https://cawg.io/protocols/cawg-signoff/1.0/consent",
+                "from": "did:peer:2.holder",
+                "to": [
+                  "did:peer:2.service"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300,
+                "thid": "identify"
+              },
+              "body_sha256": "VDKjaDJ7OW9nO6YH3LgjwwYK99K3sbiyUAqQblLTkMQ",
+              "attachments_sha256": {
+                "card": "YjBePVsLtMchCmbF9Y2LETpI5Ic4O5vNFl_9_pIOVFQ"
+              }
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDprZXk6ejZNa3ZDb0UxTEJqMTY1WHVLZnFMbllRaW1QS1FaNHNMcGRTUDJDNUV0TXp5Rzk0I3o2TWt2Q29FMUxCajE2NVh1S2ZxTG5ZUWltUEtRWjRzTHBkU1AyQzVFdE16eUc5NCJ9..3cdipCj-qBejbKMOHNgeNti17R1PMsaC6fmKi7zWjaXLyG1F94FeFt-CACriJgVwFqwEAoUIdEqNnqPAkSLECw"
+          }
+        }
+      ]
+    },
+    {
+      "id": "identify-ack",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/ack",
+      "from": "did:peer:2.service",
+      "to": [
+        "did:peer:2.holder"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "status": "signed"
+      },
+      "thid": "identify"
+    }
+  ]
+}

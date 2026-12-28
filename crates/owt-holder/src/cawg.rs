@@ -11,20 +11,22 @@
 //!
 //! ```text
 //! wallet → request     (pthid = invitation id; the CSR)
-//! CA     → challenge   (nonce, method: enrollment | email-code | renewal)
+//! CA     → challenge   (nonce, method: enrollment | email-code | renewal; ca-proof by the CA's did:web)
 //! wallet → response    (nonce [, code]; proof by the key [, prior-proof by the old one])
 //! CA     → status      (enrollment: the fingerprint to compare on the CA's site)
 //! CA     → issue       (the chain)
 //! wallet → ack         (after checking the chain) or a chain-mismatch problem report
 //! ```
 //!
+//! Nothing is answered before the CA has shown which did:web it is, and the person has agreed to that CA (or did when
+//! it issued an earlier certificate). See [`crate::exchange`] for the proofs, and what every message needs.
+//!
 //! The chain must lead to a certificate trusted for [`TrustUse::Signing`]: a CA's word for its own root is not
 //! enough.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use owt_didcomm::did::key::{did_key, did_key_url};
-use owt_didcomm::encoding::b64url_encode;
+use owt_didcomm::did::key::did_key;
 use owt_didcomm::message::{now_seconds, Attachment};
 use owt_didcomm::{Ed25519KeyPair, Message, PublicKey};
 use owt_vc::x509::{parse_pem_chain, verify_chain};
@@ -34,6 +36,7 @@ use sha2::{Digest, Sha256};
 
 use crate::agent::{Agent, AgentEvent, OutOfBandInvitation};
 use crate::error::{AgentError, Result};
+use crate::exchange::{attach_proofs, check_lifetime, check_shape, Fault, DAY, PROOF};
 use crate::oid4vp::TrustUse;
 use crate::store::Connection;
 use crate::transport::is_websocket;
@@ -46,17 +49,22 @@ pub const STATUS: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/status"
 pub const ISSUE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/issue";
 pub const ACK: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/ack";
 pub const REVOKE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/revoke";
-/// What a proof attachment's JWS signs.
-pub const PROOF_STATEMENT: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/proof";
+pub const DECLINE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/decline";
 /// The goal code of a CA's invitation.
 pub const GOAL_CODE: &str = "cawg.cert-enroll";
 /// id-kp-documentSigning.
 pub const DOCUMENT_SIGNING: &str = "1.3.6.1.5.5.7.3.36";
 
-const PROOF: &str = "proof";
+/// The CA's, on its challenge.
+const CA_PROOF: &str = "ca-proof";
+/// A renewal's second proof, by the old certificate's key.
 const PRIOR_PROOF: &str = "prior-proof";
 /// A wrong email code: the wallet may send another response.
 const WRONG_CODE: &str = "e.m.msg.cawg-cert-enroll.proofing-failed";
+const CA_UNVERIFIED: &str = "e.p.msg.cawg-cert-enroll.ca-unverified";
+const KEY_BINDING: &str = "e.p.msg.cawg-cert-enroll.key-binding";
+const EXPIRED: &str = "e.p.msg.cawg-cert-enroll.expired";
+const UNEXPECTED: &str = "e.p.msg.cawg-cert-enroll.unexpected-message";
 const CHAIN_MISMATCH: &str = "e.p.msg.cawg-cert-enroll.chain-mismatch";
 
 /// Where an enrollment is.
@@ -65,6 +73,9 @@ const CHAIN_MISMATCH: &str = "e.p.msg.cawg-cert-enroll.chain-mismatch";
 pub enum EnrollmentState {
     /// Waiting for the CA.
     Requested,
+    /// The CA showed who it is ([`Enrollment::ca_host`]), and the person decides whether to go on:
+    /// [`Agent::approve_enrollment_ca`] or [`Agent::decline_enrollment`].
+    ApproveCa,
     /// The CA emailed a code: [`Agent::submit_enrollment_code`].
     CodeNeeded,
     /// The person confirms on the CA's website that its fingerprint is [`Enrollment::fingerprint`].
@@ -75,7 +86,7 @@ pub enum EnrollmentState {
 
 impl EnrollmentState {
     fn is_open(self) -> bool {
-        matches!(self, Self::Requested | Self::CodeNeeded | Self::ConfirmOnSite)
+        matches!(self, Self::Requested | Self::ApproveCa | Self::CodeNeeded | Self::ConfirmOnSite)
     }
 }
 
@@ -93,7 +104,10 @@ pub struct SigningCertificate {
     /// The trusted certificate the chain leads to: subject and base64url SHA-256 of its DER.
     pub trusted_via: String,
     pub root_sha256: String,
-    /// Why it no longer stands, if it doesn't: `superseded` by a renewal, or the reason we revoked it with.
+    /// The CA's did:web, which signed the challenge: only its keys can tell us that the CA revoked it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_did: Option<String>,
+    /// Why it no longer stands, if it doesn't. A renewal leaves it standing: grants made with its key rely on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revoked: Option<String>,
 }
@@ -116,6 +130,15 @@ pub struct Enrollment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub renews: Option<String>,
     pub state: EnrollmentState,
+    /// When the exchange ends: our request's `expires_time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<u64>,
+    /// The CA's did:web, once it has proven it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ca_did: Option<String>,
+    /// The challenge's id, and until when it can be answered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub challenge: Option<(String, u64)>,
     pub method: Option<String>,
     pub nonce: Option<String>,
     /// Where the CA sent the code (email-code).
@@ -133,9 +156,14 @@ impl Enrollment {
         did_key(&self.key.public())
     }
 
-    /// What the CA's site shows to compare: the 8 characters after `did:key:z6Mk`.
+    /// What the CA's site or email shows to compare.
     pub fn fingerprint(&self) -> String {
-        self.key_did().trim_start_matches("did:key:z6Mk").chars().take(8).collect()
+        fingerprint_of(&self.key.public())
+    }
+
+    /// The CA's host, once it has proven that it is there.
+    pub fn ca_host(&self) -> Option<String> {
+        self.ca_did.as_deref().and_then(crate::exchange::shown_host)
     }
 
     /// For the app: everything but the key.
@@ -144,6 +172,7 @@ impl Enrollment {
             "id": self.id,
             "connection_id": self.connection_id,
             "ca": self.ca,
+            "ca_host": self.ca_host(),
             "email": self.email,
             "key": self.key_did(),
             "fingerprint": self.fingerprint(),
@@ -164,60 +193,29 @@ fn problem(message: impl Into<String>) -> AgentError {
     AgentError::Protocol(message.into())
 }
 
-pub(crate) fn jcs(value: &Value) -> Result<Vec<u8>> {
-    serde_json_canonicalizer::to_vec(value).map_err(|e| problem(format!("JCS: {e}")))
+/// The fingerprint of an Ed25519 key, which a person compares: the first 16 bytes of the SHA-256 of its DER
+/// SubjectPublicKeyInfo, as uppercase hex in groups of four.
+fn fingerprint_of(key: &PublicKey) -> String {
+    const ED25519_SPKI: [u8; 12] = [0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00];
+    let digest = Sha256::new().chain_update(ED25519_SPKI).chain_update(key.bytes()).finalize();
+    digest[..16].chunks(2).map(|pair| format!("{:02X}{:02X}", pair[0], pair[1])).collect::<Vec<_>>().join(" ")
 }
 
-fn digest(value: &Value) -> Result<String> {
-    Ok(b64url_encode(Sha256::digest(jcs(value)?)))
+/// A code as the CA wants it: six digits, or 26 characters of base32, without the spaces and hyphens a person may type.
+fn normalized_code(typed: &str) -> Option<String> {
+    let code: String = typed.chars().filter(|c| !c.is_whitespace() && *c != '-').collect::<String>().to_uppercase();
+    let short = code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit());
+    let long = code.len() == 26 && code.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'));
+    (short || long).then_some(code)
 }
 
-/// What a proof signs: the message's addressing and thread, and digests of its body and other attachments.
-#[cfg(test)]
-fn statement(message: &Message) -> Result<Value> {
-    statement_of(message, PROOF_STATEMENT)
-}
+/// A refusal: the problem code and what to show.
+struct Refusal(&'static str, String);
 
-pub(crate) fn statement_of(message: &Message, statement_type: &str) -> Result<Value> {
-    statement_without(message, statement_type, &[PROOF, PRIOR_PROOF])
-}
-
-/// The statement about a message without its proofs: the attachments with these ids.
-pub(crate) fn statement_without(message: &Message, statement_type: &str, proofs: &[&str]) -> Result<Value> {
-    let mut attachments = Map::new();
-    for (n, a) in message.attachments.iter().flatten().enumerate() {
-        if a.id.as_deref().is_some_and(|id| proofs.contains(&id)) {
-            continue;
-        }
-        attachments.insert(a.id.clone().unwrap_or_else(|| format!("#{n}")), json!(digest(&a.data)?));
+impl From<Fault> for Refusal {
+    fn from(fault: Fault) -> Self {
+        Self(if fault == Fault::Expired { EXPIRED } else { UNEXPECTED }, fault.to_string())
     }
-    Ok(json!({
-        "type": statement_type,
-        "message": { "id": message.id, "type": message.type_, "thid": message.thid, "from": message.from, "to": message.to },
-        "body_sha256": digest(&message.body)?,
-        "attachments_sha256": attachments,
-    }))
-}
-
-/// Add a proof attachment per `(id, key)`: a detached EdDSA JWS by the key, named by its did:key, over the JCS of
-/// the statement. `from` and `to` must be set: they are signed.
-fn attach_proofs(message: &mut Message, proofs: &[(&str, &Ed25519KeyPair)]) -> Result<()> {
-    attach_typed_proofs(message, PROOF_STATEMENT, proofs)
-}
-
-/// [`attach_proofs`] with another protocol's statement type (CAWG Sign-off has its own).
-pub(crate) fn attach_typed_proofs(message: &mut Message, statement_type: &str, proofs: &[(&str, &Ed25519KeyPair)]) -> Result<()> {
-    let statement = statement_of(message, statement_type)?;
-    let payload = b64url_encode(jcs(&statement)?);
-    for (id, key) in proofs {
-        let header = b64url_encode(json!({ "alg": "EdDSA", "kid": did_key_url(&key.public()) }).to_string());
-        let signature = b64url_encode(key.sign(format!("{header}.{payload}").as_bytes()));
-        let mut attachment = Attachment::json(*id, statement.clone());
-        attachment.data["jws"] = json!(format!("{header}..{signature}"));
-        attachment.description = Some("did:key signature over this message".into());
-        message.attachments.get_or_insert_with(Vec::new).push(attachment);
-    }
-    Ok(())
 }
 
 fn attachment_text(message: &Message, id: &str) -> Option<String> {
@@ -251,7 +249,7 @@ impl Agent {
 
     /// Ask the CA of `invitation` for a certificate for a new key of ours, for `email` (for a web enrollment, the
     /// address verified on the CA's site). With `renews`, the enrollment whose certificate this renews: the CA
-    /// then checks no identity again, and the old certificate is superseded. Follow it with
+    /// then checks no identity again. The old certificate keeps its key and stays valid. Follow it with
     /// [`AgentEvent::EnrollmentUpdated`].
     pub async fn enroll_certificate(&self, invitation: &str, email: &str, renews: Option<&str>) -> Result<Enrollment> {
         let email = email.trim();
@@ -289,7 +287,8 @@ impl Agent {
         if let Some((_, serial)) = &prior {
             body["renews"] = json!(serial);
         }
-        let mut request = Message::new(REQUEST, body).pthid(invitation.id.clone());
+        let now = now_seconds();
+        let mut request = Message::new(REQUEST, body).pthid(invitation.id.clone()).expires_time(now + DAY);
         request.attachments = Some(vec![Attachment {
             id: Some("csr".into()),
             description: None,
@@ -301,7 +300,6 @@ impl Agent {
         }]);
 
         let (connection, uri) = self.connect_over_websocket(&invitation, &[GOAL_CODE]).await?;
-        let now = now_seconds();
         let enrollment = Enrollment {
             id: request.id.clone(),
             connection_id: connection.id.clone(),
@@ -312,6 +310,9 @@ impl Agent {
             key,
             renews: prior.map(|(old, _)| old.id),
             state: EnrollmentState::Requested,
+            deadline: request.expires_time,
+            ca_did: None,
+            challenge: None,
             method: None,
             nonce: None,
             sent_to: None,
@@ -334,11 +335,40 @@ impl Agent {
         Ok(enrollment)
     }
 
-    /// Answer an email-code challenge with the code the CA sent.
-    pub async fn submit_enrollment_code(&self, id: &str, code: &str) -> Result<Enrollment> {
-        let code = code.trim();
-        if code.is_empty() {
-            return Err(problem("enter the code from the email"));
+    /// Go on with a CA that this wallet has no certificate of yet: the person knows [`Enrollment::ca_host`].
+    pub async fn approve_enrollment_ca(&self, id: &str) -> Result<Enrollment> {
+        let enrollment = self.enrollment(id)?;
+        if enrollment.state != EnrollmentState::ApproveCa {
+            return Err(problem("this enrollment is not waiting for you to approve the CA"));
+        }
+        self.update_enrollment(id, |e| e.state = EnrollmentState::Requested);
+        if let Err(error) = self.send_response(&enrollment, None).await {
+            self.fail_enrollment(id, &error.to_string());
+            return Err(error);
+        }
+        self.enrollment(id)
+    }
+
+    /// Stop an enrollment before the certificate is issued, and tell the CA.
+    pub async fn decline_enrollment(&self, id: &str, reason: Option<&str>) -> Result<Enrollment> {
+        let enrollment = self.enrollment(id)?;
+        if !enrollment.state.is_open() {
+            return Err(problem("this enrollment is over"));
+        }
+        let decline = Message::new(DECLINE, reason.map_or(json!({}), |r| json!({ "reason": r })));
+        if let Err(error) = self.send(&enrollment.connection_id, self.in_thread(&enrollment, decline)).await {
+            tracing::warn!(%error, "could not tell the CA that the enrollment is over");
+        }
+        self.fail_enrollment(id, "you stopped it");
+        self.enrollment(id)
+    }
+
+    /// Answer an email-code challenge with the code the CA sent. `matches`: the person confirms that the email names
+    /// [`Enrollment::ca_host`] and [`Enrollment::fingerprint`]. If it doesn't, the code is for someone else's key.
+    pub async fn submit_enrollment_code(&self, id: &str, code: &str, matches: bool) -> Result<Enrollment> {
+        let code = normalized_code(code).ok_or_else(|| problem("enter the code from the email: 6 digits, or 26 letters and digits"))?;
+        if !matches {
+            return Err(problem("only send the code if the email names the same CA and the same fingerprint as this wallet; if not, ignore the email"));
         }
         let enrollment = self.enrollment(id)?;
         if enrollment.state != EnrollmentState::CodeNeeded {
@@ -348,7 +378,7 @@ impl Agent {
             e.state = EnrollmentState::Requested;
             e.retry = None;
         });
-        if let Err(error) = self.send_response(&enrollment, Some(code)).await {
+        if let Err(error) = self.send_response(&enrollment, Some(&code)).await {
             self.fail_enrollment(id, &error.to_string());
             return Err(error);
         }
@@ -364,13 +394,15 @@ impl Agent {
         };
         let invitation = OutOfBandInvitation::parse(invitation)?;
         let (connection, _) = self.connect_over_websocket(&invitation, &[GOAL_CODE]).await?;
-        let mut revoke = Message::new(REVOKE, json!({ "serial": serial, "reason": reason })).pthid(invitation.id.clone());
+        let expires = now_seconds() + DAY;
+        let mut revoke = Message::new(REVOKE, json!({ "serial": serial, "reason": reason })).pthid(invitation.id.clone()).expires_time(expires);
         self.address(&connection.id, &mut revoke)?;
-        attach_proofs(&mut revoke, &[(PROOF, &enrollment.key)])?;
+        attach_proofs(&mut revoke, PIURI, &[(PROOF, &enrollment.key)])?;
         let reply = self.send_and_wait(&connection.id, revoke).await;
         self.inner.websocket_only.lock().unwrap().remove(&connection.id);
         let reply = reply?;
-        if reply.type_ != ACK || reply.body.get("status").and_then(Value::as_str) != Some("revoked") {
+        let taken = self.check_envelope(&connection.id, &reply, Some(expires));
+        if reply.type_ != ACK || taken.is_err() || reply.body != json!({ "serial": serial }) {
             return Err(problem(format!("the CA did not revoke it: {}", report_text(&reply))));
         }
         self.update_enrollment(id, |e| {
@@ -411,12 +443,15 @@ impl Agent {
     }
 
     async fn send_response(&self, enrollment: &Enrollment, code: Option<&str>) -> Result<()> {
-        let nonce = enrollment.nonce.clone().ok_or_else(|| problem("no challenge yet"))?;
+        let (nonce, (challenge, answer_by)) = enrollment.nonce.clone().zip(enrollment.challenge.clone()).ok_or_else(|| problem("no challenge yet"))?;
+        if now_seconds() >= answer_by {
+            return Err(problem("the CA no longer waits for this answer: start again with a new invitation"));
+        }
         let mut body = json!({ "nonce": nonce });
         if let Some(code) = code {
             body["code"] = json!(code);
         }
-        let mut response = Message::new(RESPONSE, body).thid(enrollment.id.clone());
+        let mut response = self.in_thread(enrollment, Message::new(RESPONSE, body));
         self.address(&enrollment.connection_id, &mut response)?;
         let old = match &enrollment.renews {
             Some(id) => Some(self.enrollment(id)?.key),
@@ -426,8 +461,23 @@ impl Agent {
         if let Some(old) = &old {
             proofs.push((PRIOR_PROOF, old));
         }
-        attach_proofs(&mut response, &proofs)?;
-        self.send(&enrollment.connection_id, response).await
+        attach_proofs(&mut response, PIURI, &proofs)?;
+        self.reply(&enrollment.connection_id, &challenge, response).await
+    }
+
+    /// A message of ours in an enrollment's thread, good until the exchange ends.
+    fn in_thread(&self, enrollment: &Enrollment, message: Message) -> Message {
+        message.thid(enrollment.id.clone()).expires_time(enrollment.deadline.unwrap_or_else(|| now_seconds() + DAY))
+    }
+
+    /// Tell the CA why we stop, and stop.
+    async fn refuse_enrollment(&self, enrollment: &Enrollment, answers: &str, Refusal(code, why): Refusal, shown: &str) {
+        let mut report = self.in_thread(enrollment, Message::new(crate::protocols::PROBLEM_REPORT, json!({ "code": code, "comment": why })));
+        report.pthid = report.thid.take();
+        if let Err(error) = self.reply(&enrollment.connection_id, answers, report).await {
+            tracing::warn!(%error, "could not tell the CA of a problem");
+        }
+        self.fail_enrollment(&enrollment.id, &format!("{shown}: {why}"));
     }
 
     fn update_enrollment(&self, id: &str, change: impl FnOnce(&mut Enrollment)) -> Option<Enrollment> {
@@ -459,7 +509,11 @@ impl Agent {
     /// Whether messages on this connection go only over the peer's WebSocket: an open exchange, or a delegation
     /// we granted (whose notices and revocations come on the requester's socket).
     pub(crate) fn websocket_only(&self, connection_id: &str) -> bool {
-        self.inner.websocket_only.lock().unwrap().contains(connection_id) || self.store().data.grants.iter().any(|g| g.connection_id == connection_id)
+        if self.inner.websocket_only.lock().unwrap().contains(connection_id) {
+            return true;
+        }
+        let store = self.store();
+        store.data.grants.iter().any(|g| g.connection_id == connection_id) || store.data.signoffs.iter().any(|s| s.pending.is_some() && s.connection_id == connection_id)
     }
 
     /// The socket to `uri` closed: open exchanges over it can't finish.
@@ -472,6 +526,9 @@ impl Agent {
 
     /// A CAWG enrollment message, or a problem report on an enrollment's thread.
     pub(crate) async fn handle_enrollment_message(&self, connection_id: &str, message: &Message) -> Result<bool> {
+        if message.type_ == REVOKE {
+            return self.take_revocation(connection_id, message).await;
+        }
         let thread = message.thid.as_deref().or(message.pthid.as_deref());
         let Some(enrollment) = self
             .store()
@@ -483,99 +540,203 @@ impl Agent {
         else {
             return Ok(false);
         };
-        if !enrollment.state.is_open() {
+        if !self.is_new(connection_id, message, enrollment.deadline).await? || !enrollment.state.is_open() {
             return Ok(true);
         }
         let id = enrollment.id.as_str();
+        if message.type_ == crate::protocols::PROBLEM_REPORT {
+            let code = message.body_str("code").unwrap_or_default();
+            let text = report_text(message);
+            if code == WRONG_CODE && enrollment.method.as_deref() == Some("email-code") {
+                self.update_enrollment(id, |e| {
+                    e.state = EnrollmentState::CodeNeeded;
+                    e.retry = Some(text);
+                });
+            } else {
+                self.fail_enrollment(id, &text);
+            }
+            return Ok(true);
+        }
+        if let Err(fault) = self.check_envelope(connection_id, message, enrollment.deadline) {
+            self.refuse_enrollment(&enrollment, &message.id, fault.into(), "refused what the CA sent").await;
+            return Ok(true);
+        }
         match message.type_.as_str() {
-            CHALLENGE => {
-                let nonce = message.body_str("nonce").map(str::to_string);
-                let method = message.body_str("method").unwrap_or_default().to_string();
-                let Some(nonce) = nonce else {
-                    self.fail_enrollment(id, "the CA's challenge has no nonce");
-                    return Ok(true);
-                };
-                let updated = self.update_enrollment(id, |e| {
-                    e.nonce = Some(nonce);
-                    e.method = Some(method.clone());
-                    e.sent_to = message.body_str("sent_to").map(str::to_string);
-                    if method == "email-code" {
-                        e.state = EnrollmentState::CodeNeeded;
+            CHALLENGE => self.take_challenge(&enrollment, message).await,
+            STATUS => {
+                let theirs = message.body_str("fingerprint").unwrap_or_default();
+                let asked = enrollment.method.as_deref() == Some("enrollment") && enrollment.state == EnrollmentState::Requested;
+                let checked = check_shape(message, &["state", "fingerprint"], |_| false).map_err(Refusal::from).and_then(|()| {
+                    if !asked || message.body_str("state") != Some("pending") {
+                        Err(Refusal(UNEXPECTED, "there is nothing to confirm".into()))
+                    } else if theirs != enrollment.fingerprint() {
+                        Err(Refusal(KEY_BINDING, format!("the CA shows fingerprint {theirs}, but this key's is {}", enrollment.fingerprint())))
+                    } else {
+                        Ok(())
                     }
                 });
-                if method != "email-code" {
-                    if let Some(updated) = updated {
-                        if let Err(error) = self.send_response(&updated, None).await {
-                            self.fail_enrollment(id, &error.to_string());
-                        }
+                match checked {
+                    Ok(()) => {
+                        self.update_enrollment(id, |e| e.state = EnrollmentState::ConfirmOnSite);
                     }
-                }
-            }
-            STATUS => {
-                let theirs = message.body_str("fingerprint").unwrap_or_default().to_string();
-                if !theirs.is_empty() && theirs != enrollment.fingerprint() {
-                    self.fail_enrollment(id, &format!("the CA shows fingerprint {theirs}, but this key's is {}", enrollment.fingerprint()));
-                } else {
-                    self.update_enrollment(id, |e| e.state = EnrollmentState::ConfirmOnSite);
+                    Err(refusal) => self.refuse_enrollment(&enrollment, &message.id, refusal, "refused what the CA sent").await,
                 }
             }
             ISSUE => self.take_certificate(&enrollment, message).await?,
-            crate::protocols::PROBLEM_REPORT => {
-                let code = message.body_str("code").unwrap_or_default();
-                let text = report_text(message);
-                if code == WRONG_CODE {
-                    self.update_enrollment(id, |e| {
-                        e.state = EnrollmentState::CodeNeeded;
-                        e.retry = Some(text);
-                    });
-                } else {
-                    self.fail_enrollment(id, &text);
-                }
+            DECLINE => {
+                let reason = message.body_str("reason").map(|r| format!(": {r}")).unwrap_or_default();
+                self.fail_enrollment(id, &format!("the CA declined{reason}"));
             }
             other => tracing::debug!(r#type = other, "ignoring an enrollment message"),
         }
         Ok(true)
     }
 
+    /// Take the CA's challenge. First of all it must show which did:web the CA is.
+    async fn take_challenge(&self, enrollment: &Enrollment, message: &Message) {
+        let id = enrollment.id.as_str();
+        let (ca_did, method) = match self.check_challenge(enrollment, message).await {
+            Ok(checked) => checked,
+            Err(refusal) => return self.refuse_enrollment(enrollment, &message.id, refusal, "refused the CA's challenge").await,
+        };
+        let known = self.store().data.enrollments.iter().any(|e| e.certificate.as_ref().is_some_and(|c| c.ca_did.as_deref() == Some(&ca_did)));
+        let state = match method.as_str() {
+            // The person approves the CA with the code
+            "email-code" => EnrollmentState::CodeNeeded,
+            _ if known => EnrollmentState::Requested,
+            _ => EnrollmentState::ApproveCa,
+        };
+        let updated = self.update_enrollment(id, |e| {
+            e.nonce = message.body_str("nonce").map(str::to_string);
+            e.challenge = message.expires_time.map(|t| (message.id.clone(), t));
+            e.ca_did = Some(ca_did);
+            e.sent_to = message.body_str("sent_to").map(str::to_string);
+            e.method = Some(method);
+            e.state = state;
+        });
+        if let Some(updated) = updated.filter(|_| state == EnrollmentState::Requested) {
+            if let Err(error) = self.send_response(&updated, None).await {
+                self.fail_enrollment(id, &error.to_string());
+            }
+        }
+    }
+
+    /// The CA's did:web and its method.
+    async fn check_challenge(&self, enrollment: &Enrollment, message: &Message) -> std::result::Result<(String, String), Refusal> {
+        let ca_did = message.body_str("ca_did").unwrap_or_default().to_string();
+        self.check_web_proof(&enrollment.connection_id, message, PIURI, CA_PROOF, &ca_did).await.map_err(|why| Refusal(CA_UNVERIFIED, why))?;
+        let refuse = |why: &str| Err(Refusal(UNEXPECTED, why.into()));
+        if enrollment.nonce.is_some() || enrollment.state != EnrollmentState::Requested {
+            return refuse("this exchange has a challenge already");
+        }
+        let method = message.body_str("method").unwrap_or_default().to_string();
+        let mut fields = vec!["ca_did", "nonce", "method", "alg"];
+        if method == "email-code" {
+            fields.push("sent_to");
+        }
+        check_shape(message, &fields, |id| id == CA_PROOF)?;
+        let old = match &enrollment.renews {
+            Some(old) => Some(self.enrollment(old).map_err(|e| Refusal(UNEXPECTED, e.to_string()))?),
+            None => None,
+        };
+        let offered = match &old {
+            Some(_) => method == "renewal",
+            None => matches!(method.as_str(), "enrollment" | "email-code"),
+        };
+        if !offered {
+            return refuse(&format!("this wallet didn't offer the method `{method}`"));
+        }
+        if message.body_str("nonce").is_none_or(str::is_empty) || message.body["alg"] != json!(["EdDSA"]) {
+            return refuse("the challenge has no nonce, or not the algorithm of our key");
+        }
+        if old.and_then(|e| e.certificate?.ca_did).is_some_and(|issued| issued != ca_did) {
+            return Err(Refusal(CA_UNVERIFIED, format!("{ca_did} did not issue the certificate to renew")));
+        }
+        Ok((ca_did, method))
+    }
+
+    /// The CA tells us, in a thread of its own, that it revoked a certificate of ours. Only a key of the did:web that
+    /// issued it can say so.
+    async fn take_revocation(&self, connection_id: &str, message: &Message) -> Result<bool> {
+        let serial = message.body_str("serial").unwrap_or_default();
+        let issued = |e: &Enrollment| e.connection_id == connection_id && e.certificate.is_some();
+        let Some(enrollment) = self.store().data.enrollments.iter().find(|e| issued(e)).cloned() else { return Ok(false) };
+        if !self.is_new(connection_id, message, None).await? {
+            return Ok(true);
+        }
+        let certificate = enrollment.certificate.as_ref().expect("it has one");
+        let checked = async {
+            self.check_envelope(connection_id, message, None)?;
+            check_lifetime(message, DAY)?;
+            check_shape(message, &["serial", "reason"], |id| id == PROOF)?;
+            let ca = certificate.ca_did.as_deref().filter(|_| certificate.serial == serial);
+            let ca = ca.ok_or_else(|| Refusal(KEY_BINDING, "that is not a certificate of yours".into()))?;
+            self.check_web_proof(connection_id, message, PIURI, PROOF, ca).await.map_err(|why| Refusal(KEY_BINDING, why))
+        };
+        match checked.await {
+            Ok(_) => {
+                let reason = message.body_str("reason").map(|r| format!(": {r}")).unwrap_or_default();
+                self.update_enrollment(&enrollment.id, |e| {
+                    if let Some(c) = e.certificate.as_mut() {
+                        c.revoked.get_or_insert_with(|| format!("by the CA{reason}"));
+                    }
+                });
+            }
+            Err(Refusal(code, why)) => {
+                let expires = now_seconds() + DAY;
+                let report = Message::new(crate::protocols::PROBLEM_REPORT, json!({ "code": code, "comment": why })).pthid(message.id.clone()).expires_time(expires);
+                if let Err(error) = self.reply(connection_id, &message.id, report).await {
+                    tracing::warn!(%error, "could not refuse a revocation notice");
+                }
+            }
+        }
+        Ok(true)
+    }
+
     /// Check the issued chain; ack it, or report the mismatch (the CA then revokes it).
     async fn take_certificate(&self, enrollment: &Enrollment, issue: &Message) -> Result<()> {
-        let serial = issue.body_str("serial").unwrap_or_default().to_string();
-        let checked = attachment_text(issue, "chain")
-            .ok_or_else(|| problem("the issue message has no chain"))
-            .and_then(|pem| self.check_chain(enrollment, &pem, &serial));
+        let answered = enrollment.nonce.is_some() && matches!(enrollment.state, EnrollmentState::Requested | EnrollmentState::ConfirmOnSite);
+        let checked = if answered { self.check_issue(enrollment, issue) } else { Err(problem("the CA issued it before we answered its challenge")) };
         match checked {
-            Ok(mut certificate) => {
-                certificate.assurance = issue.body_str("assurance").map(str::to_string);
-                let ack = Message::new(ACK, json!({ "serial": serial })).thid(enrollment.id.clone());
-                if let Err(error) = self.send(&enrollment.connection_id, ack).await {
-                    self.fail_enrollment(&enrollment.id, &format!("could not acknowledge the certificate: {error}"));
-                    return Ok(());
-                }
-                if let Some(old) = &enrollment.renews {
-                    self.update_enrollment(old, |e| {
-                        if let Some(c) = e.certificate.as_mut() {
-                            c.revoked.get_or_insert_with(|| "superseded".into());
-                        }
-                    });
-                }
+            Ok(certificate) => {
+                let ack = self.in_thread(enrollment, Message::new(ACK, json!({ "serial": certificate.serial })));
+                // Kept before it is acknowledged: the CA counts it as ours from then on
                 self.update_enrollment(&enrollment.id, |e| {
                     e.state = EnrollmentState::Issued;
                     e.certificate = Some(certificate);
                 });
+                if let Err(error) = self.reply(&enrollment.connection_id, &issue.id, ack).await {
+                    tracing::warn!(%error, "could not acknowledge a certificate");
+                }
             }
             Err(error) => {
-                let report = Message::new(crate::protocols::PROBLEM_REPORT, json!({ "code": CHAIN_MISMATCH, "comment": error.to_string() }))
-                    .pthid(enrollment.id.clone());
-                if let Err(send_error) = self.send(&enrollment.connection_id, report).await {
-                    tracing::warn!(%send_error, "could not report a refused certificate");
-                }
-                self.fail_enrollment(&enrollment.id, &format!("the issued certificate was refused: {error}"));
+                self.refuse_enrollment(enrollment, &issue.id, Refusal(CHAIN_MISMATCH, error.to_string()), "the issued certificate was refused").await;
             }
         }
         Ok(())
     }
 
-    fn check_chain(&self, enrollment: &Enrollment, pem: &str, serial: &str) -> Result<SigningCertificate> {
+    fn check_issue(&self, enrollment: &Enrollment, issue: &Message) -> Result<SigningCertificate> {
+        check_shape(issue, &["serial", "not_after", "assurance"], |id| id == "chain").map_err(|fault| problem(fault.to_string()))?;
+        let pem = attachment_text(issue, "chain").ok_or_else(|| problem("the issue message has no chain"))?;
+        let mut certificate = self.check_chain(enrollment, &pem)?;
+        let said = |field: &str| issue.body_str(field).unwrap_or_default().to_string();
+        if said("serial") != certificate.serial {
+            return Err(problem(format!("the certificate's serial is {}, not {}", certificate.serial, said("serial"))));
+        }
+        let ends = owt_vc::time::format_datetime(certificate.not_after as i64);
+        if said("not_after") != ends {
+            return Err(problem(format!("the certificate ends at {ends}, not {}", said("not_after"))));
+        }
+        if let Some(assurance) = issue.body.get("assurance") {
+            let leaf = &parse_pem_chain(&pem).map_err(|e| problem(e.to_string()))?[0];
+            let assurance = assurance.as_str().filter(|a| leaf.policies().iter().any(|p| p == a));
+            certificate.assurance = Some(assurance.ok_or_else(|| problem("the certificate doesn't have the assurance the CA says"))?.to_string());
+        }
+        Ok(certificate)
+    }
+
+    fn check_chain(&self, enrollment: &Enrollment, pem: &str) -> Result<SigningCertificate> {
         let chain = parse_pem_chain(pem).map_err(|e| problem(e.to_string()))?;
         let anchors = self.trust_anchors(TrustUse::Signing);
         let anchor = verify_chain(&chain, &anchors, now_seconds()).map_err(|e| {
@@ -592,11 +753,8 @@ impl Agent {
         if leaf.emails() != [enrollment.email.as_str()] {
             return Err(problem(format!("the certificate's email is {:?}, not {}", leaf.emails(), enrollment.email)));
         }
-        if !serial.is_empty() && !leaf.serial_hex().trim_start_matches('0').eq_ignore_ascii_case(serial.trim_start_matches('0')) {
-            return Err(problem(format!("the certificate's serial is {}, not {serial}", leaf.serial_hex())));
-        }
         Ok(SigningCertificate {
-            serial: if serial.is_empty() { leaf.serial_hex() } else { serial.to_string() },
+            serial: leaf.serial_hex().trim_start_matches('0').to_string(),
             chain_pem: pem.to_string(),
             subject: leaf.subject(),
             email: enrollment.email.clone(),
@@ -604,6 +762,7 @@ impl Agent {
             assurance: None,
             trusted_via: anchor.subject(),
             root_sha256: anchor.sha256(),
+            ca_did: enrollment.ca_did.clone(),
             revoked: None,
         })
     }
@@ -620,35 +779,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn proofs_sign_the_message_as_the_ca_checks_it() {
-        let key = Ed25519KeyPair::generate();
-        let mut message = Message::new(RESPONSE, json!({ "nonce": "n", "code": "123456" })).thid("req-1");
-        message.from = Some("did:peer:4wallet".into());
-        message.to = Some(vec!["did:peer:2ca".into()]);
-        attach_proofs(&mut message, &[(PROOF, &key)]).unwrap();
-        let data = &message.attachments.as_ref().unwrap()[0].data;
-        assert_eq!(data["json"], statement(&message).unwrap(), "proofs are left out of the statement");
-        assert_eq!(data["json"]["message"]["to"], json!(["did:peer:2ca"]));
-        assert_eq!(data["json"]["attachments_sha256"], json!({}));
-        let jws = data["jws"].as_str().unwrap();
-        let (header, signature) = jws.split_once("..").unwrap();
-        let input = format!("{header}.{}", b64url_encode(jcs(&data["json"]).unwrap()));
-        let signature = owt_didcomm::encoding::b64url_decode(signature).unwrap();
-        key.public().verify_ed25519(input.as_bytes(), &signature).unwrap();
-        // JCS orders keys, whatever order the body was built in
-        assert_eq!(digest(&json!({ "b": 1, "a": "x" })).unwrap(), digest(&json!({ "a": "x", "b": 1 })).unwrap());
+    fn fingerprints_are_the_protocols() {
+        let vector: Value = serde_json::from_str(include_str!("../tests/vectors/email-code.json")).unwrap();
+        let did = vector["messages"][0]["body"]["key"].as_str().unwrap();
+        let key = owt_vc::cawg::ed25519_of_did_key(did).unwrap();
+        assert_eq!(fingerprint_of(&key), vector["email"]["fingerprint"].as_str().unwrap());
     }
 
     #[test]
-    fn fingerprints() {
-        let key = Ed25519KeyPair::from_secret([7; 32]);
-        let e = Enrollment {
-            id: "r".into(), connection_id: "c".into(), invitation_id: "i".into(), uri: "ws://x".into(), ca: None,
-            email: "a@b".into(), key, renews: None, state: EnrollmentState::Requested, method: None, nonce: None,
-            sent_to: None, retry: None, error: None, certificate: None, created_at: 0, updated_at: 0,
-        };
-        assert!(e.key_did().starts_with("did:key:z6Mk"));
-        assert_eq!(e.fingerprint(), e.key_did()["did:key:z6Mk".len()..]["".len()..8]);
-        assert!(e.public().get("key").is_some() && !e.public().to_string().contains("secret"));
+    fn codes_are_sent_as_the_ca_made_them() {
+        assert_eq!(normalized_code(" 123 456 ").as_deref(), Some("123456"));
+        let long = "abcdefghij-klmnopqrst-uvwxyz".replace("uvwxyz", "uvw234");
+        assert_eq!(normalized_code(&long).as_deref(), Some("ABCDEFGHIJKLMNOPQRSTUVW234"));
+        for wrong in ["", "12345", "1234567", "12345a", "ABCDEFGHIJKLMNOPQRSTUVW231"] {
+            assert_eq!(normalized_code(wrong), None, "{wrong}");
+        }
     }
 }

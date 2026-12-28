@@ -1,0 +1,11 @@
+{
+  "salt": "33jj5bqQNI++kmsq2wkV1tusWS0L5/UMVtXf1SZtTdY=",
+  "agreement": {
+    "term": "one year",
+    "fee": "100"
+  },
+  "privateTermsDigest": {
+    "alg": "sha256",
+    "digest": "5kYNK9Xj6obYzYYVsjMfAjThkzMqsFvbv82QKkiQ7us="
+  }
+}

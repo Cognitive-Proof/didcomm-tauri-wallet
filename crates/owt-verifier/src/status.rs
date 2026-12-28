@@ -86,6 +86,25 @@ fn rank(status: &Status) -> u8 {
     }
 }
 
+/// The status of a W3C credential whose proof was checked elsewhere. Its list is read anew, and its issuer's keys are those
+/// its did:web has now.
+pub async fn credential_status(agent: &Agent, contexts: owt_vc::jsonld::StaticLoader, credential: &Value) -> CredentialStatus {
+    let config = crate::VerifierConfig { contexts, ..Default::default() };
+    let inner = Inner { config, lists: Lists::default(), events: tokio::sync::broadcast::channel(1).0 };
+    let strings = |v: &Value| v.as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
+    let genuine = Genuine::JsonLd(owt_vc::w3c::VerifiedLdCredential {
+        issuer: owt_vc::w3c::issuer_id(credential).unwrap_or_default().to_string(),
+        types: strings(&credential["type"]),
+        credential: credential.clone(),
+        subject_ids: vec![],
+        proof_type: String::new(),
+        verification_method: String::new(),
+        issued: None,
+        expires: None,
+    });
+    inner.status(agent, &genuine, &[]).await
+}
+
 impl Inner {
     /// The worst of a credential's statuses.
     pub async fn status(&self, agent: &Agent, credential: &Genuine, anchors: &[Certificate]) -> CredentialStatus {
