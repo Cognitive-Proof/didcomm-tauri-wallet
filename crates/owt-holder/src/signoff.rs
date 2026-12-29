@@ -25,7 +25,7 @@
 //!
 //! The wallet doesn't get the original file, so all it can say of an asset is what the requester shows ([`PREVIEW`]).
 
-use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use owt_didcomm::did::did_of;
 use owt_didcomm::message::{now_seconds, Attachment};
@@ -894,7 +894,7 @@ impl Agent {
                 return Err(refuse("the cosigned consent is not referenced".into()));
             }
             for (label, content) in signoff.announced_content() {
-                let bytes = attachment(message, label).and_then(|d| STANDARD.decode(d.get("base64")?.as_str()?).ok());
+                let bytes = attachment(message, label).and_then(|d| attachment_bytes(d.get("base64")?.as_str()?));
                 let bytes = bytes.ok_or_else(|| Refusal(problem::ASSERTION_MISMATCH, format!("the bytes of {label} are missing")))?;
                 decoded.check_assertion(label, content, &bytes).map_err(|e| Refusal(problem::ASSERTION_MISMATCH, e.to_string()))?;
             }
@@ -1008,7 +1008,7 @@ impl Agent {
             let tbs = URL_SAFE_NO_PAD.decode(signoff.to_be_signed.as_deref().ok_or("we signed nothing")?).map_err(|_| "to_be_signed")?;
             let signature = URL_SAFE_NO_PAD.decode(signoff.signature.as_deref().ok_or("we signed nothing")?).map_err(|_| "signature")?;
             let identity = attachment(message, "identity").and_then(|d| d.get("base64")?.as_str()).ok_or("the ack has no identity assertion")?;
-            let identity = STANDARD.decode(identity).map_err(|_| "the identity assertion is not base64")?;
+            let identity = attachment_bytes(identity).ok_or("the identity assertion is not base64")?;
             let decoded = vc::decode_sig_structure(&tbs).map_err(|e| e.to_string())?;
             decoded.confirm(&identity, &signature).map_err(|e| e.to_string())
         })();
@@ -1332,4 +1332,23 @@ fn check_consent(s: &Signoff, credential: &Value, delegation: Option<&Delegation
         }
     }
     Ok(())
+}
+
+/// An attachment's `data.base64`: unpadded base64url (DIDComm v2), or the standard base64 some agents send.
+pub(crate) fn attachment_bytes(text: &str) -> Option<Vec<u8>> {
+    URL_SAFE_NO_PAD.decode(text.trim_end_matches('=').replace('+', "-").replace('/', "_")).ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::attachment_bytes;
+
+    #[test]
+    fn attachments_are_read_in_either_base64() {
+        let bytes = vec![0xfb, 0xff, 0xfe, 0x01];
+        for text in ["-__-AQ", "-__-AQ==", "+//+AQ==", "+//+AQ"] {
+            assert_eq!(attachment_bytes(text), Some(bytes.clone()), "{text}");
+        }
+        assert_eq!(attachment_bytes("not base64!"), None);
+    }
 }

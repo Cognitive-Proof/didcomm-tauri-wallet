@@ -221,7 +221,7 @@ impl From<Fault> for Refusal {
 fn attachment_text(message: &Message, id: &str) -> Option<String> {
     let data = &message.attachments.iter().flatten().find(|a| a.id.as_deref() == Some(id))?.data;
     if let Some(b64) = data.get("base64").and_then(Value::as_str) {
-        return String::from_utf8(STANDARD.decode(b64).ok()?).ok();
+        return String::from_utf8(crate::signoff::attachment_bytes(b64)?).ok();
     }
     data.get("json").and_then(Value::as_str).map(str::to_string)
 }
