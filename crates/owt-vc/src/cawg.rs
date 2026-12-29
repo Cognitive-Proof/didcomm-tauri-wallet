@@ -299,7 +299,7 @@ pub struct StatusEntry {
 pub struct DelegationRequest {
     /// The agent certificate's did:key.
     pub agent: String,
-    /// `delegated`: whose grant (`mailto:`).
+    /// `accept` and `delegated`: whose grant (`mailto:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     pub scope: Scope,
@@ -356,8 +356,26 @@ impl DelegationRequest {
     }
 }
 
+/// What an agent checks of a delegation it is asked to accept: that `principal_key` (a did:key), and nobody else, signed
+/// exactly what `request` says, and that it may still be granted at `now`.
+pub fn check_offered_delegation(credential: &Value, request: &DelegationRequest, principal_key: &str, now: i64) -> Result<()> {
+    request.check_grantable(now)?;
+    let principal = request.principal.as_deref().ok_or_else(|| invalid("the request doesn't say whose delegation it is"))?;
+    // The principal chose the id, and the request and challenge are those of its own exchange
+    let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_string).ok_or_else(|| invalid("the delegation has no id or evidence"));
+    let evidence = &credential["evidence"][0];
+    let expected = request.credential(&text(&credential["id"])?, principal_key, principal, &text(&evidence["request"])?, &text(&evidence["challenge"])?);
+    if unsecured(credential)? != expected {
+        return Err(invalid("the delegation is not what the request says, or not by the principal's key"));
+    }
+    match verify_proofs(credential)?.as_slice() {
+        [proof] if proof.valid && proof.signer() == principal_key => Ok(()),
+        _ => Err(invalid("the delegation must be signed by its principal alone")),
+    }
+}
+
 /// What an agent checks of a delegation it is asked to sign under: it is a CAWG delegation without onward
-/// delegation, to `agent` from `principal`, signed by its issuer (and at most by the agent, after), valid at `now`,
+/// delegation, to `agent` from `principal`, signed by its issuer and then accepted by the agent, valid at `now`,
 /// and its scope covers `requested`.
 pub fn check_held_delegation(credential: &Value, agent: &str, principal: Option<&str>, requested: &Scope, now: i64) -> Result<(), DelegationProblem> {
     let bad = |m: &str| DelegationProblem::Invalid(m.to_string());
@@ -375,8 +393,8 @@ pub fn check_held_delegation(credential: &Value, agent: &str, principal: Option<
     let issuer = credential["issuer"].as_str().unwrap_or_default();
     let proofs = verify_proofs(credential).map_err(|e| DelegationProblem::Invalid(e.to_string()))?;
     let signers: Vec<&str> = proofs.iter().map(ProofCheck::signer).collect();
-    if !proofs.iter().all(|p| p.valid) || !(signers == [issuer] || signers == [issuer, agent]) {
-        return Err(bad("the delegation must be signed by its issuer, and at most by this wallet after"));
+    if !proofs.iter().all(|p| p.valid) || signers != [issuer, agent] {
+        return Err(bad("the delegation must be signed by its issuer, and then accepted by this wallet"));
     }
     let at = |k: &str| credential[k].as_str().and_then(crate::time::parse_datetime);
     if at("validFrom").is_none_or(|t| t > now) || at("validUntil").is_none_or(|t| t < now) {
@@ -883,8 +901,19 @@ mod tests {
         add_proof(&mut vc, &principal, "2026-12-18T00:00:00Z").unwrap();
         let editorial = Scope { uses: vec!["editorial".into()], ..scope.clone() };
         let agent_did = did_key_of(&agent);
-        check_held_delegation(&vc, &agent_did, Some("mailto:p@example.com"), &editorial, now).unwrap();
+        let offered = DelegationRequest { principal: Some("mailto:p@example.com".into()), ..request.clone() };
+        let principal_did = did_key_of(&principal);
+        check_offered_delegation(&vc, &offered, &principal_did, now).unwrap();
+        assert!(check_offered_delegation(&vc, &request, &principal_did, now).is_err(), "nobody's");
+        assert!(check_offered_delegation(&vc, &offered, &agent_did, now).is_err(), "by another key");
+        assert!(check_offered_delegation(&vc, &DelegationRequest { scope: editorial.clone(), ..offered.clone() }, &principal_did, now).is_err(), "more than it says");
+        assert!(check_offered_delegation(&vc, &offered, &principal_did, now + 40 * 86_400).is_err(), "over");
+        let mut changed = vc.clone();
+        changed["credentialSubject"]["onwardDelegation"] = json!(true);
+        assert!(check_offered_delegation(&changed, &offered, &principal_did, now).is_err(), "onward");
+        assert!(check_held_delegation(&vc, &agent_did, Some("mailto:p@example.com"), &editorial, now).is_err(), "not accepted yet");
         add_proof(&mut vc, &agent, "2026-12-18T00:00:00Z").unwrap();
+        assert!(check_offered_delegation(&vc, &offered, &principal_did, now).is_err(), "accepted already");
         check_held_delegation(&vc, &agent_did, Some("mailto:p@example.com"), &editorial, now).unwrap();
         assert!(matches!(check_held_delegation(&vc, &agent_did, None, &Scope { uses: vec!["commercial".into()], ..scope.clone() }, now), Err(DelegationProblem::OutOfScope(_))));
         assert!(check_held_delegation(&vc, &did_key_of(&principal), None, &editorial, now).is_err(), "not to us");

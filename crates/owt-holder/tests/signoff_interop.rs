@@ -1,7 +1,7 @@
 //! CAWG Sign-off against a running did-com-o-tron, with signing certificates the wallet enrolls for at a running
 //! ca-example-cawg that issues under did-com-o-tron's CAWG test root:
 //! `direct` (with and without consent, declined, consent for someone else), `delegate` with notices and revocation
-//! from the wallet, and `delegated` (this wallet as the remote agent, with consent under the delegation).
+//! from the wallet, and `accept` and `delegated` (this wallet as the remote agent, with consent under the delegation).
 //!
 //! Start the CA (in its checkout) and did-com-o-tron (in its checkout):
 //!
@@ -61,9 +61,10 @@ impl Servers {
 
     /// A wallet with a signing certificate for a fresh email, enrolled with an emailed code.
     async fn wallet(&self) -> (Agent, Enrollment) {
-        // A requester on this machine has a did:web that is only fetched when it is mapped
-        let hosts = self.requester.strip_prefix("http://").map(|host| Hosts::parse(&format!("{host}={}", self.requester)).unwrap());
-        let agent = Agent::open(AgentConfig { hosts: hosts.unwrap_or_default(), ..Default::default() }).unwrap();
+        // Both say that they are a did:web, and the lists that they sign are at https URLs: on this machine they are http
+        let mapped: Vec<String> = [&self.requester, &self.ca].iter().filter_map(|u| Some(format!("{}={u}", u.strip_prefix("http://")?))).collect();
+        let hosts = if mapped.is_empty() { Hosts::default() } else { Hosts::parse(&mapped.join(",")).unwrap() };
+        let agent = Agent::open(AgentConfig { hosts, ..Default::default() }).unwrap();
         let root = self.http.get(format!("{}/ca.pem", self.ca)).send().await.unwrap().text().await.unwrap();
         agent.trust_certificate_for(&root, &[TrustUse::Signing]).unwrap();
         let email = format!("owt-{}@example.com", &uuid::Uuid::new_v4().to_string()[..8]);
@@ -113,6 +114,31 @@ impl Servers {
         (session, view["invitation_url"].as_str().unwrap().to_string())
     }
 
+    /// Whether the requester would ask for a sign-off with these options.
+    async fn try_signoff(&self, options: Value) -> bool {
+        let session = self.upload().await;
+        self.http.post(format!("{}/api/sessions/{session}/signoff", self.requester)).json(&options).send().await.unwrap().status().is_success()
+    }
+
+    /// `principal` grants a delegation to the key `agent`, which still has to accept it.
+    async fn offer(&self, principal: &Agent, agent: &str) -> Offer {
+        let form = json!({ "agent": agent, "production": SHOOT, "uses": ["editorial", "archival"], "days": 30 });
+        let view = self.post(format!("{}/api/grants", self.requester), form).await;
+        let signoff = principal.accept_signoff_invitation(view["invitation"]["invitation_url"].as_str().unwrap()).await.unwrap();
+        wait_state(principal, &signoff.id, SignoffState::RequestReceived).await;
+        principal.approve_signoff(&signoff.id, None).await.unwrap();
+        for _ in 0..200 {
+            let request = self.get(format!("{}/api/grant-requests/{}", self.requester, view["request_id"].as_str().unwrap())).await;
+            if request["status"] == "accepting" {
+                let text = |v: &Value| v.as_str().unwrap().to_string();
+                return Offer { signoff_id: signoff.id, grant_id: text(&request["grant_id"]), invitation: text(&request["agent_invitation"]["invitation_url"]) };
+            }
+            assert_ne!(request["status"], "failed", "{request}");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("the grant never waited for its agent");
+    }
+
     /// The requester, as the wallet shows it once it has proven its did:web.
     fn verified(&self) -> Option<RequesterCheck> {
         Some(RequesterCheck::Verified { host: self.requester.split_once("://").unwrap().1.into() })
@@ -121,6 +147,15 @@ impl Servers {
     async fn session(&self, session: &str) -> Value {
         self.get(format!("{}/api/sessions/{session}", self.requester)).await
     }
+}
+
+/// A delegation that its principal granted, and its agent has yet to accept.
+struct Offer {
+    /// The principal's side.
+    signoff_id: String,
+    grant_id: String,
+    /// For the agent.
+    invitation: String,
 }
 
 async fn wait(mut done: impl FnMut() -> bool) {
@@ -143,6 +178,12 @@ async fn wait_state(agent: &Agent, id: &str, state: SignoffState) -> owt_holder:
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     panic!("sign-off never reached {state:?}: {:?}", agent.signoff(id).unwrap());
+}
+
+/// Why it failed, once it has.
+async fn wait_failed(agent: &Agent, id: &str) -> String {
+    wait(|| agent.signoff(id).unwrap().state == SignoffState::Failed && agent.signoff(id).unwrap().error.is_some()).await;
+    agent.signoff(id).unwrap().error.unwrap()
 }
 
 fn consent(email: &str) -> Value {
@@ -258,15 +299,24 @@ async fn a_remote_agent_signs_under_the_delegation() {
     let (principal, p) = s.wallet().await;
     let (agent, a) = s.wallet().await;
 
-    // The principal grants this agent wallet's key a delegation
-    let form = json!({ "agent": a.key_did(), "production": SHOOT, "uses": ["editorial", "archival"], "days": 30 });
-    let view = s.post(format!("{}/api/grants", s.requester), form).await;
-    let signoff = principal.accept_signoff_invitation(view["invitation"]["invitation_url"].as_str().unwrap()).await.unwrap();
-    wait_state(&principal, &signoff.id, SignoffState::RequestReceived).await;
-    principal.approve_signoff(&signoff.id, None).await.unwrap();
-    wait_state(&principal, &signoff.id, SignoffState::Granted).await;
+    // The principal grants this agent wallet's key a delegation. It is nobody's to use until the agent accepts it
+    let offer = s.offer(&principal, &a.key_did()).await;
+    let use_it = json!({ "delegated": { "grant_id": offer.grant_id, "production": SHOOT, "uses": ["editorial"] } });
+    assert!(!s.try_signoff(use_it.clone()).await, "not accepted yet");
+    let job = agent.accept_signoff_invitation(&offer.invitation).await.unwrap();
+    let shown = wait_state(&agent, &job.id, SignoffState::RequestReceived).await;
+    assert_eq!(shown.mode.as_deref(), Some("accept"));
+    assert_eq!(shown.requester, s.verified());
+    assert_eq!(shown.request.as_ref().unwrap()["delegation"]["principal"], format!("mailto:{}", p.email));
+    assert!(shown.blocker.is_none(), "{:?}", shown.blocker);
+    assert_eq!(principal.signoff(&offer.signoff_id).unwrap().state, SignoffState::Approved);
+    agent.approve_signoff(&job.id, None).await.unwrap();
+    let accepted = wait_state(&agent, &job.id, SignoffState::Accepted).await;
+    wait_state(&principal, &offer.signoff_id, SignoffState::Granted).await;
     let grant = principal.grants().pop().unwrap();
-    assert_eq!(grant.credential["proof"].as_array().unwrap().len(), 1, "the remote agent countersigns later");
+    assert_eq!(grant.id, offer.grant_id);
+    assert_eq!(grant.credential["proof"].as_array().unwrap().len(), 2, "signed by both");
+    assert_eq!(accepted.delegation.as_ref(), Some(&grant.credential), "both have the same delegation");
 
     // The agent signs under it, giving consent for the principal within it
     let mut options = json!({ "delegated": { "grant_id": grant.id, "production": SHOOT, "uses": ["editorial"] } });
@@ -299,4 +349,51 @@ async fn a_remote_agent_signs_under_the_delegation() {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert!(outcome.state == SignoffState::Failed || outcome.blocker.is_some(), "{outcome:?}");
+
+    // Revoked: the agent can't sign under it any more
+    let (_, invitation) = s.signoff(use_it).await;
+    let job = agent.accept_signoff_invitation(&invitation).await.unwrap();
+    wait_state(&agent, &job.id, SignoffState::RequestReceived).await;
+    principal.revoke_grant(&grant.id, None).await.unwrap();
+    agent.approve_signoff(&job.id, None).await.unwrap();
+    let refused = wait_failed(&agent, &job.id).await;
+    assert!(refused.contains("revoked"), "{refused}");
+}
+
+#[tokio::test]
+async fn a_delegation_that_the_agent_does_not_accept() {
+    let Some(s) = servers() else { return };
+    let ((principal, _), (agent, a)) = tokio::join!(s.wallet(), s.wallet());
+
+    // Declined: the principal hears that nothing came of it
+    let offer = s.offer(&principal, &a.key_did()).await;
+    let job = agent.accept_signoff_invitation(&offer.invitation).await.unwrap();
+    wait_state(&agent, &job.id, SignoffState::RequestReceived).await;
+    agent.decline_signoff(&job.id, Some("not now")).await.unwrap();
+    let why = wait_failed(&principal, &offer.signoff_id).await;
+    assert!(why.contains("declined"), "{why}");
+
+    // Not to this wallet: it can't approve
+    let offer = s.offer(&principal, &a.key_did()).await;
+    let job = principal.accept_signoff_invitation(&offer.invitation).await.unwrap();
+    let shown = wait_state(&principal, &job.id, SignoffState::RequestReceived).await;
+    assert!(shown.blocker.as_deref().unwrap().contains("not to any of this wallet's"), "{:?}", shown.blocker);
+    assert!(principal.approve_signoff(&job.id, None).await.is_err());
+
+    // Revoked while the agent was looking at it
+    let offer = s.offer(&principal, &a.key_did()).await;
+    let job = agent.accept_signoff_invitation(&offer.invitation).await.unwrap();
+    wait_state(&agent, &job.id, SignoffState::RequestReceived).await;
+    s.post(format!("{}/api/grants/{}/revoke", s.requester, offer.grant_id), json!({})).await;
+    let refused = agent.approve_signoff(&job.id, None).await.unwrap_err().to_string();
+    assert!(refused.contains("revoked"), "{refused}");
+
+    // From someone whose certificate was revoked since they granted it
+    let (leaver, l) = s.wallet().await;
+    let offer = s.offer(&leaver, &a.key_did()).await;
+    let invitation = s.post(format!("{}/api/invitations", s.ca), json!({})).await["url"].as_str().unwrap().to_string();
+    leaver.revoke_certificate(&l.id, &invitation, "keyCompromise").await.unwrap();
+    let job = agent.accept_signoff_invitation(&offer.invitation).await.unwrap();
+    let refused = wait_failed(&agent, &job.id).await;
+    assert!(refused.contains("was revoked"), "{refused}");
 }

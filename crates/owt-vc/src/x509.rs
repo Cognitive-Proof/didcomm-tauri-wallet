@@ -2,8 +2,8 @@
 //! signed with them: parsing, the names, key and key purposes they carry, and validating a chain up to a
 //! certificate the wallet trusts.
 //!
-//! Signatures: ECDSA P-256 with SHA-256 and Ed25519, the algorithms of HAIP and the EUDI registrars. No revocation
-//! (CRL, OCSP) checks yet.
+//! Signatures: ECDSA P-256 with SHA-256 and Ed25519, the algorithms of HAIP and the EUDI registrars. Revocation is
+//! read from complete CRLs ([`Certificate::is_revoked`]), which so far only CAWG chains are checked against; no OCSP.
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -12,8 +12,9 @@ use owt_didcomm::PublicKey;
 use sha2::{Digest, Sha256};
 use x509_cert::der::asn1::ObjectIdentifier;
 use x509_cert::der::{Decode, DecodePem, Encode};
-use x509_cert::ext::pkix::name::GeneralName;
-use x509_cert::ext::pkix::{BasicConstraints, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName};
+use x509_cert::crl::CertificateList;
+use x509_cert::ext::pkix::name::{DistributionPointName, GeneralName};
+use x509_cert::ext::pkix::{BasicConstraints, CrlDistributionPoints, ExtendedKeyUsage, KeyUsage, KeyUsages, SubjectAltName};
 
 use crate::error::{malformed, Error, Result};
 
@@ -27,6 +28,9 @@ const SUBJECT_ALT_NAME: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.
 const BASIC_CONSTRAINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.19");
 const KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.15");
 const CERTIFICATE_POLICIES: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.32");
+const CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.31");
+/// A CRL older than this says nothing, whatever its next update.
+const MAX_CRL_AGE: u64 = 24 * 60 * 60;
 const EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
 /// id-kp-oauthStatusSigning: a certificate delegated to sign status lists (draft-ietf-oauth-status-list).
 pub const OAUTH_STATUS_SIGNING: &str = "1.3.6.1.5.5.7.3.45";
@@ -265,6 +269,47 @@ impl Certificate {
         self.extension(BASIC_CONSTRAINTS).and_then(|der| BasicConstraints::from_der(der).ok()).is_some_and(|b| b.ca)
     }
 
+    /// Where its issuer publishes the complete list of what it revoked (cRLDistributionPoints).
+    pub fn crl_urls(&self) -> Vec<String> {
+        let Some(points) = self.extension(CRL_DISTRIBUTION_POINTS).and_then(|der| CrlDistributionPoints::from_der(der).ok()) else { return Vec::new() };
+        let names = points.0.into_iter().filter(|p| p.reasons.is_none() && p.crl_issuer.is_none()).filter_map(|p| match p.distribution_point {
+            Some(DistributionPointName::FullName(names)) => Some(names),
+            _ => None,
+        });
+        names
+            .flatten()
+            .filter_map(|name| match name {
+                GeneralName::UniformResourceIdentifier(uri) => Some(uri.to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Whether `crl` (DER) lists it. An error if that can't be told: the list must be complete, signed by `issuer`
+    /// itself, and made in the day before `now`.
+    pub fn is_revoked(&self, issuer: &Certificate, crl: &[u8], now: u64) -> Result<bool> {
+        let list = CertificateList::from_der(crl).map_err(|e| malformed(format!("CRL: {e}")))?;
+        let tbs = &list.tbs_cert_list;
+        if self.cert.tbs_certificate.issuer != tbs.issuer || issuer.cert.tbs_certificate.subject != tbs.issuer {
+            return Err(invalid("the CRL is another issuer's"));
+        }
+        if !issuer.extension(KEY_USAGE).is_none_or(|der| KeyUsage::from_der(der).is_ok_and(|ku| ku.0.contains(KeyUsages::CRLSign))) {
+            return Err(invalid(format!("{} may not sign CRLs", issuer.subject())));
+        }
+        let signed = tbs.to_der().map_err(|e| malformed(format!("CRL: {e}")))?;
+        issuer.check_signature(list.signature_algorithm.oid, &signed, list.signature.as_bytes().ok_or_else(|| malformed("CRL signature"))?)?;
+        let made = tbs.this_update.to_unix_duration().as_secs();
+        if made > now || now - made >= MAX_CRL_AGE || tbs.next_update.is_none_or(|t| t.to_unix_duration().as_secs() <= now) {
+            return Err(invalid("the CRL is not current"));
+        }
+        // A list for some certificates or reasons only, of changes, or for other issuers says so in a critical extension
+        let entries = || tbs.revoked_certificates.iter().flatten();
+        if tbs.crl_extensions.iter().chain(entries().filter_map(|e| e.crl_entry_extensions.as_ref())).flatten().any(|e| e.critical) {
+            return Err(Error::Unsupported("a CRL that is not a complete list of its issuer's".into()));
+        }
+        Ok(entries().any(|e| e.serial_number == self.cert.tbs_certificate.serial_number))
+    }
+
     fn check_validity(&self, now: u64) -> Result<()> {
         let (not_before, not_after) = self.validity();
         if now < not_before {
@@ -283,17 +328,22 @@ impl Certificate {
         }
         let tbs = self.cert.tbs_certificate.to_der().map_err(|e| malformed(format!("certificate: {e}")))?;
         let signature = self.cert.signature.as_bytes().ok_or_else(|| malformed("certificate signature"))?;
-        let key = issuer.key()?;
-        match (self.cert.signature_algorithm.oid, &key) {
+        issuer.check_signature(self.cert.signature_algorithm.oid, &tbs, signature)
+    }
+
+    /// Check a signature that its key made, on a certificate or a CRL.
+    fn check_signature(&self, algorithm: ObjectIdentifier, tbs: &[u8], signature: &[u8]) -> Result<()> {
+        let key = self.key()?;
+        match (algorithm, &key) {
             (ECDSA_WITH_SHA256, CertificateKey::Key(PublicKey::P256(_))) => {
                 let raw = p256::ecdsa::Signature::from_der(signature).map_err(|_| malformed("ECDSA certificate signature"))?;
-                key.verify("ES256", &tbs, &raw.to_bytes())
+                key.verify("ES256", tbs, &raw.to_bytes())
             }
             (ECDSA_WITH_SHA384, CertificateKey::P384(_)) => {
                 let raw = p384::ecdsa::Signature::from_der(signature).map_err(|_| malformed("ECDSA certificate signature"))?;
-                key.verify("ES384", &tbs, &raw.to_bytes())
+                key.verify("ES384", tbs, &raw.to_bytes())
             }
-            (ED25519, CertificateKey::Key(PublicKey::Ed25519(_))) => key.verify("EdDSA", &tbs, signature),
+            (ED25519, CertificateKey::Key(PublicKey::Ed25519(_))) => key.verify("EdDSA", tbs, signature),
             (alg, _) => Err(Error::Unsupported(format!("certificate signature {alg} with a {} key", key.crv()))),
         }
     }
@@ -429,6 +479,29 @@ mod tests {
         let one = [0x30, 0x06, 0x30, 0x04, 0x06, 0x02, 0x2b, 0x05];
         assert_eq!(read_policies(&one), Some(vec!["1.3.5".to_string()]));
         assert_eq!(read_policies(&one[..7]), None);
+    }
+
+    #[test]
+    fn revoked_certificates() {
+        // Made with openssl: a CA with a P-256 key, two certificates it issued, and its CRL of 2027-01-15 08:00 UTC,
+        // good until the 22nd, with the second one
+        let read = |text: &str| Certificate::parse(text).unwrap();
+        let ca = read(include_str!("../tests/x509/crl/ca.pem"));
+        let (good, revoked) = (read(include_str!("../tests/x509/crl/good.pem")), read(include_str!("../tests/x509/crl/revoked.pem")));
+        let crl = include_bytes!("../tests/x509/crl/ca.crl");
+        assert_eq!(good.crl_urls(), ["https://ca.example/crl"]);
+        assert!(read(ROOT).crl_urls().is_empty());
+        assert!(!good.is_revoked(&ca, crl, NOW + 60).unwrap());
+        assert!(revoked.is_revoked(&ca, crl, NOW + 60).unwrap());
+        assert!(good.is_revoked(&ca, crl, NOW - 60).is_err(), "from the future");
+        assert!(good.is_revoked(&ca, crl, NOW + MAX_CRL_AGE).is_err(), "a day old");
+        assert!(good.is_revoked(&read(OTHER), crl, NOW + 60).is_err(), "another issuer");
+        assert!(read(LEAF).is_revoked(&read(ROOT), crl, NOW + 60).is_err(), "another issuer's list");
+        let mut changed = crl.to_vec();
+        *changed.last_mut().unwrap() ^= 1;
+        assert!(good.is_revoked(&ca, &changed, NOW + 60).is_err(), "not what the CA signed");
+        let partial = include_bytes!("../tests/x509/crl/partial.crl");
+        assert!(good.is_revoked(&ca, partial, NOW + 60).is_err(), "a list of CA certificates only");
     }
 
     #[test]

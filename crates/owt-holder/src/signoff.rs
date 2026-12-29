@@ -5,7 +5,9 @@
 //! - `direct`: the person signs an asset. `request` → (approve) `consent` → `sign-request` → `signature` → `ack`
 //! - `delegate`: the person lets an agent sign for them. `request` → (approve) `grant` → `ack` with the delegation;
 //!   then `notice`s of what was signed under it, and `revoke` from either side
-//! - `delegated`: this wallet is the agent, signing under a delegation the requester relays
+//! - `accept`: this wallet is the agent of such a delegation. `request` → (approve) `acceptance`, with the delegation
+//!   countersigned → `ack`. Until then nobody can sign under it
+//! - `delegated`: this wallet is the agent, signing under a delegation it accepted, which the requester relays
 //! - `identify`: the person shows who they are, with a certificate (or a key they used before). `request` → (approve)
 //!   `consent` → `ack`
 //! - `cosign`: the person signs consent credentials for a file that is finished later: as the one who asks for consent
@@ -20,7 +22,7 @@
 //! person approved it. The `ack` returns the finished identity assertion, which the wallet confirms against what it
 //! signed.
 //!
-//! `consent`, `grant` and `revoke` carry a proof by the certificate's key (the did:key), as in enrollment, and a
+//! `consent`, `grant`, `acceptance` and `revoke` carry a proof by the certificate's key (the did:key), as in enrollment, and a
 //! requester's `revoke` one by its did:web (see [`crate::exchange`]).
 //!
 //! The wallet doesn't get the original file, so all it can say of an asset is what the requester shows ([`PREVIEW`]).
@@ -32,14 +34,16 @@ use owt_didcomm::message::{now_seconds, Attachment};
 use owt_didcomm::{Ed25519KeyPair, Message};
 use owt_vc::cawg::{self as vc, DelegationProblem, DelegationRequest, Scope};
 use owt_vc::sdvc::VerifiedSdCredential;
+use owt_vc::x509::{verify_chain, Certificate};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::agent::{Agent, AgentEvent, OutOfBandInvitation};
-use crate::cawg::{Enrollment, EnrollmentState};
+use crate::cawg::{Enrollment, EnrollmentState, DOCUMENT_SIGNING};
 use crate::credentials::CredentialSummary;
 use crate::error::{AgentError, Result};
 use crate::exchange::{attach_proofs, check_lifetime, check_shape, Fault, CLOCK_SKEW, DAY, PROOF};
+use crate::oid4vp::TrustUse;
 use crate::requester::{RequesterCheck, StatusFault, REQUESTER_PROOF};
 use crate::store::{CredentialRecord, StoredCredential};
 use crate::zcap;
@@ -52,6 +56,7 @@ pub const SIGNATURE: &str = "https://cawg.io/protocols/cawg-signoff/1.0/signatur
 pub const ACK: &str = "https://cawg.io/protocols/cawg-signoff/1.0/ack";
 pub const DECLINE: &str = "https://cawg.io/protocols/cawg-signoff/1.0/decline";
 pub const GRANT: &str = "https://cawg.io/protocols/cawg-signoff/1.0/grant";
+pub const ACCEPTANCE: &str = "https://cawg.io/protocols/cawg-signoff/1.0/acceptance";
 pub const NOTICE: &str = "https://cawg.io/protocols/cawg-signoff/1.0/notice";
 pub const REVOKE: &str = "https://cawg.io/protocols/cawg-signoff/1.0/revoke";
 /// Goal codes of a requester's invitations: to sign (or sign as an agent), and to grant a delegation.
@@ -69,6 +74,8 @@ pub const PREVIEW: &str = "preview";
 /// All an identity card shows with a consent: the file it goes into is public.
 const CARD_SHOWS: [&str; 2] = ["/credentialSubject/given_name", "/credentialSubject/family_name"];
 const MAX_CREDENTIALS: usize = 100;
+/// The longest certificate chain of a principal.
+const MAX_CHAIN: usize = 5;
 const MAX_THUMBNAIL: usize = 256 * 1024;
 
 /// Report Problem 2.0 codes.
@@ -98,7 +105,7 @@ pub enum SignoffState {
     Connecting,
     /// The request waits for the person: [`Agent::approve_signoff`] or [`Agent::decline_signoff`].
     RequestReceived,
-    /// We consented (or granted); waiting for the requester.
+    /// We consented, granted or accepted; waiting for the requester.
     Approved,
     /// We signed; waiting for the requester's ack.
     SignatureSent,
@@ -108,6 +115,8 @@ pub enum SignoffState {
     Unconfirmed,
     /// The delegation was granted (see [`Grant`]).
     Granted,
+    /// `accept`: we may sign under the delegation from now on.
+    Accepted,
     Declined,
     Failed,
 }
@@ -130,7 +139,7 @@ pub struct Signoff {
     pub goal: Option<String>,
     /// The request's id: the exchange's thread.
     pub request_id: Option<String>,
-    /// `direct`, `delegate`, `delegated`, `identify` or `cosign`.
+    /// `direct`, `delegate`, `accept`, `delegated`, `identify` or `cosign`.
     pub mode: Option<String>,
     /// The request's body (purpose, requester, asset, assertions, roles, delegation…).
     pub request: Option<Value>,
@@ -155,10 +164,13 @@ pub struct Signoff {
     /// What trust registries say about the consent credential's issuer (see [`crate::trqp`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub consent_issuer: Option<crate::trqp::IssuerTrust>,
-    /// `delegated`: the delegation we sign under, as relayed.
+    /// `delegated`: the delegation we sign under, as relayed. `accept`: the one offered, with our proof once we sent it.
     pub delegation: Option<Value>,
+    /// `accept`: the certificate chain of whose delegation it is (base64 DER, leaf first).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub principal_x5c: Vec<String>,
     pub state: SignoffState,
-    /// `delegate`: when the certificate that would grant it ends, if that is before the delegation does.
+    /// `delegate` and `accept`: when the certificate that would grant or accept it ends, if that is before the delegation does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ends_early: Option<u64>,
     /// Why the wallet can't approve, if it can't (no fitting certificate, a consent for someone else…).
@@ -374,6 +386,7 @@ impl Agent {
             assurance: None,
             consent_issuer: None,
             delegation: None,
+            principal_x5c: vec![],
             state: SignoffState::Connecting,
             ends_early: None,
             blocker: None,
@@ -402,7 +415,7 @@ impl Agent {
         Ok(signoff)
     }
 
-    /// Approve a request: consent (with our certificate, cosigning any consent credential) or grant the delegation.
+    /// Approve a request: consent (with our certificate, cosigning any consent credential), or grant or accept the delegation.
     /// `enrollment_id` picks the certificate; by default the newest that fits. A capability is granted with
     /// [`Self::approve_grant`].
     pub async fn approve_signoff(&self, id: &str, enrollment_id: Option<&str>) -> Result<Signoff> {
@@ -419,12 +432,16 @@ impl Agent {
         let result = match signoff.mode.as_deref() {
             Some("identify" | "cosign") => self.send_brief(&signoff, &enrollment.key, Some(Self::x5c(&enrollment)), None).await,
             Some("delegate") => self.send_grant(&signoff, &enrollment).await,
+            Some("accept") => self.send_acceptance(&signoff, &enrollment).await,
             _ => self.send_consent(&signoff, &enrollment).await,
         };
         match result {
             Ok(()) => {
                 self.update_signoff(id, |s| {
-                    s.state = SignoffState::Approved;
+                    // Its ack may have been faster
+                    if s.state == SignoffState::RequestReceived {
+                        s.state = SignoffState::Approved;
+                    }
                     s.enrollment_id = Some(enrollment.id.clone());
                 });
             }
@@ -579,7 +596,7 @@ impl Agent {
         }
         wanted_key(signoff, &e.key_did())?;
         let delegation = signoff.delegation_request();
-        if signoff.mode.as_deref() == Some("delegated") && delegation.as_ref().map(|d| d.agent.as_str()) != Some(e.key_did().as_str()) {
+        if matches!(signoff.mode.as_deref(), Some("accept" | "delegated")) && delegation.as_ref().map(|d| d.agent.as_str()) != Some(e.key_did().as_str()) {
             return Err(Refusal(problem::DELEGATION_INVALID, "the delegation is not to any of this wallet's signing keys".into()));
         }
         if let (Some(consent), "direct") = (&signoff.consent, signoff.mode.as_deref().unwrap_or_default()) {
@@ -601,11 +618,7 @@ impl Agent {
         let thread = signoff.request_id.clone().unwrap_or_default();
         let mut attachments = vec![attach("x5c", "application/pkix-cert", json!({ "json": Self::x5c(e)? }))];
         let failed = |err: owt_vc::Error| Refusal(problem::PAYLOAD_MISMATCH, err.to_string());
-        if let Some(mut delegation) = signoff.delegation.clone() {
-            let ours = vc::verify_proofs(&delegation).map_err(failed)?.iter().any(|p| p.signer() == e.key_did());
-            if !ours {
-                vc::add_proof(&mut delegation, &e.key, &now_rfc3339()).map_err(failed)?;
-            }
+        if let Some(delegation) = &signoff.delegation {
             attachments.push(attach("delegation", "application/vc", json!({ "json": delegation })));
         }
         if let Some(mut consent) = signoff.consent.clone() {
@@ -667,6 +680,25 @@ impl Agent {
             attach("x5c", "application/pkix-cert", json!({ "json": Self::x5c(e)? })),
             attach("delegation", "application/vc", json!({ "json": credential })),
         ]);
+        self.signed_send(signoff, message, &e.key).await
+    }
+
+    /// Accept a delegation to us: return it with our proof added, if it and its principal's certificate still stand.
+    async fn send_acceptance(&self, signoff: &Signoff, e: &Enrollment) -> std::result::Result<(), Refusal> {
+        self.check_statuses(signoff).await?;
+        let mut delegation = signoff.delegation.clone().ok_or_else(|| Refusal(problem::DELEGATION_INVALID, "no delegation".into()))?;
+        vc::add_proof(&mut delegation, &e.key, &now_rfc3339()).map_err(|err| Refusal(problem::DELEGATION_INVALID, err.to_string()))?;
+        let body = json!({ "challenge": signoff.body()["challenge"], "grant_id": delegation["id"], "signer_key": e.key_did() });
+        let mut message = Message::new(ACCEPTANCE, body).thid(signoff.request_id.clone().unwrap_or_default());
+        message.attachments = Some(vec![
+            attach("x5c", "application/pkix-cert", json!({ "json": Self::x5c(e)? })),
+            attach("delegation", "application/vc", json!({ "json": delegation })),
+        ]);
+        // Kept first: the ack must have just this delegation
+        self.update_signoff(&signoff.id, |s| {
+            s.state = SignoffState::Approved;
+            s.delegation = Some(delegation);
+        });
         self.signed_send(signoff, message, &e.key).await
     }
 
@@ -785,6 +817,7 @@ impl Agent {
         updated.consent = json_attachment(message, "consent");
         updated.agreement = json_attachment(message, "agreement");
         updated.delegation = json_attachment(message, "delegation");
+        updated.principal_x5c = json_attachment(message, "principal_x5c").and_then(|c| serde_json::from_value(c).ok()).unwrap_or_default();
         updated.credentials = (0..=MAX_CREDENTIALS).map_while(|n| json_attachment(message, &credential_attachment(n))).collect();
         let agreements: Vec<Value> = (0..updated.credentials.len()).map(|n| json_attachment(message, &format!("agreement-{n}")).unwrap_or_default()).collect();
         updated.agreements = if agreements.iter().all(Value::is_null) { vec![] } else { agreements };
@@ -811,7 +844,7 @@ impl Agent {
                 Ok(e) => {
                     let until = updated.body()["delegation"]["valid_until"].as_str().and_then(owt_vc::time::parse_datetime);
                     let ends = e.certificate.map(|c| c.not_after).unwrap_or_default();
-                    ends_early = until.filter(|until| updated.mode.as_deref() == Some("delegate") && *until > ends as i64).map(|_| ends);
+                    ends_early = until.filter(|until| matches!(updated.mode.as_deref(), Some("delegate" | "accept")) && *until > ends as i64).map(|_| ends);
                 }
             }
         }
@@ -838,8 +871,68 @@ impl Agent {
         }
     }
 
-    /// Check who may revoke what we are about to sign, and that a delegation we sign under still stands.
+    /// Check whose delegation we are asked to accept: the certificate leads to a CA that both this wallet and the
+    /// requester trust, is for signing, for the principal's email, not revoked, and its key made the delegation.
+    async fn check_principal(&self, signoff: &Signoff) -> std::result::Result<(), Refusal> {
+        let untrusted = |why: String| Refusal(problem::UNTRUSTED_CERT, format!("the principal's certificate: {why}"));
+        let invalid = |why: String| Refusal(problem::DELEGATION_INVALID, why);
+        let chain = signoff.principal_x5c.iter().map(|c| Certificate::from_base64(c)).collect::<owt_vc::Result<Vec<_>>>().map_err(|e| untrusted(e.to_string()))?;
+        if chain.is_empty() || chain.len() > MAX_CHAIN {
+            return Err(untrusted("its chain is missing or too long".into()));
+        }
+        let accepted = &signoff.body()["x509"]["accepted_roots"];
+        let accepted = |root: &Certificate| accepted.as_array().into_iter().flatten().any(|r| *r == root.sha256().as_str());
+        let anchors: Vec<Certificate> = self.trust_anchors(TrustUse::Signing).into_iter().filter(accepted).collect();
+        let anchor = verify_chain(&chain, &anchors, now_seconds()).map_err(|e| untrusted(e.to_string()))?;
+        let leaf = &chain[0];
+        if leaf.is_ca() || !leaf.may_sign() || !leaf.extended_key_usages().iter().any(|u| u == DOCUMENT_SIGNING) {
+            return Err(untrusted("it is not one for signing documents".into()));
+        }
+        let request = signoff.delegation_request().ok_or_else(|| invalid("an accept request needs `delegation`".into()))?;
+        let principal = request.principal.as_deref().unwrap_or_default();
+        let named = |email: &str| principal.strip_prefix("mailto:").is_some_and(|p| p.eq_ignore_ascii_case(email));
+        if !matches!(leaf.emails().as_slice(), [email] if named(email)) {
+            return Err(Refusal(problem::EMAIL_MISMATCH, format!("the principal's certificate is not for {principal}")));
+        }
+        let offered = signoff.delegation.as_ref().ok_or_else(|| invalid("no delegation credential is attached".into()))?;
+        let issuer = offered["issuer"].as_str().unwrap_or_default();
+        if !matches!((vc::ed25519_of_did_key(issuer), leaf.public_key()), (Ok(a), Ok(b)) if a == b) {
+            return Err(invalid("the delegation is not by the key of the principal's certificate".into()));
+        }
+        vc::check_offered_delegation(offered, &request, issuer, now_seconds() as i64).map_err(|e| invalid(e.to_string()))?;
+        self.check_not_revoked(&chain, anchor).await
+    }
+
+    /// Refuse a chain that led to `anchor` unless each issuer's current CRL shows that its certificate still stands.
+    async fn check_not_revoked(&self, chain: &[Certificate], anchor: &Certificate) -> std::result::Result<(), Refusal> {
+        for (n, certificate) in chain.iter().enumerate().take_while(|(_, c)| *c != anchor) {
+            let issuer = chain.get(n + 1).unwrap_or(anchor);
+            let mut why = "it doesn't name a list of revoked certificates".to_string();
+            let mut revoked = None;
+            for url in certificate.crl_urls() {
+                let crl = self.fetch_list(&url, "list of revoked certificates", "application/pkix-crl").await;
+                match crl.map_err(|e| e.to_string()).and_then(|crl| certificate.is_revoked(issuer, &crl, now_seconds()).map_err(|e| e.to_string())) {
+                    Ok(listed) => {
+                        revoked = Some(listed);
+                        break;
+                    }
+                    Err(error) => why = error,
+                }
+            }
+            match revoked {
+                Some(false) => {}
+                Some(true) => return Err(Refusal(problem::UNTRUSTED_CERT, format!("the certificate of {} was revoked", certificate.subject()))),
+                None => return Err(Refusal(problem::STATUS_UNAVAILABLE, format!("can't tell whether the certificate of {} was revoked: {why}", certificate.subject()))),
+            }
+        }
+        Ok(())
+    }
+
+    /// Check who may revoke what we are about to sign, and that a delegation we sign under (or accept) still stands.
     async fn check_statuses(&self, signoff: &Signoff) -> std::result::Result<(), Refusal> {
+        if signoff.mode.as_deref() == Some("accept") {
+            self.check_principal(signoff).await?;
+        }
         let requester = signoff.body()["requester_did"].as_str().unwrap_or_default();
         let entry = signoff.body()["delegation"].get("status").map(|entry| (entry, problem::DELEGATION_INVALID));
         let consents = signoff.consent.iter().chain(&signoff.credentials).filter_map(|c| c.get("credentialStatus")).map(|entry| (entry, problem::CONSENT_TAMPERED));
@@ -871,7 +964,7 @@ impl Agent {
         // A delegation may have been revoked since the person approved
         let stands = self.check_statuses(signoff).await;
         let checked = stands.and_then(|()| {
-            if signoff.state != SignoffState::Approved || signoff.mode.as_deref() == Some("delegate") || is_brief(signoff.mode.as_deref()) {
+            if signoff.state != SignoffState::Approved || matches!(signoff.mode.as_deref(), Some("delegate" | "accept")) || is_brief(signoff.mode.as_deref()) {
                 return Err(refuse("no consent was given in this thread".into()));
             }
             let announced = signoff.announced();
@@ -979,6 +1072,22 @@ impl Agent {
                 }
                 Err(error) => self.fail_signoff(&signoff.id, &error),
             }
+            return;
+        }
+        if signoff.mode.as_deref() == Some("accept") {
+            let ours = signoff.delegation.as_ref();
+            let says = json!({ "status": "granted", "grant_id": ours.map(|d| &d["id"]) });
+            let taken = check_shape(message, &["status", "grant_id"], |id| id == "delegation").is_ok() && message.body == says;
+            if signoff.state != SignoffState::Approved || !taken || json_attachment(message, "delegation").as_ref() != ours {
+                let why = "the ack is not for the delegation that this wallet accepted";
+                self.report(signoff, &message.id, problem::DELEGATION_INVALID, why).await;
+                self.fail_signoff(&signoff.id, why);
+                return;
+            }
+            self.update_signoff(&signoff.id, |s| {
+                s.ack = Some(message.body.clone());
+                s.state = SignoffState::Accepted;
+            });
             return;
         }
         if is_brief(signoff.mode.as_deref()) {
@@ -1189,6 +1298,7 @@ fn check_request_shape(mode: &str, message: &Message) -> std::result::Result<(),
         "direct" => (&["asset", "assertions"], &["role", "consent", "signer_key"], &["thumb", "consent", "agreement"]),
         "delegated" => (&["asset", "assertions", "delegation"], &["role", "consent"], &["thumb", "delegation", "consent", "agreement"]),
         "delegate" => (&["delegation"], if message.body["delegation"]["format"].is_null() { &[] } else { &["cards", "signer_key"] }, &[]),
+        "accept" => (&["delegation"], &[], &["delegation", "principal_x5c"]),
         "identify" => (&[], &["cards", "signer_key"], &[]),
         _ => (&["asset"], &["cards", "signer_key"], &["thumb"]),
     };
@@ -1227,11 +1337,11 @@ fn check_request(s: &Signoff, message: &Message) -> std::result::Result<(), Refu
     let payload = |m: &str| Refusal(problem::PAYLOAD_MISMATCH, m.to_string());
     let invalid = |m: String| Refusal(problem::DELEGATION_INVALID, m);
     match mode {
-        "direct" | "delegated" | "delegate" | "identify" | "cosign" => {}
+        "direct" | "delegated" | "delegate" | "accept" | "identify" | "cosign" => {}
         other => return Err(Refusal(problem::UNSUPPORTED_MODE, format!("mode `{other}` is not supported"))),
     }
     check_request_shape(mode, message)?;
-    check_lifetime(message, if mode == "delegate" { 7 * DAY } else { DAY })?;
+    check_lifetime(message, if matches!(mode, "delegate" | "accept") { 7 * DAY } else { DAY })?;
     if message.pthid.as_deref() != Some(s.invitation_id.as_str()) {
         return Err(payload("the request is not tied to the invitation this wallet accepted"));
     }
@@ -1275,6 +1385,16 @@ fn check_request(s: &Signoff, message: &Message) -> std::result::Result<(), Refu
                 return Err(invalid("the delegation has parts that this wallet doesn't know".into()));
             }
             delegation.as_ref().ok_or_else(|| invalid("a delegate request needs `delegation`".into()))?.check_grantable(now).map_err(|e| invalid(e.to_string()))?;
+        }
+        "accept" => {
+            let known = ["agent", "principal", "scope", "valid_from", "valid_until", "status"];
+            if body["delegation"].as_object().is_none_or(|d| d.keys().any(|k| !known.contains(&k.as_str()))) {
+                return Err(invalid("the delegation has parts that this wallet doesn't know".into()));
+            }
+            let d = delegation.as_ref().ok_or_else(|| invalid("an accept request needs `delegation`".into()))?;
+            let offered = s.delegation.as_ref().ok_or_else(|| invalid("no delegation credential is attached".into()))?;
+            // By whom it really is: see `check_principal`
+            vc::check_offered_delegation(offered, d, offered["issuer"].as_str().unwrap_or_default(), now).map_err(|e| invalid(e.to_string()))?;
         }
         "delegated" => {
             let d = delegation.as_ref().ok_or_else(|| invalid("a delegated request needs `delegation`".into()))?;
@@ -1322,8 +1442,8 @@ fn check_consent(s: &Signoff, credential: &Value, delegation: Option<&Delegation
             return Err(Refusal(problem::EMAIL_MISMATCH, format!("the consent names {subject}, not the principal {principal}")));
         }
         let held = vc::consent_evidence(credential).ok_or_else(|| tampered("the consent does not carry the delegation as evidence".into()))?;
-        if held["credentialSubject"]["id"] != d.agent.as_str() {
-            return Err(tampered("the consent's evidence is not a delegation to this agent".into()));
+        if Some(held) != s.delegation.as_ref() {
+            return Err(tampered("the consent's evidence is not the delegation that this wallet signs under".into()));
         }
         let granted: Scope = serde_json::from_value(held["credentialSubject"]["scope"].clone()).map_err(|e| tampered(format!("scope: {e}")))?;
         let uses = vc::consent_uses(credential);

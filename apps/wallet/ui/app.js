@@ -1181,11 +1181,12 @@ const signoffState = {
   signed: 'Signed',
   unconfirmed: 'Signed, not confirmed',
   granted: 'Granted',
+  accepted: 'Accepted',
   declined: 'Declined',
   failed: 'Failed',
 }
 
-const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', delegated: 'Sign as an agent', identify: 'Say who you are', cosign: 'Consent' }
+const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', accept: 'Delegation to you', delegated: 'Sign as an agent', identify: 'Say who you are', cosign: 'Consent' }
 
 function dl(pairs) {
   const items = []
@@ -1323,12 +1324,13 @@ function signoffCard(s) {
   const brief = s.mode === 'identify' || s.mode === 'cosign'
   if (s.state === 'request-received') {
     if (brief && !s.blocker) parts.push(el('div', { cls: 'muted small', text: s.mode === 'cosign' && consents[0]?.proof ? 'Your certificate goes in the file, for anyone to read: your name, and your email if it has one.' : 'Your certificate is sent to the requester.' }))
+    if (s.mode === 'accept' && !s.blocker) parts.push(el('div', { cls: 'muted small', text: `If you accept, you can sign files for ${(d?.principal ?? '').replace(/^mailto:/, '')} within this scope. You are still asked each time. Your certificate goes to the requester.` }))
     if (s.blocker) parts.push(el('div', { cls: 'warn', text: s.blocker }))
     if (s.ends_early) parts.push(el('div', { cls: 'warn', text: `Your certificate ends on ${when(s.ends_early)}, before this permission does. The permission stops working then.` }))
     if (permission && s.identities?.length) parts.push(...permissionChoice(s))
     else if (permission) parts.push(el('div', { cls: 'actions' }, declineButton(s)))
     else parts.push(el('div', { cls: 'actions' },
-      button({ delegate: 'Grant', identify: 'Continue with certificate', cosign: 'Sign with certificate' }[s.mode] ?? 'Sign', async () => {
+      button({ delegate: 'Grant', accept: 'Accept', identify: 'Continue with certificate', cosign: 'Sign with certificate' }[s.mode] ?? 'Sign', async () => {
         await invoke('approve_signoff', { id: s.id, enrollment: null })
         await refreshSignoffs()
       }, 'primary'),
@@ -1727,10 +1729,11 @@ listen('agent-event', ({ payload: event }) => {
     case 'signoff-updated': {
       const s = event.signoff
       if (s.state === 'request-received') {
-        notify(s.mode === 'delegate' ? 'A delegation request is waiting for you' : 'A sign-off request is waiting for you')
+        notify(s.mode === 'delegate' ? 'A delegation request is waiting for you' : s.mode === 'accept' ? 'Someone wants you to sign for them' : 'A sign-off request is waiting for you')
         showTab('certificates')
       }
       if (s.state === 'signed') notify('Signed. The identity assertion in the manifest is the one you signed')
+      if (s.state === 'accepted') notify('Delegation accepted')
       if (s.state === 'granted' && s.ack?.link_url && !s.error) {
         notify('Permission given. It doesn\'t work yet: sign in with the same card on the page that opens')
         invoke('open_grant_link', { id: s.ack.grant_id }).catch((err) => notify(String(err), true))

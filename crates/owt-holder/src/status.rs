@@ -251,16 +251,21 @@ impl Agent {
         if let Some(body) = self.kept_status_list(url) {
             return Ok(body);
         }
+        self.fetch_list(url, "status list", accept).await
+    }
+
+    /// A list from an https URL, or an http one on this machine.
+    pub(crate) async fn fetch_list(&self, url: &str, what: &str, accept: &str) -> Result<Vec<u8>> {
         // http is on this machine already (see `checked_url`)
-        let place = if url.starts_with("http://") { checked_url(url, "status list")? } else { self.web().hosts.locate(url)? };
+        let place = if url.starts_with("http://") { checked_url(url, what)? } else { self.web().hosts.locate(url)? };
         let response = self.http().get(place).header("accept", accept).send().await?;
         let status = response.status();
         if !status.is_success() {
-            return Err(problem(format!("the status list at {url} answered {status}")));
+            return Err(problem(format!("the {what} at {url} answered {status}")));
         }
         let bytes = response.bytes().await?;
         if bytes.len() > MAX_FETCH_BYTES {
-            return Err(problem(format!("the status list at {url} is too big")));
+            return Err(problem(format!("the {what} at {url} is too big")));
         }
         Ok(bytes.to_vec())
     }

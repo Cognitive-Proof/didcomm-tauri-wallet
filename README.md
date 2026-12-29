@@ -221,9 +221,12 @@ CAWG Sign-off 1.0, draft revision 3 ([did-com-o-tron](https://github.com/Cogniti
   it goes out and repeated, unchanged, until the service confirms it or the request ends; without a confirmation it is
   listed as one that may exist. If the service must still tie a card to an account, the wallet opens its page, on its own
   host only. Certificate or card, the same key revokes it
-- `delegated`: the wallet as the remote agent: it checks the relayed delegation (to its key, from the principal,
-  signed by the issuer, valid now, covering the requested scope), countersigns it once, and signs as in `direct`.
-  A consent under a delegation must be for the principal, name the delegation as evidence, and stay within its uses
+- `accept`: the wallet as the remote agent of a delegation, which nobody can sign under before: it checks that the
+  delegation is to its key and exactly what the request says, that only the principal's certificate signed it, and that
+  the certificate leads to a trusted CA, names the principal's email and is not on its CA's CRL. Approving returns it countersigned
+- `delegated`: the wallet as the remote agent, signing: it checks the relayed delegation (to its key, from the principal,
+  accepted by this wallet, valid now, covering the requested scope), and signs as in `direct`.
+  A consent under a delegation must be for the principal, have that same delegation as evidence, and stay within its uses
 - Requests are refused with the protocol's problem codes when expired, not tied to the invitation, without Ed25519,
   without a root the wallet's certificate chains to, or with a consent that was tampered with or is for someone else
 
