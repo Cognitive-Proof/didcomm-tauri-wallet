@@ -11,7 +11,7 @@
 use std::time::Duration;
 
 use owt_holder::oid4vp::TrustUse;
-use owt_holder::{Agent, AgentConfig, AgentEvent, Enrollment, EnrollmentState};
+use owt_holder::{Agent, AgentConfig, AgentEvent, Enrollment, EnrollmentState, Hosts};
 use serde_json::{json, Value};
 
 fn ca() -> Option<String> {
@@ -24,8 +24,14 @@ fn ca() -> Option<String> {
     }
 }
 
+/// The CA's did:web is on this machine, over http.
+fn config(ca: &str) -> AgentConfig {
+    let host = ca.split_once("://").unwrap().1;
+    AgentConfig { hosts: Hosts::parse(&format!("{host}={ca}")).unwrap(), ..Default::default() }
+}
+
 async fn wallet(ca: &str) -> Agent {
-    let agent = Agent::open(AgentConfig::default()).unwrap();
+    let agent = Agent::open(config(ca)).unwrap();
     let root = reqwest::get(format!("{ca}/ca.pem")).await.unwrap().text().await.unwrap();
     agent.trust_certificate_for(&root, &[TrustUse::Signing]).unwrap();
     agent
@@ -91,12 +97,14 @@ async fn email_code_renewal_and_revocation() {
     let e = wait_for(&agent, &e.id, EnrollmentState::CodeNeeded).await;
     assert_eq!(e.method.as_deref(), Some("email-code"));
     assert_eq!(e.sent_to.as_deref(), Some(email.as_str()));
+    assert_eq!(e.ca_host().as_deref(), ca.split_once("://").map(|(_, host)| host));
+    assert!(agent.submit_enrollment_code(&e.id, "123456", false).await.is_err(), "the person must compare the email");
     let code = code_for(&ca, &email, None).await;
     let wrong = if code == "000000" { "111111" } else { "000000" };
-    agent.submit_enrollment_code(&e.id, wrong).await.unwrap();
+    agent.submit_enrollment_code(&e.id, wrong, true).await.unwrap();
     let e = wait_for(&agent, &e.id, EnrollmentState::CodeNeeded).await;
     assert!(e.retry.is_some(), "a wrong code may be tried again");
-    agent.submit_enrollment_code(&e.id, &code).await.unwrap();
+    agent.submit_enrollment_code(&e.id, &code, true).await.unwrap();
     let e = wait_for(&agent, &e.id, EnrollmentState::Issued).await;
     let first = e.certificate.clone().unwrap();
     assert_eq!(first.email, email);
@@ -109,12 +117,12 @@ async fn email_code_renewal_and_revocation() {
     assert!(saw, "the app hears of the certificate");
     assert!(!agent.enrollments()[0].public().to_string().contains("secret"));
 
-    // Renewal: a new key, no new code, and the old certificate superseded
+    // Renewal: a new key, no new code, and the old certificate still good
     let renewal = agent.enroll_certificate(&public_invitation(&ca).await, &email, Some(&e.id)).await.unwrap();
     let renewal = wait_for(&agent, &renewal.id, EnrollmentState::Issued).await;
     assert_eq!(renewal.method.as_deref(), Some("renewal"));
     assert_ne!(renewal.key_did(), e.key_did());
-    assert_eq!(agent.enrollment(&e.id).unwrap().certificate.unwrap().revoked.as_deref(), Some("superseded"));
+    assert_eq!(agent.enrollment(&e.id).unwrap().certificate.unwrap().revoked, None, "grants made with it still stand");
     let renewed = renewal.certificate.clone().unwrap();
     assert_ne!(renewed.serial, first.serial);
 
@@ -141,9 +149,11 @@ async fn web_enrollment_confirmed_on_the_site() {
     let invitation = post(format!("{ca}/api/enrollments/{id}/invitation"), json!({})).await["url"].as_str().unwrap().to_string();
 
     let e = agent.enroll_certificate(&invitation, &email, None).await.unwrap();
+    wait_for(&agent, &e.id, EnrollmentState::ApproveCa).await;
+    agent.approve_enrollment_ca(&e.id).await.unwrap();
     let e = wait_for(&agent, &e.id, EnrollmentState::ConfirmOnSite).await;
     assert_eq!(e.method.as_deref(), Some("enrollment"));
-    assert_eq!(e.fingerprint().len(), 8);
+    assert_eq!(e.fingerprint().len(), 39);
     // "Yes, it matches"
     post(format!("{ca}/api/enrollments/{id}/confirm"), json!({ "fingerprint": e.fingerprint() })).await;
     let e = wait_for(&agent, &e.id, EnrollmentState::Issued).await;
@@ -155,17 +165,17 @@ async fn refusals() {
     let Some(ca) = ca() else { return };
 
     // Not trusting any CA: refused before anything is sent
-    let untrusting = Agent::open(AgentConfig::default()).unwrap();
+    let untrusting = Agent::open(config(&ca)).unwrap();
     let error = untrusting.enroll_certificate(&public_invitation(&ca).await, &email(), None).await.unwrap_err();
     assert!(error.to_string().contains("Trusted certificates"), "{error}");
 
     // Trusting another CA: the chain is refused, and the CA revokes what it issued
-    let other = Agent::open(AgentConfig::default()).unwrap();
+    let other = Agent::open(config(&ca)).unwrap();
     other.trust_certificate_for(include_str!("../../owt-vc/tests/x509/root.pem"), &[TrustUse::Signing]).unwrap();
     let email = email();
     let e = other.enroll_certificate(&public_invitation(&ca).await, &email, None).await.unwrap();
     wait_for(&other, &e.id, EnrollmentState::CodeNeeded).await;
-    other.submit_enrollment_code(&e.id, &code_for(&ca, &email, None).await).await.unwrap();
+    other.submit_enrollment_code(&e.id, &code_for(&ca, &email, None).await, true).await.unwrap();
     let e = wait_for(&other, &e.id, EnrollmentState::Failed).await;
     assert!(e.error.as_deref().unwrap().contains("refused"), "{:?}", e.error);
     assert!(e.certificate.is_none());

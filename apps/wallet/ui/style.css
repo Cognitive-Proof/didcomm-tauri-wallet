@@ -54,6 +54,9 @@ textarea { resize: vertical; font-family: ui-monospace, SFMono-Regular, Menlo, m
 label { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 12px; }
 label.check { display: flex; gap: 6px; align-items: center; color: var(--text); font-size: 14px; }
 label.check input { width: auto; }
+label.choice { display: flex; gap: 8px; align-items: flex-start; margin: 6px 0; color: var(--text); font-size: 14px; }
+label.choice input { width: auto; margin-top: 3px; flex: none; }
+label.choice span { min-width: 0; overflow-wrap: anywhere; }
 .actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 10px; flex-wrap: wrap; }
 
 /* Lock screen */

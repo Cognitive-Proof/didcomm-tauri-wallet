@@ -1,0 +1,229 @@
+{
+  "messages": [
+    {
+      "id": "zcap-pseudonymous",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/request",
+      "from": "did:peer:2.service",
+      "to": [
+        "did:peer:2.wallet"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "mode": "delegate",
+        "purpose": "Test zcap-pseudonymous",
+        "requester_did": "did:web:example.org",
+        "challenge": "9fWMU9G8hiHhnCdrMdR_vEFiuA043Fjl-gkyuf3EVb4",
+        "x509": {
+          "accepted_roots": [
+            "t8OMPDp04TtG4os7Pp1gdyjPaVW-EycuJ91G1Ah4vVg"
+          ],
+          "alg": [
+            "Ed25519"
+          ]
+        },
+        "cards": [
+          {
+            "issuer": "did:key:z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg",
+            "type": "NameCard"
+          }
+        ],
+        "delegation": {
+          "format": "zcap",
+          "agent": "did:key:z6Mkh17QYhxiUPSUd6r8xRa93Nz3X5RMpRsph1JYbwGVuwWQ",
+          "delegate_type": "cawg.human",
+          "delegate_name": "Fixture agent",
+          "allowed_action": [
+            "cawg.editor"
+          ],
+          "valid_until": "2027-01-16T08:00:00Z",
+          "status": {
+            "statusListIssuer": "did:web:example.org:status",
+            "statusListIndex": "3",
+            "statusListCredential": "https://example.org/status/1"
+          }
+        }
+      },
+      "pthid": "zcap-pseudonymous-invitation",
+      "attachments": [
+        {
+          "id": "requester-proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-signoff/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "zcap-pseudonymous",
+                "type": "https://cawg.io/protocols/cawg-signoff/1.0/request",
+                "from": "did:peer:2.service",
+                "to": [
+                  "did:peer:2.wallet"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300,
+                "pthid": "zcap-pseudonymous-invitation"
+              },
+              "body_sha256": "DGAdtLLmK2YiElqoGepGQoyw54Wk1A_R3e37W9OGAPQ",
+              "attachments_sha256": {}
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDp3ZWI6ZXhhbXBsZS5vcmcjcmVxdWVzdCJ9..nIvTA1QoSqSVMGZWn_WxdhvwwWLzY9vNDRIfGFxuTu81KyxdXTdPeTiGwcgksw3YG-58rg1vN569MxhqQxubCw"
+          }
+        }
+      ]
+    },
+    {
+      "id": "zcap-pseudonymous-grant",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/grant",
+      "from": "did:peer:2.wallet",
+      "to": [
+        "did:peer:2.service"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "challenge": "9fWMU9G8hiHhnCdrMdR_vEFiuA043Fjl-gkyuf3EVb4",
+        "attribution": "pseudonymous",
+        "signer_key": "did:key:z6MksY5V2Kgrw8mNABeNi6ELcLDUAQv2Ya1ANZCD7zNWPQWc",
+        "principal_key": "did:key:z6Mkfoy67YJ2sv4wU6VfxhWsXG2gnb9qNJeZszdDEdcFKFNy"
+      },
+      "thid": "zcap-pseudonymous",
+      "attachments": [
+        {
+          "id": "delegation",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "@context": [
+                "https://w3id.org/zcap/v1",
+                "https://w3id.org/security/data-integrity/v2",
+                "https://cawg.io/identity/1.5/delegation/context/",
+                "https://cawg.io/delegation/status/v3"
+              ],
+              "id": "urn:uuid:7d574a89-0009-54c9-acf3-afd979b2706b",
+              "invocationTarget": "did:key:z6Mkfoy67YJ2sv4wU6VfxhWsXG2gnb9qNJeZszdDEdcFKFNy",
+              "parentCapability": "urn:zcap:root:did%3Akey%3Az6Mkfoy67YJ2sv4wU6VfxhWsXG2gnb9qNJeZszdDEdcFKFNy",
+              "controller": "did:key:z6Mkh17QYhxiUPSUd6r8xRa93Nz3X5RMpRsph1JYbwGVuwWQ",
+              "allowedAction": [
+                "cawg.editor"
+              ],
+              "expires": "2027-01-16T08:00:00Z",
+              "caveat": [
+                {
+                  "type": "CawgDelegatePolicy",
+                  "delegateType": "cawg.human",
+                  "delegateName": "Fixture agent"
+                },
+                {
+                  "type": "CawgDelegationStatus",
+                  "statusPurpose": "revocation",
+                  "statusListIssuer": "did:web:example.org:status",
+                  "statusListIndex": "3",
+                  "statusListCredential": "https://example.org/status/1"
+                }
+              ],
+              "proof": {
+                "@context": [
+                  "https://w3id.org/zcap/v1",
+                  "https://w3id.org/security/data-integrity/v2",
+                  "https://cawg.io/identity/1.5/delegation/context/",
+                  "https://cawg.io/delegation/status/v3"
+                ],
+                "type": "DataIntegrityProof",
+                "cryptosuite": "eddsa-jcs-2022",
+                "verificationMethod": "did:key:z6Mkfoy67YJ2sv4wU6VfxhWsXG2gnb9qNJeZszdDEdcFKFNy#z6Mkfoy67YJ2sv4wU6VfxhWsXG2gnb9qNJeZszdDEdcFKFNy",
+                "proofPurpose": "capabilityDelegation",
+                "created": "2027-01-15T08:00:00Z",
+                "capabilityChain": [
+                  "urn:zcap:root:did%3Akey%3Az6Mkfoy67YJ2sv4wU6VfxhWsXG2gnb9qNJeZszdDEdcFKFNy"
+                ],
+                "proofValue": "z5sDPQkJCvD759vP4NbhRh6JvGS8Rhi88HTL984ynS1pLPk1zmwyKzJBUDxb4Zmm7NBk7sqrQtLyzn9umyuarqqhB"
+              }
+            }
+          }
+        },
+        {
+          "id": "x5c",
+          "media_type": "application/pkix-cert",
+          "data": {
+            "json": [
+              "MIIBfTCCAS+gAwIBAgIBEDAFBgMrZXAwFTETMBEGA1UEAwwKRml4dHVyZSBDQTAeFw0yNzAxMTUwODAwMDBaFw0yNzAxMjUwODAwMDBaMBsxGTAXBgNVBAMMEHRlc3RAZXhhbXBsZS5vcmcwKjAFBgMrZXADIQDCY+Rj5Hgq84OvUTT+JNBWmfUt3UajLQa2jQuQVgYakaOBnTCBmjAMBgNVHRMBAf8EAjAAMA4GA1UdDwEB/wQEAwIHgDAdBgNVHQ4EFgQUUIH3tRVUB5iljpyIPYuMu76P0a4wHwYDVR0jBBgwFoAUYYSfPK5OeCd2T+iYqkkhPfegFs4wGwYDVR0RBBQwEoEQdGVzdEBleGFtcGxlLm9yZzAdBgNVHSUEFjAUBggrBgEFBQcDBAYIKwYBBQUHAyQwBQYDK2VwA0EA0hdVqZWPIY4/IsUZ+g2KSR/J8WdErkfzUj6vhMCzgANLzcPVy+rO3kUg039OLXun9GrExjGrSpZWb6dV3vC6Dg==",
+              "MIIBOzCB7qADAgECAgEBMAUGAytlcDAVMRMwEQYDVQQDDApGaXh0dXJlIENBMB4XDTI3MDExNDA4MDAwMFoXDTI4MDExNTA4MDAwMFowFTETMBEGA1UEAwwKRml4dHVyZSBDQTAqMAUGAytlcAMhAJsb/QAQBbThZzqi8LuIsrfGvudOo0H3+5QtLsu4wNWJo2MwYTAPBgNVHRMBAf8EBTADAQH/MA4GA1UdDwEB/wQEAwIBBjAdBgNVHQ4EFgQUYYSfPK5OeCd2T+iYqkkhPfegFs4wHwYDVR0jBBgwFoAUYYSfPK5OeCd2T+iYqkkhPfegFs4wBQYDK2VwA0EAUGpfx8iWBPa0K5tFfKVi3DVcgqdlud6qUCJIs73ZIe1eDh5BHriIYmK5euuJq34UFrPMIQATcLlVS12DgRlvDg=="
+            ]
+          }
+        },
+        {
+          "id": "proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-signoff/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "zcap-pseudonymous-grant",
+                "type": "https://cawg.io/protocols/cawg-signoff/1.0/grant",
+                "from": "did:peer:2.wallet",
+                "to": [
+                  "did:peer:2.service"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300,
+                "thid": "zcap-pseudonymous"
+              },
+              "body_sha256": "IJvRSsw4Q9ubh9_UM-HAKuQO6m_Qjz0IYsC-mHmnrgU",
+              "attachments_sha256": {
+                "delegation": "5m33TXU2n52wYrATpE66Xi-g74XiTGVQvkQcxzRmD-s",
+                "x5c": "LMB4b7Fbw3rYzXabRkxB1tCeLWp8oBRMrtxEO12pgg8"
+              }
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDprZXk6ejZNa3NZNVYyS2dydzhtTkFCZU5pNkVMY0xEVUFRdjJZYTFBTlpDRDd6TldQUVdjI3o2TWtzWTVWMktncnc4bU5BQmVOaTZFTGNMRFVBUXYyWWExQU5aQ0Q3ek5XUFFXYyJ9..yadvjhtCON-G4EBtHewNI_LGHG4AYEKoiej5mH9l8Kh3I22TwvxVFRueTM4jSQItdG3jUqooR5u5jr3Pqkp4Aw"
+          }
+        },
+        {
+          "id": "principal-proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-signoff/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "zcap-pseudonymous-grant",
+                "type": "https://cawg.io/protocols/cawg-signoff/1.0/grant",
+                "from": "did:peer:2.wallet",
+                "to": [
+                  "did:peer:2.service"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300,
+                "thid": "zcap-pseudonymous"
+              },
+              "body_sha256": "IJvRSsw4Q9ubh9_UM-HAKuQO6m_Qjz0IYsC-mHmnrgU",
+              "attachments_sha256": {
+                "delegation": "5m33TXU2n52wYrATpE66Xi-g74XiTGVQvkQcxzRmD-s",
+                "x5c": "LMB4b7Fbw3rYzXabRkxB1tCeLWp8oBRMrtxEO12pgg8"
+              }
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDprZXk6ejZNa2ZveTY3WUoyc3Y0d1U2VmZ4aFdzWEcyZ25iOXFOSmVac3pkREVkY0ZLRk55I3o2TWtmb3k2N1lKMnN2NHdVNlZmeGhXc1hHMmduYjlxTkplWnN6ZERFZGNGS0ZOeSJ9..khctB-ECu6-ejgzorzd2XT--xauG3mX17PF-W0a7EMbIIhRxzOUaK8bgwDVGmP4F9U2qjX7vD6CP3c57eA5mDw"
+          }
+        }
+      ]
+    },
+    {
+      "id": "zcap-pseudonymous-ack",
+      "type": "https://cawg.io/protocols/cawg-signoff/1.0/ack",
+      "from": "did:peer:2.service",
+      "to": [
+        "did:peer:2.wallet"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "status": "granted",
+        "attribution": "pseudonymous",
+        "grant_id": "urn:uuid:7d574a89-0009-54c9-acf3-afd979b2706b",
+        "delegation_url": "https://example.org/grants/3"
+      },
+      "thid": "zcap-pseudonymous"
+    }
+  ]
+}

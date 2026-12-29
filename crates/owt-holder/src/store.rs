@@ -276,6 +276,9 @@ pub struct WalletData {
     /// Delegations we granted in CAWG Sign-off, with the notices of what was signed under them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub grants: Vec<crate::signoff::Grant>,
+    /// Messages of CAWG exchanges that came, with our answers (see [`crate::exchange::Receipt`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub receipts: Vec<crate::exchange::Receipt>,
     /// Backups, if set up (see [`crate::backup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSettings>,

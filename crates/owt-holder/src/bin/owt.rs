@@ -60,7 +60,10 @@ commands:
                                 X.509 credential issuers, or CAs of our signing certificates (CAWG)
   enroll <url> <email>          get a CAWG signing certificate for a new key from a CA's invitation; then confirm
                                 the fingerprint on the CA's site, or give the emailed code with `code`
-  code <enrollment> <code>      the code the CA emailed
+  approve-ca <enrollment>       go on with the CA that `certificates` shows, if it is the one you meant
+  code <enrollment> <code> <fingerprint>
+                                the code the CA emailed, and the fingerprint in that email; the email must also name
+                                the CA that `certificates` shows
   renew <enrollment> <url>      renew an enrollment's certificate (new key) with a fresh invitation
   revoke <enrollment> <url> [reason]
                                 revoke an enrollment's certificate with a fresh invitation (default keyCompromise)
@@ -72,6 +75,9 @@ commands:
                                 sign (or grant) with a signing certificate (default: the newest that fits)
   approve-card <signoff> <credential>
                                 sign in, or sign a consent, with an identity card instead of a certificate
+  grant-with <signoff> [<certificate or card> [public|pseudonymous]]
+                                let an agent sign for you (without an id: list what can answer, and what files would
+                                say of you). A card needs the last word: whether files say your name
   decline-signoff <id> [reason] decline a sign-off request
   grants                        list delegations we granted, with notices of what was signed under them
   revoke-grant <grant> [reason] revoke a delegation we granted
@@ -393,10 +399,18 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             println!("enrollment {} for {}: key {}, fingerprint {}", &e.id[..8], e.email, e.key_did(), e.fingerprint());
         }
         "code" => {
-            let [id, code] = rest.as_slice() else { bail!("code <enrollment> <code>") };
+            let [id, code, shown @ ..] = rest.as_slice() else { bail!("code <enrollment> <code> <fingerprint>") };
             let id = find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?;
-            agent.submit_enrollment_code(&id, code).await?;
+            let plain = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_uppercase();
+            let matches = plain(&shown.concat()) == plain(&agent.enrollment(&id)?.fingerprint());
+            agent.submit_enrollment_code(&id, code, matches).await?;
             println!("sent");
+        }
+        "approve-ca" => {
+            let [id] = rest.as_slice() else { bail!("approve-ca <enrollment>") };
+            let id = find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?;
+            agent.approve_enrollment_ca(&id).await?;
+            println!("approved");
         }
         "renew" => {
             let [id, url] = rest.as_slice() else { bail!("renew <enrollment> <invitation-url>") };
@@ -414,6 +428,9 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             for e in agent.enrollments() {
                 let state = serde_json::to_value(e.state)?;
                 print!("{}  {}  {}  fingerprint {}", &e.id[..8], state.as_str().unwrap_or_default(), e.email, e.fingerprint());
+                if let Some(host) = e.ca_host() {
+                    print!("  CA {host}");
+                }
                 if let Some(c) = &e.certificate {
                     print!("  serial {}  until {}  via {}", c.serial, c.not_after, c.trusted_via);
                     if let Some(why) = &c.revoked {
@@ -451,6 +468,10 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
                 }
                 if let Some(title) = body["asset"]["title"].as_str() {
                     print!("  asset {title}");
+                }
+                if body["delegation"]["format"] == "zcap" {
+                    let d = &body["delegation"];
+                    print!("  let {} ({}, {}, not checked by anyone) sign as {} until {}", d["delegate_name"], d["delegate_type"], d["agent"], d["allowed_action"], d["valid_until"]);
                 }
                 if let Some(scope) = body["delegation"]["scope"].as_object() {
                     print!("  scope {} {}", scope["production"], scope["uses"]);
@@ -491,6 +512,29 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             agent.approve_signoff_with_card(&id, &card).await?;
             println!("approved, showing your name from the card");
         }
+        "grant-with" => {
+            let [id, rest @ ..] = rest.as_slice() else { bail!("grant-with <signoff> [<certificate or card> [public|pseudonymous]]") };
+            let id = find_id("sign-off", agent.signoffs().into_iter().map(|s| s.id), id)?;
+            let identities = agent.grant_identities(&id)?;
+            if let Some(with) = rest.first() {
+                let with = find_id("certificate or card", identities.iter().map(|i| i.id.clone()), with)?;
+                let certificate = identities.iter().any(|i| i.id == with && i.kind == "certificate");
+                let evidence = if certificate { owt_holder::Evidence::Certificate(with) } else { owt_holder::Evidence::Card(with) };
+                let attribution = match rest.get(1).map(|s| s.as_ref()) {
+                    Some("public") => Some(owt_holder::Attribution::Public),
+                    Some("pseudonymous") => Some(owt_holder::Attribution::Pseudonymous),
+                    Some(other) => bail!("{other}: say public or pseudonymous"),
+                    None => None,
+                };
+                agent.approve_grant(&id, &evidence, attribution).await?;
+                println!("sent; see `grants` for whether the service has it");
+            } else {
+                for i in identities {
+                    let public: Vec<String> = i.public.iter().map(|(k, v)| format!("{k}: {v}")).collect();
+                    println!("{}  {}  public: {}", i.id, i.kind, public.join(", "));
+                }
+            }
+        }
         "decline-signoff" => {
             let [id, reason @ ..] = rest.as_slice() else { bail!("decline-signoff <id> [reason]") };
             let id = find_id("sign-off", agent.signoffs().into_iter().map(|s| s.id), id)?;
@@ -501,12 +545,26 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         "grants" => {
             for g in agent.grants() {
                 let subject = &g.credential["credentialSubject"];
-                print!("{}  to {}  {} {}  until {}", g.id, subject["id"].as_str().unwrap_or_default(), subject["scope"]["production"], subject["scope"]["uses"], g.credential["validUntil"].as_str().unwrap_or_default());
+                if let Some(attribution) = g.attribution {
+                    let caveat = &g.credential["caveat"][0];
+                    print!("{}  to {} {}  as {}  until {}  {}", g.id, caveat["delegateName"], g.credential["controller"].as_str().unwrap_or_default(), g.credential["allowedAction"], g.credential["expires"].as_str().unwrap_or_default(), attribution.as_str());
+                    for (what, value) in [("for the agent:", &g.delegation_url), ("doesn't work until you sign in with the same card at", &g.link_url), ("may not exist:", &g.unconfirmed)] {
+                        if let Some(value) = value {
+                            print!("  {what} {value}");
+                        }
+                    }
+                } else {
+                    print!("{}  to {}  {} {}  until {}", g.id, subject["id"].as_str().unwrap_or_default(), subject["scope"]["production"], subject["scope"]["uses"], g.credential["validUntil"].as_str().unwrap_or_default());
+                }
                 if let Some(why) = &g.revoked {
                     print!("  revoked {why}");
                 }
                 println!();
                 for n in &g.notices {
+                    if g.attribution.is_some() {
+                        println!("    signed {} at {}", n["hard_binding"]["hash"], n["signed_at"]);
+                        continue;
+                    }
                     println!("    signed {} ({}) at {}", n["manifest_label"].as_str().unwrap_or_default(), n["asset_sha256"].as_str().unwrap_or_default(), n["signed_at"]);
                 }
             }

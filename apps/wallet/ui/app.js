@@ -1050,6 +1050,7 @@ $('enroll-form').addEventListener('submit', async (e) => {
 
 const enrollmentState = {
   requested: 'Waiting for the CA',
+  'approve-ca': 'Is this your CA?',
   'code-needed': 'Enter the emailed code',
   'confirm-on-site': 'Confirm on the CA\'s site',
   issued: 'Issued',
@@ -1078,25 +1079,49 @@ function enrollmentCard(e) {
   const parts = [
     el('span', { cls: 'kind', text: e.renews ? 'Renewal' : 'Signing certificate' }),
     el('div', { cls: 'row' }, el('span', { cls: 'title', text: e.email }), el('span', { cls: 'state', text: c?.revoked ? `Revoked (${c.revoked})` : enrollmentState[e.state] ?? e.state })),
-    el('div', { cls: 'muted small', text: `${e.ca ? `${e.ca} · ` : ''}started ${when(e.created_at)}` }),
+    el('div', { cls: 'muted small', text: `${e.ca_host ? `${e.ca_host} (verified) · ` : ''}started ${when(e.created_at)}` }),
     el('div', { cls: 'muted small mono', text: e.key }),
   ]
+  if (e.state === 'approve-ca') {
+    parts.push(
+      el('div', { text: `${e.ca_host} wants to issue this certificate. The wallet checked that it is really that site, not whether you should trust it.` }),
+      el('div', { cls: 'fingerprint', text: e.fingerprint }),
+      el('div', { cls: 'muted small', text: 'This is the fingerprint of your key. Compare it with the CA\'s page if it shows one.' }),
+      el('div', { cls: 'actions' },
+        button(`Continue with ${e.ca_host}`, async () => {
+          await invoke('approve_enrollment_ca', { id: e.id })
+          await refreshEnrollments()
+        }, 'primary'),
+        button('Stop', async () => {
+          await invoke('decline_enrollment', { id: e.id })
+          await refreshEnrollments()
+        })),
+    )
+  }
   if (e.state === 'confirm-on-site') {
     parts.push(
       el('div', { text: 'The CA\'s page should show this fingerprint. If it matches, click "Yes, it matches" there:' }),
       el('div', { cls: 'fingerprint', text: e.fingerprint }),
-      el('div', { cls: 'muted small', text: 'Keep the wallet open: the certificate arrives when you confirm (within 15 minutes).' }),
+      el('div', { cls: 'muted small', text: 'Keep the wallet open: the certificate arrives when you confirm.' }),
     )
   }
   if (e.state === 'code-needed') {
-    const input = el('input', { attrs: { inputmode: 'numeric', autocomplete: 'one-time-code', placeholder: '123456' } })
+    const input = el('input', { attrs: { autocomplete: 'one-time-code', autocapitalize: 'characters', placeholder: '123456' } })
+    const matches = el('input', { attrs: { type: 'checkbox' } })
     parts.push(
-      el('div', { text: `The CA emailed a code to ${e.sent_to ?? e.email}.` }),
+      el('div', { text: `A code was emailed to ${e.sent_to ?? e.email}. The email must name this CA and this fingerprint:` }),
+      el('div', { cls: 'title', text: e.ca_host }),
+      el('div', { cls: 'fingerprint', text: e.fingerprint }),
+      el('label', { cls: 'check' }, matches, ' Both are the same in the email'),
+      el('div', { cls: 'warn', text: 'If they differ, somebody is trying to get a certificate in your name. Don\'t enter the code.' }),
       e.retry ? el('div', { cls: 'warn', text: e.retry }) : null,
       el('div', { cls: 'row' }, input, button('Send code', async () => {
-        await invoke('submit_enrollment_code', { id: e.id, code: input.value })
+        await invoke('submit_enrollment_code', { id: e.id, code: input.value, matches: matches.checked })
         await refreshEnrollments()
-      }, 'primary')),
+      }, 'primary'), button('Stop', async () => {
+        await invoke('decline_enrollment', { id: e.id })
+        await refreshEnrollments()
+      })),
     )
   }
   if (e.state === 'requested') parts.push(el('div', { cls: 'muted small', text: 'Keep the wallet open until the CA answers.' }))
@@ -1115,7 +1140,7 @@ function enrollmentCard(e) {
     if (!c.revoked) {
       const [renew, renewForm] = invitationAction('Renew', (invitation) => invoke('enroll_certificate', { invitation, email: e.email, renews: e.id }))
       const [revoke, revokeForm] = invitationAction('Revoke', async (invitation) => {
-        if (!confirm(`Revoke the certificate ${c.serial}? It can't be undone.`)) return
+        if (!confirm(`Revoke the certificate ${c.serial}? It can't be undone, and permissions you gave with it stop working.`)) return
         await invoke('revoke_certificate', { id: e.id, invitation, reason: 'keyCompromise' })
         notify('Certificate revoked')
       }, 'danger')
@@ -1156,11 +1181,12 @@ const signoffState = {
   signed: 'Signed',
   unconfirmed: 'Signed, not confirmed',
   granted: 'Granted',
+  accepted: 'Accepted',
   declined: 'Declined',
   failed: 'Failed',
 }
 
-const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', delegated: 'Sign as an agent', identify: 'Say who you are', cosign: 'Consent' }
+const signoffKind = { direct: 'Sign-off', delegate: 'Delegation', accept: 'Delegation to you', delegated: 'Sign as an agent', identify: 'Say who you are', cosign: 'Consent' }
 
 function dl(pairs) {
   const items = []
@@ -1177,15 +1203,67 @@ function requesterLine(s) {
   const claimed = s.request?.requester_did
   if (!s.request) return null
   if (s.requester?.state === 'verified') return el('div', { text: `Asked by ${s.requester.host} · verified` })
-  if (s.state !== 'request-received') return claimed ? el('div', { cls: 'muted small', text: `Asked by someone who said they are ${claimed} · not proven` }) : null
-  return el('div', { cls: 'warn' },
-    el('div', { text: 'Not proven who asks for this. Continue only if you know where the invitation came from.' }),
-    claimed ? el('div', { cls: 'small', text: `It says it is ${claimed}${s.requester?.reason ? `, but ${s.requester.reason}` : ''}.` }) : null)
+  return claimed ? el('div', { cls: 'muted small', text: `Asked by someone who said they are ${claimed} · not proven` }) : null
 }
+
+const agentKind = { 'cawg.ai_agent': 'AI agent', 'cawg.human': 'Person', 'cawg.organization': 'Organization' }
+const roleName = (role) => role.replace(/^cawg\./, '').replace(/^./, (c) => c.toUpperCase())
+const until = (text) => when(Date.parse(text) / 1000)
+
+/** What the person chose for a permission, while they decide: kept when the list is drawn again. */
+const grantChoices = new Map()
+
+/** A request to let an agent sign: with what to answer, and whether files say who the person is. */
+function permissionChoice(s) {
+  const identities = s.identities ?? []
+  if (!identities.length) return []
+  const box = el('div', {})
+  const draw = () => {
+    const chosen = grantChoices.get(s.id) ?? { index: 0, attribution: identities[0].default }
+    const identity = identities[chosen.index] ?? identities[0]
+    const choose = (change) => {
+      grantChoices.set(s.id, { ...chosen, ...change })
+      draw()
+    }
+    const radio = (group, checked, text, change) => {
+      const input = el('input', { attrs: { type: 'radio', name: `${group}-${s.id}` } })
+      input.checked = checked
+      input.addEventListener('change', () => choose(change))
+      return el('label', { cls: 'choice' }, input, el('span', { text }))
+    }
+    const label = (i) => `${i.kind === 'card' ? 'Identity card' : 'Certificate'}: ${i.public.filter(([k]) => k !== 'Key').map(([, v]) => v).join(', ')}`
+    const parts = []
+    if (identities.length > 1) {
+      parts.push(el('div', { cls: 'muted small', text: 'Show the service:' }), ...identities.map((i, index) => radio('with', i === identity, label(i), { index, attribution: i.default })))
+    } else parts.push(el('div', { cls: 'muted small', text: `You show the service your ${label(identity).replace(/^./, (c) => c.toLowerCase())}` }))
+    parts.push(
+      el('div', { cls: 'muted small', text: 'Files the agent signs:' }),
+      radio('say', chosen.attribution === 'public', `Say who I am. Anyone can read: ${identity.public.map(([k, v]) => `${k}: ${v}`).join(' · ')}`, { attribution: 'public' }),
+      radio('say', chosen.attribution === 'pseudonymous', `Don't say who I am. They name a key made for this permission alone: ${s.fresh_key}`, { attribution: 'pseudonymous' }),
+      el('div', { cls: 'muted small', text: `Either way, ${s.requester?.host ?? 'the service'} learns who you are, and anyone can see that files under this permission belong together. ${chosen.attribution === 'public' ? 'Files under your other public permissions can be linked too. ' : ''}You can revoke it later: that stops new signatures, but takes nothing back.` }),
+    )
+    const give = button('Let it sign', async () => {
+      await invoke('approve_grant', { id: s.id, evidence: { kind: identity.kind, id: identity.id }, attribution: chosen.attribution })
+      grantChoices.delete(s.id)
+      await refreshSignoffs()
+    }, 'primary')
+    give.disabled = !chosen.attribution
+    parts.push(el('div', { cls: 'actions' }, give, declineButton(s)))
+    box.replaceChildren(...parts)
+  }
+  draw()
+  return [box]
+}
+
+const declineButton = (s) => button('Decline', async () => {
+  await invoke('decline_signoff', { id: s.id, reason: null })
+  await refreshSignoffs()
+})
 
 function signoffCard(s) {
   const r = s.request ?? {}
   const d = r.delegation
+  const permission = s.mode === 'delegate' && d?.format === 'zcap'
   const parts = [
     el('span', { cls: 'kind', text: signoffKind[s.mode] ?? 'Sign-off' }),
     el('div', { cls: 'row' }, el('span', { cls: 'title', text: r.asset?.title || r.purpose || 'Sign-off request' }), el('span', { cls: 'state', text: signoffState[s.state] ?? s.state })),
@@ -1193,6 +1271,7 @@ function signoffCard(s) {
     requesterLine(s),
   ]
   if (s.thumbnail) parts.push(el('img', { cls: 'signoff-thumb', attrs: { src: s.thumbnail, alt: 'The asset' } }))
+  if (s.assurance === 'preview') parts.push(el('div', { cls: 'muted small', text: 'Preview only: the picture and descriptions are what the requester shows. The wallet did not check them against the file.' }))
   if (r.purpose && r.asset?.title) parts.push(el('div', { text: r.purpose }))
   const says = (a) => (a.content ? (a.content.registries?.map((g) => g.url).join(', ') ?? JSON.stringify(a.content)) : a.summary)
   const assertions = (r.assertions ?? []).map((a) => `${a.label}${says(a) ? `: ${says(a)}` : ''}`)
@@ -1200,11 +1279,13 @@ function signoffCard(s) {
     ['Asset SHA-256', r.asset?.sha256],
     ['Format', r.asset?.format],
     ['Roles', (r.role ?? []).join(', ')],
-    ['Agent', d && s.mode === 'delegate' ? d.agent : null],
+    ['Agent', permission ? `${d.delegate_name} (${agentKind[d.delegate_type]}). Nobody has checked this name` : null],
+    ['Signs as', permission ? d.allowed_action.map(roleName).join(', ') : null],
+    [permission ? 'Agent\'s ID' : 'Agent', d && s.mode === 'delegate' ? d.agent : null],
     ['Principal', d?.principal],
     ['Scope', scopeText(d?.scope)],
-    ['Valid', d?.valid_until ? `${d.valid_from} to ${d.valid_until}` : null],
-    ['Expires', s.expires_time ? when(s.expires_time) : null],
+    ['Valid', d?.valid_until ? (permission ? `until ${until(d.valid_until)}` : `${d.valid_from} to ${d.valid_until}`) : null],
+    [permission ? 'Answer by' : 'Expires', s.expires_time ? when(s.expires_time) : null],
   ]))
   if (assertions.length) parts.push(el('div', { cls: 'muted small', text: 'You sign over:' }), el('ul', { cls: 'small' }, ...assertions.map((a) => el('li', { text: a }))))
   if (s.consent) {
@@ -1236,14 +1317,20 @@ function signoffCard(s) {
       parts.push(dl(Object.entries(terms).map(([k, v]) => [k, typeof v === 'string' ? v : JSON.stringify(v)])))
     }
     if (!asking) parts.push(dl([['Asked by', shortDid(consents[0].issuer)], ['Record', consents[0].credentialSubject?.consentRecord?.id ?? 'This consent can\'t be withdrawn']]))
+    const agreements = (s.agreements ?? []).filter(Boolean)
+    if (agreements.length) parts.push(el('div', { text: 'There are private terms too. Only their digest is published. Read them before you sign.' }), el('div', { cls: 'actions' }, button('Private terms', async () => showDetail('Private terms', JSON.stringify(agreements.map((a) => a.agreement), null, 2)))))
     parts.push(el('div', { cls: 'actions' }, button('All that is signed', async () => showDetail('Consent credentials', JSON.stringify(consents, null, 2)))))
   }
   const brief = s.mode === 'identify' || s.mode === 'cosign'
   if (s.state === 'request-received') {
     if (brief && !s.blocker) parts.push(el('div', { cls: 'muted small', text: s.mode === 'cosign' && consents[0]?.proof ? 'Your certificate goes in the file, for anyone to read: your name, and your email if it has one.' : 'Your certificate is sent to the requester.' }))
+    if (s.mode === 'accept' && !s.blocker) parts.push(el('div', { cls: 'muted small', text: `If you accept, you can sign files for ${(d?.principal ?? '').replace(/^mailto:/, '')} within this scope. You are still asked each time. Your certificate goes to the requester.` }))
     if (s.blocker) parts.push(el('div', { cls: 'warn', text: s.blocker }))
-    parts.push(el('div', { cls: 'actions' },
-      button({ delegate: 'Grant', identify: 'Continue with certificate', cosign: 'Sign with certificate' }[s.mode] ?? 'Sign', async () => {
+    if (s.ends_early) parts.push(el('div', { cls: 'warn', text: `Your certificate ends on ${when(s.ends_early)}, before this permission does. The permission stops working then.` }))
+    if (permission && s.identities?.length) parts.push(...permissionChoice(s))
+    else if (permission) parts.push(el('div', { cls: 'actions' }, declineButton(s)))
+    else parts.push(el('div', { cls: 'actions' },
+      button({ delegate: 'Grant', accept: 'Accept', identify: 'Continue with certificate', cosign: 'Sign with certificate' }[s.mode] ?? 'Sign', async () => {
         await invoke('approve_signoff', { id: s.id, enrollment: null })
         await refreshSignoffs()
       }, 'primary'),
@@ -1251,10 +1338,7 @@ function signoffCard(s) {
         await invoke('approve_signoff_with_card', { id: s.id, credential: c.id })
         await refreshSignoffs()
       })),
-      button('Decline', async () => {
-        await invoke('decline_signoff', { id: s.id, reason: null })
-        await refreshSignoffs()
-      }),
+      declineButton(s),
     ))
   }
   if (s.ack?.manifest_label) parts.push(dl([['Manifest', s.ack.manifest_label], ['Identity assertion', s.ack.identity_label]]))
@@ -1264,16 +1348,34 @@ function signoffCard(s) {
 
 function grantCard(g) {
   const subject = g.credential.credentialSubject ?? {}
-  const parts = [
+  const zcap = g.signer_key ? g.credential : null
+  const policy = zcap?.caveat?.[0] ?? {}
+  const ended = zcap && Date.parse(zcap.expires) <= Date.now()
+  const state = g.revoked ? `Revoked ${g.revoked}` : ended ? 'Ended' : g.unconfirmed ? 'May exist' : 'In force'
+  const parts = zcap ? [
+    el('span', { cls: 'kind', text: 'Permission' }),
+    el('div', { cls: 'row' }, el('span', { cls: 'title', text: policy.delegateName }), el('span', { cls: 'state', text: state })),
+    dl([
+      ['Signs as', zcap.allowedAction.map(roleName).join(', ')],
+      ['Files', g.attribution === 'public' ? 'say who you are' : 'don\'t say who you are'],
+      ['Until', until(zcap.expires)],
+      ['Given', when(g.created_at)],
+      ['Agent\'s ID', zcap.controller],
+      ['For the agent', g.delegation_url],
+    ]),
+  ] : [
     el('span', { cls: 'kind', text: 'Delegation' }),
     el('div', { cls: 'row' }, el('span', { cls: 'title', text: scopeText(subject.scope) }), el('span', { cls: 'state', text: g.revoked ? `Revoked ${g.revoked}` : 'In force' })),
     dl([['Agent', subject.id], ['For', subject.principal], ['Until', g.credential.validUntil], ['Granted', when(g.created_at)]]),
   ]
+  if (g.unconfirmed && !g.revoked) parts.push(el('div', { cls: 'warn', text: `${g.unconfirmed}. Revoke it here if you don't want it, or look on the service's own page.` }))
+  if (g.link_url && !g.revoked && !ended && !g.notices.length) parts.push(el('div', { cls: 'warn', text: 'It doesn\'t work until you have signed in once on the service\'s page, with the same card.' }))
   if (g.notices.length) {
-    parts.push(el('div', { cls: 'muted small', text: 'Signed under it:' }), el('ul', { cls: 'small' }, ...g.notices.map((n) => el('li', { text: `${n.manifest_label} at ${n.signed_at}` }))))
+    parts.push(el('div', { cls: 'muted small', text: 'Signed under it:' }), el('ul', { cls: 'small' }, ...g.notices.map((n) => el('li', { text: zcap ? `a file as ${roleName(n.role)}, ${until(n.signed_at)} (${n.hard_binding.hash})` : `${n.manifest_label} at ${n.signed_at}` }))))
   }
-  const actions = [button('Credential', async () => showDetail('Delegation credential', JSON.stringify(g.credential, null, 2)))]
+  const actions = [button('Credential', async () => showDetail(zcap ? 'Permission' : 'Delegation credential', JSON.stringify(g.credential, null, 2)))]
   if (!g.revoked) {
+    if (g.link_url && !ended && !g.notices.length) actions.push(button('Sign in with this card', async () => { await invoke('open_grant_link', { id: g.id }) }, 'primary'))
     actions.push(button('Check for notices', async () => {
       await invoke('check_grant_notices', { id: g.id })
     }))
@@ -1292,7 +1394,8 @@ async function refreshSignoffs() {
   const [list, grants] = await Promise.all([invoke('signoffs'), invoke('grants')])
   list.sort((a, b) => b.created_at - a.created_at)
   await Promise.all(list.filter((s) => s.state === 'request-received').map(async (s) => {
-    s.cards = await invoke('signoff_cards', { id: s.id })
+    if (s.request?.delegation?.format === 'zcap') s.identities = await invoke('grant_identities', { id: s.id })
+    else s.cards = await invoke('signoff_cards', { id: s.id })
   }))
   $('signoff-list').replaceChildren(...list.map(signoffCard))
   $('signoffs-empty').hidden = list.length > 0
@@ -1611,6 +1714,10 @@ listen('agent-event', ({ payload: event }) => {
     case 'enrollment-updated': {
       const e = event.enrollment
       if (e.state === 'issued' && !e.certificate?.revoked) notify(`Signing certificate issued for ${e.email}`)
+      if (e.state === 'approve-ca') {
+        notify(`${e.ca_host} wants to issue your certificate`)
+        showTab('certificates')
+      }
       if (e.state === 'code-needed') notify(`Enter the code the CA emailed to ${e.sent_to ?? e.email}`)
       if (e.state === 'confirm-on-site') {
         notify(`Confirm fingerprint ${e.fingerprint} on the CA's site`)
@@ -1622,18 +1729,22 @@ listen('agent-event', ({ payload: event }) => {
     case 'signoff-updated': {
       const s = event.signoff
       if (s.state === 'request-received') {
-        notify(s.mode === 'delegate' ? 'A delegation request is waiting for you' : 'A sign-off request is waiting for you')
+        notify(s.mode === 'delegate' ? 'A delegation request is waiting for you' : s.mode === 'accept' ? 'Someone wants you to sign for them' : 'A sign-off request is waiting for you')
         showTab('certificates')
       }
       if (s.state === 'signed') notify('Signed. The identity assertion in the manifest is the one you signed')
-      if (s.state === 'granted') notify('Delegation granted')
+      if (s.state === 'accepted') notify('Delegation accepted')
+      if (s.state === 'granted' && s.ack?.link_url && !s.error) {
+        notify('Permission given. It doesn\'t work yet: sign in with the same card on the page that opens')
+        invoke('open_grant_link', { id: s.ack.grant_id }).catch((err) => notify(String(err), true))
+      } else if (s.state === 'granted') notify(s.error ? `Permission given, but ${s.error}` : 'Permission given', Boolean(s.error))
       if (s.state === 'failed' || s.state === 'unconfirmed') notify(`Sign-off: ${s.error}`, true)
       break
     }
     case 'grant-updated': {
       const g = event.grant
       if (g.revoked) notify(`Delegation revoked ${g.revoked}`)
-      else if (g.notices?.length) notify(`An agent signed under your delegation: ${g.notices[g.notices.length - 1].manifest_label}`)
+      else if (g.notices?.length) notify(`An agent signed under your delegation: ${g.notices[g.notices.length - 1].manifest_label ?? g.credential.caveat?.[0]?.delegateName}`)
       break
     }
     case 'credential-issuer-checked': {

@@ -1,0 +1,48 @@
+{
+  "stored": {
+    "serial": "10",
+    "ca_did": "did:web:ca.example",
+    "peer": "did:peer:2.ca"
+  },
+  "messages": [
+    {
+      "id": "cert-revoke-ca",
+      "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/revoke",
+      "from": "did:peer:2.ca",
+      "to": [
+        "did:peer:2.wallet"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "serial": "10",
+        "reason": "keyCompromise"
+      },
+      "attachments": [
+        {
+          "id": "proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "cert-revoke-ca",
+                "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/revoke",
+                "from": "did:peer:2.ca",
+                "to": [
+                  "did:peer:2.wallet"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300
+              },
+              "body_sha256": "-ZEFoBpwUhC5_cIANRN6g-njHAkeqPCOJ61bsixg9Eg",
+              "attachments_sha256": {}
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDp3ZWI6Y2EuZXhhbXBsZSNrZXktMSJ9..OSoLFV3J4krM3EY5C8XI_EQgjVCt0EdeRtqp3njIfWNnr_Pj5VQXgBPZewVPgADETkh7sywB7iBwEc_I0V-5CQ"
+          }
+        }
+      ]
+    }
+  ]
+}

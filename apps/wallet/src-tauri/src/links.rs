@@ -128,6 +128,15 @@ pub async fn sign_in_openid_offer<R: Runtime>(app: AppHandle<R>, wallet: State<'
     Ok(url)
 }
 
+/// Open the page where the person links their card to a permission: until then it doesn't work. The wallet only keeps such
+/// a page if it is the service's own.
+#[tauri::command]
+pub async fn open_grant_link<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    let grants = agent(&wallet).await?.grants();
+    let link = grants.into_iter().find(|g| g.id == id).and_then(|g| g.link_url).ok_or("this permission has no page to open")?;
+    open_in_browser(&app, &link)
+}
+
 /// Open a web page in the user's default browser.
 fn open_in_browser<R: Runtime>(_app: &AppHandle<R>, url: &str) -> CmdResult<()> {
     if !(url.starts_with("https://") || url.starts_with("http://")) {

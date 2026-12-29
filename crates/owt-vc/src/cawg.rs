@@ -24,6 +24,8 @@ pub const CONSENT_LABEL: &str = "cawg.consent";
 pub const DELEGATION_LABEL: &str = "cawg.delegation";
 pub const DELEGATION_TYPE: &str = "CawgDelegationCredential";
 pub const DELEGATION_CONTEXT: &str = "https://cawg.io/delegation/v1";
+/// For `statusListIssuer` in a status entry: who may sign the list.
+pub const STATUS_CONTEXT: &str = "https://cawg.io/delegation/status/v3";
 pub const DELEGATION_EVIDENCE: &str = "DelegationEvidence";
 /// The longest delegation window, in days.
 pub const MAX_DELEGATION_DAYS: i64 = 31;
@@ -88,6 +90,40 @@ pub fn add_proof_as(doc: &mut Value, key: &Ed25519KeyPair, created: &str, signer
     Ok(())
 }
 
+/// Sign a capability (ZCAP) as its principal: an `eddsa-jcs-2022` proof for `capabilityDelegation`, below `root`. It is
+/// the document's only proof, and has its `@context`.
+pub fn add_capability_proof(zcap: &mut Value, principal: &Ed25519KeyPair, created: &str, root: &str) -> Result<()> {
+    let unsecured = unsecured(zcap)?;
+    let mut proof = Map::new();
+    proof.insert("@context".into(), unsecured["@context"].clone());
+    proof.insert("type".into(), json!("DataIntegrityProof"));
+    proof.insert("cryptosuite".into(), json!("eddsa-jcs-2022"));
+    proof.insert("created".into(), json!(created));
+    proof.insert("verificationMethod".into(), json!(did_key_url(&principal.public())));
+    proof.insert("proofPurpose".into(), json!("capabilityDelegation"));
+    proof.insert("capabilityChain".into(), json!([root]));
+    let signature = principal.sign(&hash_data(&unsecured, &proof)?);
+    proof.insert("proofValue".into(), json!(format!("z{}", base58_encode(signature))));
+    zcap["proof"] = Value::Object(proof);
+    Ok(())
+}
+
+/// Whether a capability has the proof of [`add_capability_proof`], by the key it is about.
+pub fn capability_proof_holds(zcap: &Value) -> bool {
+    let check = || -> Result<bool> {
+        let unsecured = unsecured(zcap)?;
+        let proof = zcap["proof"].as_object().ok_or_else(|| malformed("proof"))?;
+        let vm = proof.get("verificationMethod").and_then(Value::as_str).unwrap_or_default();
+        let purpose = proof.get("proofPurpose").and_then(Value::as_str);
+        if purpose != Some("capabilityDelegation") || zcap["invocationTarget"] != did_of_vm(vm) || proof.get("@context") != unsecured.get("@context") {
+            return Ok(false);
+        }
+        let value = proof.get("proofValue").and_then(Value::as_str).and_then(|v| v.strip_prefix('z')).ok_or_else(|| malformed("proofValue"))?;
+        Ok(ed25519_of_did_key(did_of_vm(vm))?.verify_ed25519(&hash_data(&unsecured, proof)?, &base58_decode(value)?).is_ok())
+    };
+    check().unwrap_or(false)
+}
+
 /// One proof of a set: who made it, and whether it holds.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProofCheck {
@@ -104,6 +140,12 @@ impl ProofCheck {
 /// Check every proof of the document's proof set, in order. Proofs other than `eddsa-jcs-2022` by a did:key for
 /// assertion are reported invalid.
 pub fn verify_proofs(doc: &Value) -> Result<Vec<ProofCheck>> {
+    verify_proofs_by(doc, |vm| ed25519_of_did_key(did_of_vm(vm)).ok())
+}
+
+/// [`verify_proofs`] with the keys of verification methods from elsewhere, for signers that have another DID than a
+/// did:key.
+pub fn verify_proofs_by(doc: &Value, key_of: impl Fn(&str) -> Option<PublicKey>) -> Result<Vec<ProofCheck>> {
     let unsecured = unsecured(doc)?;
     let proofs = match doc.get("proof") {
         Some(Value::Array(p)) => p.clone(),
@@ -116,13 +158,13 @@ pub fn verify_proofs(doc: &Value) -> Result<Vec<ProofCheck>> {
         .map(|p| {
             let p = p.as_object().ok_or_else(|| malformed("a proof must be an object"))?;
             let vm = p.get("verificationMethod").and_then(Value::as_str).unwrap_or_default().to_string();
-            let valid = verify_one(&unsecured, p, &vm).unwrap_or(false);
+            let valid = verify_one(&unsecured, p, key_of(&vm)).unwrap_or(false);
             Ok(ProofCheck { verification_method: vm, valid })
         })
         .collect()
 }
 
-fn verify_one(unsecured: &Value, proof: &Map<String, Value>, vm: &str) -> Result<bool> {
+fn verify_one(unsecured: &Value, proof: &Map<String, Value>, key: Option<PublicKey>) -> Result<bool> {
     if proof.get("type").and_then(Value::as_str) != Some("DataIntegrityProof")
         || proof.get("cryptosuite").and_then(Value::as_str) != Some("eddsa-jcs-2022")
         || proof.get("proofPurpose").and_then(Value::as_str) != Some("assertionMethod")
@@ -131,7 +173,7 @@ fn verify_one(unsecured: &Value, proof: &Map<String, Value>, vm: &str) -> Result
     }
     let value = proof.get("proofValue").and_then(Value::as_str).and_then(|v| v.strip_prefix('z')).ok_or_else(|| malformed("proofValue"))?;
     let signature = base58_decode(value)?;
-    let key = ed25519_of_did_key(did_of_vm(vm))?;
+    let Some(key) = key else { return Ok(false) };
     Ok(key.verify_ed25519(&hash_data(unsecured, proof)?, &signature).is_ok())
 }
 
@@ -152,6 +194,28 @@ pub fn private_terms_digest(salt: &[u8], agreement: &Value) -> Result<String> {
     hash.update(salt);
     hash.update(jcs(agreement)?);
     Ok(STANDARD.encode(hash.finalize()))
+}
+
+/// Check the private agreement behind a consent credential (`{ "salt", "agreement" }`) against its digest.
+pub fn check_private_terms(credential: &Value, revealed: &Value) -> Result<()> {
+    let named = &credential["credentialSubject"]["privateTermsDigest"];
+    if named["alg"] != "sha256" {
+        return Err(invalid("privateTermsDigest is not SHA-256"));
+    }
+    // The standard engine takes canonical, padded base64 only
+    let salt = revealed["salt"].as_str().and_then(|s| STANDARD.decode(s).ok()).filter(|s| s.len() == 32);
+    let salt = salt.ok_or_else(|| invalid("the agreement's salt is not 32 bytes of base64"))?;
+    if revealed["agreement"].is_null() || named["digest"] != private_terms_digest(&salt, &revealed["agreement"])?.as_str() {
+        return Err(invalid("the private agreement does not match the credential's privateTermsDigest"));
+    }
+    Ok(())
+}
+
+/// Whether two `assetBinding`s name the same hash of the same kind.
+pub fn same_binding(a: &Value, b: &Value) -> bool {
+    let hash = |v: &Value| v["hash"].as_str().and_then(|h| STANDARD.decode(h).ok());
+    let named = |v: &Value| v["bindingType"].is_string() && v["alg"].is_string();
+    named(a) && a["bindingType"] == b["bindingType"] && a["alg"] == b["alg"] && hash(a).is_some() && hash(a) == hash(b)
 }
 
 /// The uses a consent credential allows: its `permittedUses`, plus `aiTraining` and `digitalReplica` when allowed.
@@ -223,6 +287,9 @@ impl Scope {
 pub struct StatusEntry {
     #[serde(rename = "statusListCredential")]
     pub list: String,
+    /// The did:web that signs the list, and does nothing else.
+    #[serde(rename = "statusListIssuer")]
+    pub issuer: String,
     #[serde(rename = "statusListIndex")]
     pub index: String,
 }
@@ -232,7 +299,7 @@ pub struct StatusEntry {
 pub struct DelegationRequest {
     /// The agent certificate's did:key.
     pub agent: String,
-    /// `delegated`: whose grant (`mailto:`).
+    /// `accept` and `delegated`: whose grant (`mailto:`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub principal: Option<String>,
     pub scope: Scope,
@@ -267,9 +334,9 @@ impl DelegationRequest {
 
     /// The delegation credential a principal issues for this request, before its proof.
     pub fn credential(&self, id: &str, principal_did_key: &str, principal: &str, request_id: &str, challenge: &str) -> Value {
-        let status = self.status.clone().unwrap_or(StatusEntry { list: String::new(), index: String::new() });
+        let status = self.status.clone().unwrap_or(StatusEntry { list: String::new(), issuer: String::new(), index: String::new() });
         json!({
-            "@context": ["https://www.w3.org/ns/credentials/v2", DELEGATION_CONTEXT],
+            "@context": ["https://www.w3.org/ns/credentials/v2", DELEGATION_CONTEXT, STATUS_CONTEXT],
             "type": ["VerifiableCredential", DELEGATION_TYPE],
             "id": id,
             "issuer": principal_did_key,
@@ -282,14 +349,33 @@ impl DelegationRequest {
                 "statusPurpose": "revocation",
                 "statusListIndex": status.index,
                 "statusListCredential": status.list,
+                "statusListIssuer": status.issuer,
             },
             "evidence": [{ "type": "CawgSignoffRequest", "request": request_id, "challenge": challenge }],
         })
     }
 }
 
+/// What an agent checks of a delegation it is asked to accept: that `principal_key` (a did:key), and nobody else, signed
+/// exactly what `request` says, and that it may still be granted at `now`.
+pub fn check_offered_delegation(credential: &Value, request: &DelegationRequest, principal_key: &str, now: i64) -> Result<()> {
+    request.check_grantable(now)?;
+    let principal = request.principal.as_deref().ok_or_else(|| invalid("the request doesn't say whose delegation it is"))?;
+    // The principal chose the id, and the request and challenge are those of its own exchange
+    let text = |v: &Value| v.as_str().filter(|t| !t.is_empty()).map(str::to_string).ok_or_else(|| invalid("the delegation has no id or evidence"));
+    let evidence = &credential["evidence"][0];
+    let expected = request.credential(&text(&credential["id"])?, principal_key, principal, &text(&evidence["request"])?, &text(&evidence["challenge"])?);
+    if unsecured(credential)? != expected {
+        return Err(invalid("the delegation is not what the request says, or not by the principal's key"));
+    }
+    match verify_proofs(credential)?.as_slice() {
+        [proof] if proof.valid && proof.signer() == principal_key => Ok(()),
+        _ => Err(invalid("the delegation must be signed by its principal alone")),
+    }
+}
+
 /// What an agent checks of a delegation it is asked to sign under: it is a CAWG delegation without onward
-/// delegation, to `agent` from `principal`, signed by its issuer (and at most by the agent, after), valid at `now`,
+/// delegation, to `agent` from `principal`, signed by its issuer and then accepted by the agent, valid at `now`,
 /// and its scope covers `requested`.
 pub fn check_held_delegation(credential: &Value, agent: &str, principal: Option<&str>, requested: &Scope, now: i64) -> Result<(), DelegationProblem> {
     let bad = |m: &str| DelegationProblem::Invalid(m.to_string());
@@ -307,8 +393,8 @@ pub fn check_held_delegation(credential: &Value, agent: &str, principal: Option<
     let issuer = credential["issuer"].as_str().unwrap_or_default();
     let proofs = verify_proofs(credential).map_err(|e| DelegationProblem::Invalid(e.to_string()))?;
     let signers: Vec<&str> = proofs.iter().map(ProofCheck::signer).collect();
-    if !proofs.iter().all(|p| p.valid) || !(signers == [issuer] || signers == [issuer, agent]) {
-        return Err(bad("the delegation must be signed by its issuer, and at most by this wallet after"));
+    if !proofs.iter().all(|p| p.valid) || signers != [issuer, agent] {
+        return Err(bad("the delegation must be signed by its issuer, and then accepted by this wallet"));
     }
     let at = |k: &str| credential[k].as_str().and_then(crate::time::parse_datetime);
     if at("validFrom").is_none_or(|t| t > now) || at("validUntil").is_none_or(|t| t < now) {
@@ -407,6 +493,9 @@ pub fn decode_sig_structure(to_be_signed: &[u8]) -> Result<SignerPayload> {
     let alg = label(COSE_ALG).and_then(Cbor::as_integer).and_then(|i| i64::try_from(i).ok());
     let x5chain = label(COSE_X5CHAIN).map(chain_of).transpose()?;
 
+    if parts[2].as_bytes().is_none_or(|aad| !aad.is_empty()) {
+        return Err(invalid("the Sig_structure has external_aad"));
+    }
     let payload_bytes = parts[3].as_bytes().ok_or_else(|| malformed("the payload is not a byte string"))?;
     let payload: Cbor = ciborium::from_reader(payload_bytes.as_slice()).map_err(|_| malformed("signer_payload is not CBOR"))?;
     let map = payload.as_map().ok_or_else(|| malformed("signer_payload is not a map"))?;
@@ -439,7 +528,7 @@ pub fn decode_sig_structure(to_be_signed: &[u8]) -> Result<SignerPayload> {
 impl SignerPayload {
     /// What a wallet checks before signing: `cawg.x509.cose` with EdDSA; exactly the announced labels plus a hard
     /// binding, each once; exactly the requested roles; no other `signer_payload` fields (no `expected_*`); and its
-    /// own leaf certificate in `x5chain`, if there is one.
+    /// own leaf certificate in `x5chain`.
     pub fn check(&self, announced: &[String], roles: &[String], own_leaf: &[u8]) -> Result<()> {
         if self.sig_type != CAWG_X509_SIG_TYPE {
             return Err(invalid(format!("unexpected sig_type {}", self.sig_type)));
@@ -465,13 +554,11 @@ impl SignerPayload {
         if referenced != announced {
             return Err(invalid(format!("the referenced assertions {referenced:?} are not the announced {announced:?}")));
         }
-        if !self.referenced.iter().any(|l| is_hard_binding(l)) {
-            return Err(invalid("no hard-binding assertion is referenced"));
+        if self.referenced.iter().filter(|l| is_hard_binding(l)).count() != 1 {
+            return Err(invalid("not exactly one hard-binding assertion is referenced"));
         }
-        if let Some(chain) = &self.x5chain {
-            if chain.first().map(Vec::as_slice) != Some(own_leaf) {
-                return Err(invalid("the x5chain in the protected header is not this wallet's certificate"));
-            }
+        if self.x5chain.as_ref().and_then(|chain| chain.first()).map(Vec::as_slice) != Some(own_leaf) {
+            return Err(invalid("the x5chain in the protected header is not this wallet's certificate"));
         }
         Ok(())
     }
@@ -802,7 +889,7 @@ mod tests {
             scope: scope.clone(),
             valid_from: "2026-12-01T00:00:00Z".into(),
             valid_until: "2026-12-31T00:00:00Z".into(),
-            status: Some(StatusEntry { list: "https://r.example/status/1".into(), index: "7".into() }),
+            status: Some(StatusEntry { list: "https://r.example/status/1".into(), issuer: "did:web:r.example:status".into(), index: "7".into() }),
         };
         let now = crate::time::parse_datetime("2026-12-18T00:00:00Z").unwrap();
         request.check_grantable(now).unwrap();
@@ -814,8 +901,19 @@ mod tests {
         add_proof(&mut vc, &principal, "2026-12-18T00:00:00Z").unwrap();
         let editorial = Scope { uses: vec!["editorial".into()], ..scope.clone() };
         let agent_did = did_key_of(&agent);
-        check_held_delegation(&vc, &agent_did, Some("mailto:p@example.com"), &editorial, now).unwrap();
+        let offered = DelegationRequest { principal: Some("mailto:p@example.com".into()), ..request.clone() };
+        let principal_did = did_key_of(&principal);
+        check_offered_delegation(&vc, &offered, &principal_did, now).unwrap();
+        assert!(check_offered_delegation(&vc, &request, &principal_did, now).is_err(), "nobody's");
+        assert!(check_offered_delegation(&vc, &offered, &agent_did, now).is_err(), "by another key");
+        assert!(check_offered_delegation(&vc, &DelegationRequest { scope: editorial.clone(), ..offered.clone() }, &principal_did, now).is_err(), "more than it says");
+        assert!(check_offered_delegation(&vc, &offered, &principal_did, now + 40 * 86_400).is_err(), "over");
+        let mut changed = vc.clone();
+        changed["credentialSubject"]["onwardDelegation"] = json!(true);
+        assert!(check_offered_delegation(&changed, &offered, &principal_did, now).is_err(), "onward");
+        assert!(check_held_delegation(&vc, &agent_did, Some("mailto:p@example.com"), &editorial, now).is_err(), "not accepted yet");
         add_proof(&mut vc, &agent, "2026-12-18T00:00:00Z").unwrap();
+        assert!(check_offered_delegation(&vc, &offered, &principal_did, now).is_err(), "accepted already");
         check_held_delegation(&vc, &agent_did, Some("mailto:p@example.com"), &editorial, now).unwrap();
         assert!(matches!(check_held_delegation(&vc, &agent_did, None, &Scope { uses: vec!["commercial".into()], ..scope.clone() }, now), Err(DelegationProblem::OutOfScope(_))));
         assert!(check_held_delegation(&vc, &did_key_of(&principal), None, &editorial, now).is_err(), "not to us");

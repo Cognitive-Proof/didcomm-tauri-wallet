@@ -28,7 +28,11 @@ fn prove(message: &mut Message, kid: &str, key: &Ed25519KeyPair) {
         message.attachments.iter().flatten().map(|a| (a.id.clone().unwrap(), json!(digest(&a.data)))).collect();
     let statement = json!({
         "type": "https://cawg.io/protocols/cawg-signoff/1.0/proof",
-        "message": { "id": message.id, "type": message.type_, "thid": message.thid, "from": message.from, "to": message.to },
+        "revision": 3,
+        "message": {
+            "id": message.id, "type": message.type_, "pthid": message.pthid, "from": message.from, "to": message.to,
+            "created_time": message.created_time, "expires_time": message.expires_time,
+        },
         "body_sha256": digest(&message.body),
         "attachments_sha256": attachments,
     });
@@ -83,10 +87,11 @@ async fn ask(hosts: &str, claimed: &str, prepare: impl FnOnce(&mut Message)) -> 
     .unwrap();
 
     let body = json!({
-        "mode": "direct", "purpose": "Sign off", "requester_did": claimed, "challenge": "c",
-        "asset": { "format": "image/jpeg", "sha256": "x" }, "assertions": [], "role": [], "x509": { "accepted_roots": [], "alg": ["Ed25519"] },
+        "mode": "direct", "purpose": "Sign off", "requester_did": claimed, "challenge": b64([7; 32]),
+        "asset": { "format": "image/jpeg", "sha256": "x", "thumbnail": "#thumb" }, "assertions": [], "role": [], "x509": { "accepted_roots": [], "alg": ["Ed25519"] },
     });
     let mut message = Message::new(REQUEST, body).pthid(invitation.id.clone());
+    message.expires_time = message.created_time.map(|t| t + 600);
     message.from = Some(connection.our_did.clone());
     message.to = Some(vec![connection.their_did.clone()]);
     message.attachments = Some(vec![Attachment::base64("thumb", b"jpeg")]);
@@ -102,16 +107,11 @@ async fn ask(hosts: &str, claimed: &str, prepare: impl FnOnce(&mut Message)) -> 
     panic!("the wallet never took the request");
 }
 
-fn assert_unproven(signoff: &Signoff, why: &str) {
-    assert_eq!(signoff.state, SignoffState::RequestReceived, "{:?}", signoff.error);
-    assert!(matches!(&signoff.requester, Some(RequesterCheck::Unproven { reason }) if reason.contains(why)), "{:?}", signoff.requester);
-}
-
 fn assert_refused(signoff: &Signoff, why: &str) {
     assert_eq!(signoff.state, SignoffState::Failed);
     assert_eq!(signoff.requester, None);
     let error = signoff.error.as_deref().unwrap();
-    assert!(error.contains(why) && error.contains("pretending"), "{error}");
+    assert!(error.contains(why), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -123,11 +123,11 @@ async fn a_requester_shows_who_it_is() {
     assert_eq!(shown.requester, Some(RequesterCheck::Verified { host: "registry.example".into() }));
     assert_eq!(shown.public()["requester"], json!({ "state": "verified", "host": "registry.example" }));
 
-    // Requesters that don't send a proof yet
-    assert_unproven(&ask(&real.mapping, &did, |_| {}).await, "no proof");
+    // A request without a proof
+    assert_refused(&ask(&real.mapping, &did, |_| {}).await, "no proof");
     // Its host is not there: nobody listens on the port
     let gone = "registry.example=http://127.0.0.1:1";
-    assert_unproven(&ask(gone, &did, |m| prove(m, &kid, &real.key)).await, "registry.example could not be asked");
+    assert_refused(&ask(gone, &did, |m| prove(m, &kid, &real.key)).await, "registry.example could not be asked");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -149,29 +149,57 @@ async fn a_requester_that_pretends_is_refused() {
         prove(&mut theirs, &kid, &real.key);
         m.attachments = theirs.attachments;
     };
-    assert_refused(&ask(&hosts, &did, passed_on).await, "not about this request");
+    assert_refused(&ask(&hosts, &did, passed_on).await, "not about this message");
     // It changes what the real site signed
     let changed_body = |m: &mut Message| {
         prove(m, &kid, &real.key);
         m.body["purpose"] = json!("Something else");
     };
-    assert_refused(&ask(&hosts, &did, changed_body).await, "not about this request");
+    assert_refused(&ask(&hosts, &did, changed_body).await, "not about this message");
     let changed_picture = |m: &mut Message| {
         prove(m, &kid, &real.key);
         m.attachments.as_mut().unwrap()[0] = Attachment::base64("thumb", b"another");
     };
-    assert_refused(&ask(&hosts, &did, changed_picture).await, "not about this request");
+    assert_refused(&ask(&hosts, &did, changed_picture).await, "not about this message");
     // Two proofs, of which one is right
     let twice = |m: &mut Message| {
         prove(m, &kid, &real.key);
         let again = m.attachments.as_ref().unwrap()[1].clone();
         m.attachments.as_mut().unwrap().push(again);
     };
-    assert_refused(&ask(&hosts, &did, twice).await, "several proofs");
+    assert_refused(&ask(&hosts, &did, twice).await, "several attachments");
     // The host it names answers with another site's document
     let wrong = format!("registry.example={}", fake.mapping.split_once('=').unwrap().1);
     assert_refused(&ask(&wrong, &did, |m| prove(m, &kid, &real.key)).await, "doesn't have the DID document");
     // As itself it may ask, under its own name
     let honest = ask(&hosts, &fake.web.did, |m| prove(m, &fake.web.authentication_kid(), &fake.key)).await;
     assert_eq!(honest.requester, Some(RequesterCheck::Verified { host: "fake.example".into() }));
+}
+
+/// Refused before anyone is asked: what a request may not have, or must have.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_request_that_breaks_the_rules_is_refused() {
+    let site = site("https://registry.example").await;
+    let kid = site.web.authentication_kid();
+    type Change = fn(&mut Message);
+    let cases: [(&str, Change); 9] = [
+        ("unknown field `requester`", |m| m.body["requester"] = json!({ "name": "The Registry" })),
+        ("unknown field `title`", |m| m.body["asset"]["title"] = json!("a.jpg")),
+        ("unknown attachment `extra`", |m| m.attachments.as_mut().unwrap().push(Attachment::json("extra", json!({})))),
+        ("no `assertions`", |m| drop(m.body.as_object_mut().unwrap().remove("assertions"))),
+        ("a thumbnail", |m| m.attachments = None),
+        ("32 bytes", |m| m.body["challenge"] = json!("c")),
+        ("from the future", |m| m.created_time = m.created_time.map(|t| t + 90)),
+        ("expires", |m| m.expires_time = None),
+        ("at most 24 hours", |m| m.expires_time = m.created_time.map(|t| t + 90_000)),
+    ];
+    for (why, change) in cases {
+        let refused = ask(&site.mapping, &site.web.did, |m| {
+            change(m);
+            prove(m, &kid, &site.key);
+        })
+        .await;
+        assert_eq!(refused.state, SignoffState::Failed, "{why}");
+        assert!(refused.error.as_deref().unwrap().contains(why), "{why}: {:?}", refused.error);
+    }
 }

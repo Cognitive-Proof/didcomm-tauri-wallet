@@ -1,0 +1,234 @@
+{
+  "pending": {
+    "nonce": "J5G9Q5TvvxBiPzzTAdxX83_xj_KoBrLAE0A-hbxixTA",
+    "presentation_thid": "nested-1",
+    "applicant": "did:peer:2.wallet",
+    "ca": "did:peer:2.ca",
+    "request_id": "enrollment",
+    "audience": "did:web:ca.example",
+    "csr_sha256": "18KA5RGF8pqY2X8NOieXLk29VhQu-fqJ2MyeiDkLghY",
+    "expires_time": 1800000300,
+    "profile": "participant",
+    "identifier": "mailto:test@example.org",
+    "key": "did:key:z6MksY5V2Kgrw8mNABeNi6ELcLDUAQv2Ya1ANZCD7zNWPQWc"
+  },
+  "nested": {
+    "thid": "nested-1",
+    "pthid": "enrollment",
+    "from": "did:peer:2.wallet",
+    "to": [
+      "did:peer:2.ca"
+    ],
+    "presentation": {
+      "@context": [
+        "https://www.w3.org/ns/credentials/v2"
+      ],
+      "type": [
+        "VerifiablePresentation"
+      ],
+      "holder": "did:key:z6MkvCoE1LBj165XuKfqLnYQimPKQZ4sLpdSP2C5EtMzyG94",
+      "verifiableCredential": [
+        {
+          "@context": [
+            "https://www.w3.org/ns/credentials/v2"
+          ],
+          "type": [
+            "VerifiableCredential",
+            "EmailCredential"
+          ],
+          "issuer": "did:key:z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg",
+          "credentialSubject": {
+            "id": "did:key:z6MkvCoE1LBj165XuKfqLnYQimPKQZ4sLpdSP2C5EtMzyG94",
+            "email": "test@example.org"
+          },
+          "proof": {
+            "@context": [
+              "https://www.w3.org/ns/credentials/v2"
+            ],
+            "type": "DataIntegrityProof",
+            "cryptosuite": "eddsa-jcs-2022",
+            "verificationMethod": "did:key:z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg#z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg",
+            "proofPurpose": "assertionMethod",
+            "created": "2027-01-15T08:00:00Z",
+            "proofValue": "z3Fut4Swx8cJvUnSZtTh7WHtQr6rEann6Dsef5hVnBL2mMZ9YJazq7HozGxgXSQ8YYwGWBhCQkVF1Ks5Mob1oCiAW"
+          }
+        }
+      ],
+      "proof": {
+        "@context": [
+          "https://www.w3.org/ns/credentials/v2"
+        ],
+        "type": "DataIntegrityProof",
+        "cryptosuite": "eddsa-jcs-2022",
+        "verificationMethod": "did:key:z6MkvCoE1LBj165XuKfqLnYQimPKQZ4sLpdSP2C5EtMzyG94#z6MkvCoE1LBj165XuKfqLnYQimPKQZ4sLpdSP2C5EtMzyG94",
+        "proofPurpose": "authentication",
+        "created": "2027-01-15T08:00:00Z",
+        "challenge": "J5G9Q5TvvxBiPzzTAdxX83_xj_KoBrLAE0A-hbxixTA",
+        "domain": "did:web:ca.example",
+        "proofValue": "z4oHmBquwtdoT975tS7RycCNrqpTHnyNj5N5wpSfnzeew1Hz34MuAifZqsn24NYkmdRE5UwbnU3FysMc9ko84siyz"
+      }
+    }
+  },
+  "messages": [
+    {
+      "id": "enrollment",
+      "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/request",
+      "from": "did:peer:2.wallet",
+      "to": [
+        "did:peer:2.ca"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "profile": "participant",
+        "identifier": "mailto:test@example.org",
+        "key": "did:key:z6MksY5V2Kgrw8mNABeNi6ELcLDUAQv2Ya1ANZCD7zNWPQWc",
+        "proofing": [
+          "presentation"
+        ]
+      },
+      "pthid": "enrollment-invitation",
+      "attachments": [
+        {
+          "id": "csr",
+          "media_type": "application/pkcs10",
+          "data": {
+            "base64": "MIHIMHwCAQAwGzEZMBcGA1UEAwwQdGVzdEBleGFtcGxlLm9yZzAqMAUGAytlcAMhAMJj5GPkeCrzg69RNP4k0FaZ9S3dRqMtBraNC5BWBhqRoC4wLAYJKoZIhvcNAQkOMR8wHTAbBgNVHREEFDASgRB0ZXN0QGV4YW1wbGUub3JnMAUGAytlcANBAKuW0pPbnGRaA2VYaRmJhHWSh8rxPDRVOc4FgssMOKkElGnCKuKQVtQqbrkd4QOHdtf6-9AD9oiuOaKO9xuxXQU"
+          }
+        }
+      ]
+    },
+    {
+      "id": "enrollment-challenge",
+      "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/challenge",
+      "from": "did:peer:2.ca",
+      "to": [
+        "did:peer:2.wallet"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "ca_did": "did:web:ca.example",
+        "nonce": "J5G9Q5TvvxBiPzzTAdxX83_xj_KoBrLAE0A-hbxixTA",
+        "method": "presentation",
+        "alg": [
+          "EdDSA"
+        ],
+        "presentation": {
+          "issuers": [
+            "did:key:z6Mkvj5jB36WZzBC7s1uz42fbRRqW2pZtNUdTJS8mgK9hQGg"
+          ],
+          "types": [
+            "EmailCredential"
+          ]
+        }
+      },
+      "thid": "enrollment",
+      "attachments": [
+        {
+          "id": "ca-proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "enrollment-challenge",
+                "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/challenge",
+                "from": "did:peer:2.ca",
+                "to": [
+                  "did:peer:2.wallet"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300,
+                "thid": "enrollment"
+              },
+              "body_sha256": "qqTzyyCc6BxW1ok8rhdMtO7Xl1EVKjtaYhgQzBCmTZ0",
+              "attachments_sha256": {}
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDp3ZWI6Y2EuZXhhbXBsZSNrZXktMSJ9..QQN6hgYR7dRbWn9ahNvBx9boVt_034pEyNEhb-JTpPFkK4m48gu25cFEiHXNkD6tVJLM4r-J4CweP6d3P4uGBQ"
+          }
+        }
+      ]
+    },
+    {
+      "id": "enrollment-response",
+      "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/response",
+      "from": "did:peer:2.wallet",
+      "to": [
+        "did:peer:2.ca"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "nonce": "J5G9Q5TvvxBiPzzTAdxX83_xj_KoBrLAE0A-hbxixTA",
+        "presentation_thid": "nested-1"
+      },
+      "thid": "enrollment",
+      "attachments": [
+        {
+          "id": "proof",
+          "media_type": "application/json",
+          "data": {
+            "json": {
+              "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/proof",
+              "revision": 3,
+              "message": {
+                "id": "enrollment-response",
+                "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/response",
+                "from": "did:peer:2.wallet",
+                "to": [
+                  "did:peer:2.ca"
+                ],
+                "created_time": 1800000000,
+                "expires_time": 1800000300,
+                "thid": "enrollment"
+              },
+              "body_sha256": "cSSzdETq80yuVL2BydzFcIl0rX15v2YrbKCsoalDGAc",
+              "attachments_sha256": {}
+            },
+            "jws": "eyJhbGciOiJFZERTQSIsImtpZCI6ImRpZDprZXk6ejZNa3NZNVYyS2dydzhtTkFCZU5pNkVMY0xEVUFRdjJZYTFBTlpDRDd6TldQUVdjI3o2TWtzWTVWMktncnc4bU5BQmVOaTZFTGNMRFVBUXYyWWExQU5aQ0Q3ek5XUFFXYyJ9..SyMpyEp0XvhPln-FzQBoDL1H2Exr9W50cMPDVmcIFb_vkhAfz3eNem431t0x3OhZWFEg5UMn6swBnqHT8frgBQ"
+          }
+        }
+      ]
+    },
+    {
+      "id": "enrollment-issue",
+      "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/issue",
+      "from": "did:peer:2.ca",
+      "to": [
+        "did:peer:2.wallet"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "serial": "10",
+        "not_after": "2027-01-25T08:00:00Z"
+      },
+      "thid": "enrollment",
+      "attachments": [
+        {
+          "id": "chain",
+          "media_type": "application/pem-certificate-chain",
+          "data": {
+            "base64": "LS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJmVENDQVMrZ0F3SUJBZ0lCRURBRkJnTXJaWEF3RlRFVE1CRUdBMVVFQXd3S1JtbDRkSFZ5WlNCRFFUQWUKRncweU56QXhNVFV3T0RBd01EQmFGdzB5TnpBeE1qVXdPREF3TURCYU1Cc3hHVEFYQmdOVkJBTU1FSFJsYzNSQQpaWGhoYlhCc1pTNXZjbWN3S2pBRkJnTXJaWEFESVFEQ1krUmo1SGdxODRPdlVUVCtKTkJXbWZVdDNVYWpMUWEyCmpRdVFWZ1lha2FPQm5UQ0JtakFNQmdOVkhSTUJBZjhFQWpBQU1BNEdBMVVkRHdFQi93UUVBd0lIZ0RBZEJnTlYKSFE0RUZnUVVVSUgzdFJWVUI1aWxqcHlJUFl1TXU3NlAwYTR3SHdZRFZSMGpCQmd3Rm9BVVlZU2ZQSzVPZUNkMgpUK2lZcWtraFBmZWdGczR3R3dZRFZSMFJCQlF3RW9FUWRHVnpkRUJsZUdGdGNHeGxMbTl5WnpBZEJnTlZIU1VFCkZqQVVCZ2dyQmdFRkJRY0RCQVlJS3dZQkJRVUhBeVF3QlFZREsyVndBMEVBMGhkVnFaV1BJWTQvSXNVWitnMksKU1IvSjhXZEVya2Z6VWo2dmhNQ3pnQU5MemNQVnkrck8za1VnMDM5T0xYdW45R3JFeGpHclNwWldiNmRWM3ZDNgpEZz09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0KLS0tLS1CRUdJTiBDRVJUSUZJQ0FURS0tLS0tCk1JSUJPekNCN3FBREFnRUNBZ0VCTUFVR0F5dGxjREFWTVJNd0VRWURWUVFEREFwR2FYaDBkWEpsSUVOQk1CNFgKRFRJM01ERXhOREE0TURBd01Gb1hEVEk0TURFeE5UQTRNREF3TUZvd0ZURVRNQkVHQTFVRUF3d0tSbWw0ZEhWeQpaU0JEUVRBcU1BVUdBeXRsY0FNaEFKc2IvUUFRQmJUaFp6cWk4THVJc3JmR3Z1ZE9vMEgzKzVRdExzdTR3TldKCm8yTXdZVEFQQmdOVkhSTUJBZjhFQlRBREFRSC9NQTRHQTFVZER3RUIvd1FFQXdJQkJqQWRCZ05WSFE0RUZnUVUKWVlTZlBLNU9lQ2QyVCtpWXFra2hQZmVnRnM0d0h3WURWUjBqQkJnd0ZvQVVZWVNmUEs1T2VDZDJUK2lZcWtraApQZmVnRnM0d0JRWURLMlZ3QTBFQVVHcGZ4OGlXQlBhMEs1dEZmS1ZpM0RWY2dxZGx1ZDZxVUNKSXM3M1pJZTFlCkRoNUJIcmlJWW1LNWV1dUpxMzRVRnJQTUlRQVRjTGxWUzEyRGdSbHZEZz09Ci0tLS0tRU5EIENFUlRJRklDQVRFLS0tLS0K"
+          }
+        }
+      ]
+    },
+    {
+      "id": "enrollment-ack",
+      "type": "https://cawg.io/protocols/cawg-cert-enroll/1.0/ack",
+      "from": "did:peer:2.wallet",
+      "to": [
+        "did:peer:2.ca"
+      ],
+      "created_time": 1800000000,
+      "expires_time": 1800000300,
+      "body": {
+        "serial": "10"
+      },
+      "thid": "enrollment"
+    }
+  ]
+}

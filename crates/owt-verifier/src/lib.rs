@@ -30,6 +30,7 @@ use tokio::sync::broadcast;
 pub use openid::{OpenIdConfig, OpenIdOptions, OpenIdRequest, ResponseMode};
 pub use result::{CredentialStatus, IssuerTrust, PresentedCredential, TrustedIssuer};
 pub use session::{Question, Session, SessionState};
+pub use status::credential_status;
 
 #[derive(Clone)]
 pub struct VerifierConfig {

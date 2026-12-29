@@ -155,7 +155,7 @@ cargo test -p owt-holder --test utopia_interop
 
 ## Signing certificates from a CAWG CA
 
-The wallet does the applicant's side of CAWG Certificate Enrollment 1.0 (`crates/owt-holder/src/cawg.rs`), as
+The wallet does the applicant's side of CAWG Certificate Enrollment 1.0, draft revision 3 (`crates/owt-holder/src/cawg.rs`), as
 [ca-example-cawg](https://github.com/Cognitive-Proof/ca-example-cawg) runs it: it gets an X.509 certificate for an
 Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509.cose`) in C2PA manifests.
 
@@ -163,13 +163,17 @@ Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509
   (Connections refuses them, since connecting would use up the single-use invitation). Each exchange gets a DID
   without an endpoint and stays on the CA's WebSocket, where the CA sends `status` and `issue`
 - `request` with a PKCS#10 CSR, `challenge`, `response` with a detached EdDSA JWS by the key (`proof`, JCS of the
-  message statement), then `status` / `issue` and `ack`
+  message statement), then `status` / `issue` and `ack`. The statement covers the message's addresses, times, body and
+  attachments (`crates/owt-holder/src/exchange.rs`)
+- The CA proves its did:web in its `challenge`. Where the invitation doesn't already say which CA it is, the wallet shows
+  the proven host and goes on only when the person approves it (`owt approve-ca`)
 - Proofing: web enrollment (the wallet shows the key's fingerprint to confirm on the CA's site) and email codes
-  (with retries after a wrong code)
+  (with retries after a wrong code). A code is sent only after the person says that the fingerprint in the email is the
+  one the wallet shows (`owt code <enrollment> <code> <fingerprint>`), so nobody else's request can get it
 - The chain must lead to a CA trusted for signing certificates (Settings, or `owt trust <file> signing`), certify the
   wallet's key, carry digitalSignature and documentSigning, not be a CA, and name the email. Otherwise the wallet
   sends `chain-mismatch` and the CA revokes the certificate
-- Renewal (new key; `prior-proof` by the old key; the old certificate is superseded) and revocation (`revoke` signed by
+- Renewal (new key; `prior-proof` by the old key; the old certificate stays in force until it expires) and revocation (`revoke` signed by
   the certificate's key), each with a fresh invitation
 - Keys and certificates are kept in the encrypted wallet file. An exchange left open when the app quits fails, and
   starts again with a new invitation
@@ -187,15 +191,20 @@ OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc signing_ce
 ## Signing content credentials: CAWG Sign-off
 
 With such a certificate the wallet signs CAWG identity assertions for a requester's C2PA manifests, as the wallet in
-CAWG Sign-off 1.0 ([did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron) `docs/protocols`;
+CAWG Sign-off 1.0, draft revision 3 ([did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o-tron) `docs/protocols`;
 `crates/owt-holder/src/signoff.rs`, with the credential and COSE checks in `crates/owt-vc/src/cawg.rs`):
 
 - Invitations with goal code `cawg.signoff` or `cawg.delegate`, from a link, a QR code or the Certificates tab. The
   wallet connects on the requester's WebSocket, pings, and shows the `request`: the asset (thumbnail, hash), the
   purpose, the assertions it will sign over, the roles, any consent credential and private terms, any delegation
-- Who asks: the requester signs its `request` with a key of its did:web (`requester-proof`), and only then does the wallet
-  show the host as verified. Without a proof, or when the host can't be asked for its keys, it warns that nothing shows
-  who asks. A proof that is wrong refuses the request (`…requester-unverified`)
+- Who asks: the requester signs its `request` with a key of its did:web (`requester-proof`), and the wallet shows that
+  host. A request without a proof, with a wrong one, or from a host that can't be asked for its keys is refused
+  (`…requester-unverified`)
+- `identify` and `cosign`: a certificate or an identity card answers. A credential may name the person by the email of
+  their certificate, by the key, or by a page on the requester's own proven host, and by nothing else. Each must be for the
+  file that the request shows
+- Every message says when it was made and when it expires, and has only the fields and attachments of its kind. One that
+  comes again gets the same answer again and does nothing twice
 - `direct`: approving sends `consent` (the certificate chain, a proof by its key, the consent credential cosigned
   with `eddsa-jcs-2022`). The `sign-request` that follows is signed only if its COSE `Sig_structure` is
   `cawg.x509.cose` with EdDSA, references exactly the announced assertions plus a hard binding, has the requested
@@ -205,9 +214,19 @@ CAWG Sign-off 1.0 ([did-com-o-tron](https://github.com/Cognitive-Proof/did-com-o
   entry) signed by the certificate's key; the requester returns it countersigned. Notices of what an agent signed
   under it arrive on the requester's socket (`owt check-grant` or "Check for notices" reconnects for ones kept while
   the wallet was away), and either side can revoke it
-- `delegated`: the wallet as the remote agent: it checks the relayed delegation (to its key, from the principal,
-  signed by the issuer, valid now, covering the requested scope), countersigns it once, and signs as in `direct`.
-  A consent under a delegation must be for the principal, name the delegation as evidence, and stay within its uses
+- `delegate` with `format: "zcap"` (`crates/owt-holder/src/zcap.rs`): approving signs a capability that lets an agent
+  ask the requester's service for identity claims aggregations, for files it signs. A certificate or an identity card
+  answers. The person chooses whether files say who they are: a certificate suggests that they do, a card suggests
+  nothing. If not, a key made for this request alone signs the capability, and is deleted then. The answer is kept before
+  it goes out and repeated, unchanged, until the service confirms it or the request ends; without a confirmation it is
+  listed as one that may exist. If the service must still tie a card to an account, the wallet opens its page, on its own
+  host only. Certificate or card, the same key revokes it
+- `accept`: the wallet as the remote agent of a delegation, which nobody can sign under before: it checks that the
+  delegation is to its key and exactly what the request says, that only the principal's certificate signed it, and that
+  the certificate leads to a trusted CA, names the principal's email and is not on its CA's CRL. Approving returns it countersigned
+- `delegated`: the wallet as the remote agent, signing: it checks the relayed delegation (to its key, from the principal,
+  accepted by this wallet, valid now, covering the requested scope), and signs as in `direct`.
+  A consent under a delegation must be for the principal, have that same delegation as evidence, and stay within its uses
 - Requests are refused with the protocol's problem codes when expired, not tied to the invitation, without Ed25519,
   without a root the wallet's certificate chains to, or with a consent that was tampered with or is for someone else
 
@@ -231,6 +250,13 @@ OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 ca
 
 ```bash
 OWT_CAWG_CA=http://localhost:4011 OWT_SIGNOFF_REQUESTER=http://localhost:8080 cargo test -p owt-wallet --test ipc signing_certificate
+```
+
+The `zcap` form is tested against the [Utopia Delegation Service](https://github.com/Cognitive-Proof/utopia-delegate) beside
+this checkout, with Utopia's card service in `interop/utopia` and MongoDB:
+
+```bash
+OWT_DELEGATE_DIR=../utopia-delegate MONGODB_URI=mongodb://127.0.0.1:27110 cargo test -p owt-holder --test delegation_interop
 ```
 
 Our canonical N-Quads are also checked against jsonld.js (what Credo signs with) over

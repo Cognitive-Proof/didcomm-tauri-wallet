@@ -448,6 +448,9 @@ fn signing_certificate_from_a_cawg_ca() {
         return;
     };
     let ca = ca.trim_end_matches('/').to_string();
+    // The CA proves its did:web, which is on this machine
+    let known = std::env::var("OWT_HOSTS").map(|hosts| hosts + ",").unwrap_or_default();
+    std::env::set_var("OWT_HOSTS", format!("{known}{}={ca}", ca.split_once("://").unwrap().1));
     let http = reqwest::blocking::Client::new();
     let invitation = || http.post(format!("{ca}/api/invitations")).send().unwrap().json::<Value>().unwrap()["url"].as_str().unwrap().to_string();
     let dir = std::env::temp_dir().join(format!("owt-app-cawg-{}", std::process::id()));
@@ -476,7 +479,8 @@ fn signing_certificate_from_a_cawg_ca() {
                 m["body"].as_str()?.replace(&email, "").split(|c: char| !c.is_ascii_digit()).find(|run| run.len() == 6).map(str::to_string)
             })
         });
-        ok(&w, "submit_enrollment_code", json!({ "id": id, "code": code }));
+        assert!(invoke(&w, "submit_enrollment_code", json!({ "id": id, "code": code, "matches": false })).is_err(), "the person must compare the email");
+        ok(&w, "submit_enrollment_code", json!({ "id": id, "code": code, "matches": true }));
         let issued = poll("the certificate", || {
             let e = ok(&w, "enrollments", json!({}))[0].clone();
             assert_ne!(e["state"], "failed", "{e}");

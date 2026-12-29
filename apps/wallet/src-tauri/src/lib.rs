@@ -487,8 +487,20 @@ async fn enroll_certificate(wallet: State<'_, Wallet>, invitation: String, email
 }
 
 #[tauri::command]
-async fn submit_enrollment_code(wallet: State<'_, Wallet>, id: String, code: String) -> CmdResult<Value> {
-    agent(&wallet).await?.submit_enrollment_code(&id, &code).await.map(|e| e.public()).map_err(err)
+async fn submit_enrollment_code(wallet: State<'_, Wallet>, id: String, code: String, matches: bool) -> CmdResult<Value> {
+    agent(&wallet).await?.submit_enrollment_code(&id, &code, matches).await.map(|e| e.public()).map_err(err)
+}
+
+/// Go on with a CA that proved which site it is, and that this wallet has no certificate of yet.
+#[tauri::command]
+async fn approve_enrollment_ca(wallet: State<'_, Wallet>, id: String) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_enrollment_ca(&id).await.map(|e| e.public()).map_err(err)
+}
+
+/// Stop an enrollment before there is a certificate.
+#[tauri::command]
+async fn decline_enrollment(wallet: State<'_, Wallet>, id: String) -> CmdResult<Value> {
+    agent(&wallet).await?.decline_enrollment(&id, None).await.map(|e| e.public()).map_err(err)
 }
 
 /// Revoke an enrollment's certificate, with a fresh invitation of its CA.
@@ -549,6 +561,19 @@ async fn signoff_cards(wallet: State<'_, Wallet>, id: String) -> CmdResult<Vec<C
 #[tauri::command]
 async fn approve_signoff_with_card(wallet: State<'_, Wallet>, id: String, credential: String) -> CmdResult<Value> {
     agent(&wallet).await?.approve_signoff_with_card(&id, &credential).await.map(|s| s.public()).map_err(err)
+}
+
+/// What can answer a request for a permission (ZCAP), and what files would then say of the person.
+#[tauri::command]
+async fn grant_identities(wallet: State<'_, Wallet>, id: String) -> CmdResult<Vec<owt_holder::GrantIdentity>> {
+    agent(&wallet).await?.grant_identities(&id).map_err(err)
+}
+
+/// Give a permission (ZCAP), with a certificate or a card. `attribution` says whether files say who the person is; a
+/// card needs it.
+#[tauri::command]
+async fn approve_grant(wallet: State<'_, Wallet>, id: String, evidence: owt_holder::Evidence, attribution: Option<owt_holder::Attribution>) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_grant(&id, &evidence, attribution).await.map(|s| s.public()).map_err(err)
 }
 
 #[tauri::command]
@@ -650,6 +675,8 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             enrollments,
             enroll_certificate,
             submit_enrollment_code,
+            approve_enrollment_ca,
+            decline_enrollment,
             trust_frameworks,
             add_trust_framework,
             remove_trust_framework,
@@ -659,6 +686,9 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             approve_signoff,
             signoff_cards,
             approve_signoff_with_card,
+            grant_identities,
+            approve_grant,
+            links::open_grant_link,
             decline_signoff,
             grants,
             revoke_grant,
