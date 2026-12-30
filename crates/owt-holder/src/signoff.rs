@@ -27,7 +27,7 @@
 //!
 //! The wallet doesn't get the original file, so all it can say of an asset is what the requester shows ([`PREVIEW`]).
 
-use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use owt_didcomm::did::did_of;
 use owt_didcomm::message::{now_seconds, Attachment};
@@ -147,7 +147,7 @@ pub struct Signoff {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requester: Option<RequesterCheck>,
     pub expires_time: Option<u64>,
-    /// The thumbnail's media type and standard base64.
+    /// The thumbnail's media type, and its base64 as it came: see [`picture`].
     pub thumbnail: Option<(String, String)>,
     /// The consent credential to cosign (issuer proof applied), and the private agreement behind its digest.
     pub consent: Option<Value>,
@@ -234,7 +234,7 @@ impl Signoff {
             "request": self.request,
             "requester": self.requester,
             "expires_time": self.expires_time,
-            "thumbnail": self.thumbnail.as_ref().map(|(t, b)| format!("data:{t};base64,{b}")),
+            "thumbnail": self.thumbnail.as_ref().and_then(|(t, b)| picture(t, b)),
             "consent": self.consent,
             "agreement": self.agreement,
             "credentials": self.credentials,
@@ -1323,7 +1323,7 @@ fn check_request_shape(mode: &str, message: &Message) -> std::result::Result<(),
         if let Some(field) = asset.as_object().and_then(|a| a.keys().find(|k| !known(k))) {
             return Err(payload(format!("the asset has an unknown field `{field}`")));
         }
-        if !asset["format"].is_string() || !asset["sha256"].is_string() || asset["thumbnail"] != "#thumb" || message.attachment("thumb").is_none() {
+        if !asset["format"].is_string() || !asset["sha256"].is_string() || asset["thumbnail"] != "#thumb" || !has_picture(message) {
             return Err(payload("the asset needs its format, its SHA-256 and a thumbnail".into()));
         }
     }
@@ -1459,9 +1459,26 @@ pub(crate) fn attachment_bytes(text: &str) -> Option<Vec<u8>> {
     URL_SAFE_NO_PAD.decode(text.trim_end_matches('=').replace('+', "-").replace('/', "_")).ok()
 }
 
+/// An attached picture as a `data:` URL. Those take standard base64 only, and attachments come in base64url.
+fn picture(media_type: &str, base64: &str) -> Option<String> {
+    Some(format!("data:{media_type};base64,{}", STANDARD.encode(attachment_bytes(base64)?)))
+}
+
+fn has_picture(message: &Message) -> bool {
+    message.attachment("thumb").and_then(|a| attachment_bytes(a.data.get("base64")?.as_str()?)).is_some()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::attachment_bytes;
+    use super::{attachment_bytes, picture};
+
+    #[test]
+    fn a_picture_is_shown_from_either_base64() {
+        for text in ["_9j_4A", "/9j/4A=="] {
+            assert_eq!(picture("image/jpeg", text).as_deref(), Some("data:image/jpeg;base64,/9j/4A=="));
+        }
+        assert_eq!(picture("image/jpeg", "not base64!"), None);
+    }
 
     #[test]
     fn attachments_are_read_in_either_base64() {
