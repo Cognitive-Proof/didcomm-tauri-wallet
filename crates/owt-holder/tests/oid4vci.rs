@@ -93,6 +93,13 @@ impl Issuer {
             .route("/token", post(token))
             .route("/credential", post(|s: State<Issuer>, h: HeaderMap, b: Bytes| credential(s, "credential", h, b)))
             .route("/deferred", post(|s: State<Issuer>, h: HeaderMap, b: Bytes| credential(s, "deferred", h, b)))
+            // As Google's servers, in front of every site on Cloud Run: no POST without its length, also when it is empty
+            .route("/nonce", post(|h: HeaderMap| async move {
+                match h.get("content-length") {
+                    Some(length) if length == "0" => Json(json!({ "c_nonce": "fresh" })).into_response(),
+                    _ => (StatusCode::LENGTH_REQUIRED, "<b>411.</b> That’s an error.").into_response(),
+                }
+            }))
             .route("/notification", post(|State(i): State<Issuer>, Json(note): Json<Value>| async move {
                 i.lock().events.push(note["event"].as_str().unwrap().to_string());
                 StatusCode::NO_CONTENT
@@ -211,6 +218,20 @@ async fn copies_may_come_in_any_order_and_fewer_than_asked_for() {
     let copies: Vec<usize> = wallet.credentials().iter().map(|c| c.copies).collect();
     assert_eq!(copies, [3, 2, 1, 10]);
     assert_eq!(issuer.lock().events, ["credential_accepted"; 4]);
+}
+
+#[tokio::test]
+async fn an_empty_request_says_that_it_is_empty() {
+    let issuer = Issuer::start().await;
+    issuer.lock().metadata["nonce_endpoint"] = json!(format!("{}/nonce", issuer.url));
+    issuer.gives(|_| ());
+    let offer = issuer.offer(&wallet(), &["a"]).await;
+    assert_eq!((offer.state, offer.error), (OpenIdOfferState::Done, None));
+    // The proof has the nonce
+    let (_, _, request) = issuer.lock().asked[0].clone();
+    let proof = request["proofs"]["jwt"][0].as_str().unwrap().split('.').nth(1).unwrap().to_string();
+    let proof: Value = serde_json::from_slice(&b64url_decode(&proof).unwrap()).unwrap();
+    assert_eq!(proof["nonce"], "fresh");
 }
 
 /// Ed25519 has two names (RFC 9864): the wallet uses the one the issuer knows.
