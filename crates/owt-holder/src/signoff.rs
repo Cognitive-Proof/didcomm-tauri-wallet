@@ -84,6 +84,7 @@ pub mod problem {
     pub const INVALID_CHALLENGE: &str = "e.p.msg.cawg-signoff.invalid-challenge";
     pub const UNTRUSTED_CERT: &str = "e.p.msg.cawg-signoff.untrusted-cert";
     pub const EMAIL_MISMATCH: &str = "e.p.msg.cawg-signoff.email-mismatch";
+    pub const DID_MISMATCH: &str = "e.p.msg.cawg-signoff.did-mismatch";
     pub const CONSENT_TAMPERED: &str = "e.p.msg.cawg-signoff.consent-tampered";
     pub const DELEGATION_INVALID: &str = "e.p.msg.cawg-signoff.delegation-invalid";
     pub const OUT_OF_SCOPE: &str = "e.p.msg.cawg-signoff.out-of-scope";
@@ -224,6 +225,13 @@ impl Signoff {
         message.expires_time(self.expires_time.unwrap_or_else(|| now_seconds() + DAY))
     }
 
+    /// `accept`: the name in the certificate of the one who delegates, which says if it is a professional name.
+    pub fn principal_name(&self) -> Option<String> {
+        let subject = Certificate::from_base64(self.principal_x5c.first()?).ok()?.subject_attributes().ok()?;
+        let value = |kind: &str| subject.iter().find(|(k, _)| k == kind).map(|(_, value)| value.as_str());
+        Some(crate::offer::shown_name(value("commonName")?, value("pseudonym").is_some(), value("organizationName")))
+    }
+
     /// For the app.
     pub fn public(&self) -> Value {
         json!({
@@ -242,6 +250,7 @@ impl Signoff {
             "assurance": self.assurance,
             "consent_issuer": self.consent_issuer,
             "delegation": self.delegation,
+            "principal_name": self.principal_name(),
             "fresh_key": self.fresh_key.as_ref().map(vc::did_key_of),
             "state": self.state,
             "ends_early": self.ends_early,
@@ -302,7 +311,7 @@ impl Grant {
 
 fn problem_text(code: &str) -> &'static str {
     match code {
-        problem::EMAIL_MISMATCH => "the consent is for someone else",
+        problem::EMAIL_MISMATCH | problem::DID_MISMATCH => "the consent is for someone else",
         problem::OUT_OF_SCOPE => "outside the delegation",
         problem::REQUESTER_UNVERIFIED => "it may be pretending to be someone else",
         _ => "",
@@ -585,14 +594,14 @@ impl Agent {
     pub(crate) fn fits(&self, signoff: &Signoff, e: &Enrollment) -> std::result::Result<(), Refusal> {
         let c = e.certificate.as_ref().ok_or_else(|| Refusal(problem::UNTRUSTED_CERT, "that enrollment has no certificate".into()))?;
         if c.revoked.is_some() || c.not_after <= now_seconds() {
-            return Err(Refusal(problem::UNTRUSTED_CERT, format!("the certificate for {} is revoked or expired", c.email)));
+            return Err(Refusal(problem::UNTRUSTED_CERT, format!("the certificate for {} is revoked or expired", e.name())));
         }
         let accepted: Vec<&str> = signoff.body()["x509"]["accepted_roots"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if !accepted.contains(&c.root_sha256.as_str()) {
-            return Err(Refusal(problem::UNTRUSTED_CERT, format!("the requester doesn't accept the CA of your certificate for {} ({})", c.email, c.trusted_via)));
+            return Err(Refusal(problem::UNTRUSTED_CERT, format!("the requester doesn't accept the CA of your certificate for {} ({})", e.name(), c.trusted_via)));
         }
         if is_brief(signoff.mode.as_deref()) {
-            return key_fits(signoff, &e.key_did(), Some(&c.email));
+            return key_fits(signoff, &e.key_did(), Some(e));
         }
         wanted_key(signoff, &e.key_did())?;
         let delegation = signoff.delegation_request();
@@ -601,8 +610,8 @@ impl Agent {
         }
         if let (Some(consent), "direct") = (&signoff.consent, signoff.mode.as_deref().unwrap_or_default()) {
             let subject = consent["credentialSubject"]["id"].as_str().unwrap_or_default();
-            if !subject.strip_prefix("mailto:").is_some_and(|m| m.eq_ignore_ascii_case(&c.email)) {
-                return Err(Refusal(problem::EMAIL_MISMATCH, format!("the consent names {subject}, not your certificate's {}", c.email)));
+            if !e.is_principal(subject) {
+                return Err(Refusal(identifier_problem(subject), format!("the consent names {subject}, not your certificate's {}", e.principal())));
             }
         }
         Ok(())
@@ -671,9 +680,8 @@ impl Agent {
     async fn send_grant(&self, signoff: &Signoff, e: &Enrollment) -> std::result::Result<(), Refusal> {
         let thread = signoff.request_id.clone().unwrap_or_default();
         let d = signoff.delegation_request().ok_or_else(|| Refusal(problem::DELEGATION_INVALID, "no delegation".into()))?;
-        let email = e.certificate.as_ref().map(|c| c.email.clone()).unwrap_or_default();
         let challenge = signoff.body()["challenge"].as_str().unwrap_or_default().to_string();
-        let mut credential = d.credential(&format!("urn:uuid:{}", uuid::Uuid::new_v4()), &e.key_did(), &format!("mailto:{email}"), &thread, &challenge);
+        let mut credential = d.credential(&format!("urn:uuid:{}", uuid::Uuid::new_v4()), &e.key_did(), &e.principal(), &thread, &challenge);
         vc::add_proof(&mut credential, &e.key, &now_rfc3339()).map_err(|err| Refusal(problem::DELEGATION_INVALID, err.to_string()))?;
         let mut message = Message::new(GRANT, json!({ "challenge": challenge, "signer_key": e.key_did() })).thid(thread);
         message.attachments = Some(vec![
@@ -890,9 +898,14 @@ impl Agent {
         }
         let request = signoff.delegation_request().ok_or_else(|| invalid("an accept request needs `delegation`".into()))?;
         let principal = request.principal.as_deref().unwrap_or_default();
-        let named = |email: &str| principal.strip_prefix("mailto:").is_some_and(|p| p.eq_ignore_ascii_case(email));
-        if !matches!(leaf.emails().as_slice(), [email] if named(email)) {
-            return Err(Refusal(problem::EMAIL_MISMATCH, format!("the principal's certificate is not for {principal}")));
+        // One without an email address is named by its key, unless it names a DID itself
+        let named = match leaf.emails().as_slice() {
+            [email] => principal.strip_prefix("mailto:").is_some_and(|p| p.eq_ignore_ascii_case(email)),
+            [] => leaf.uris().iter().all(|uri| !uri.starts_with("did:") || uri == principal) && matches!((vc::ed25519_of_did_key(principal), leaf.public_key()), (Ok(a), Ok(b)) if a == b),
+            _ => false,
+        };
+        if !named {
+            return Err(Refusal(identifier_problem(principal), format!("the principal's certificate is not for {principal}")));
         }
         let offered = signoff.delegation.as_ref().ok_or_else(|| invalid("no delegation credential is attached".into()))?;
         let issuer = offered["issuer"].as_str().unwrap_or_default();
@@ -1221,8 +1234,13 @@ pub(crate) fn on_requesters_host(s: &Signoff, url: &str) -> bool {
     rest.is_some_and(|(at, path)| !path.is_empty() && Some(at) == host.as_deref())
 }
 
-/// Whether a key of ours can answer an `identify` or `cosign` request.
-fn key_fits(s: &Signoff, did: &str, email: Option<&str>) -> std::result::Result<(), Refusal> {
+/// The problem code when a certificate is not that of the person `id` names.
+fn identifier_problem(id: &str) -> &'static str {
+    if id.starts_with("mailto:") { problem::EMAIL_MISMATCH } else { problem::DID_MISMATCH }
+}
+
+/// Whether a key of ours can answer an `identify` or `cosign` request, with its certificate if it has one.
+fn key_fits(s: &Signoff, did: &str, certificate: Option<&Enrollment>) -> std::result::Result<(), Refusal> {
     wanted_key(s, did)?;
     for credential in &s.credentials {
         let issuer = credential["issuer"].as_str().unwrap_or_default();
@@ -1230,9 +1248,9 @@ fn key_fits(s: &Signoff, did: &str, email: Option<&str>) -> std::result::Result<
             return Err(Refusal(problem::UNTRUSTED_CERT, format!("the consent is asked for by {issuer}, which is {}this key", if issuer == did { "" } else { "not " })));
         }
         let subject = credential["credentialSubject"]["id"].as_str().unwrap_or_default();
-        let ours = match subject.strip_prefix("mailto:") {
-            Some(m) => email.is_some_and(|e| m.eq_ignore_ascii_case(e)),
-            None => on_requesters_host(s, subject) || subject == did,
+        let ours = match subject.starts_with("mailto:") {
+            true => certificate.is_some_and(|e| e.is_principal(subject)),
+            false => on_requesters_host(s, subject) || subject == did,
         };
         if !asked_by_signer(credential) && !ours {
             return Err(Refusal(problem::EMAIL_MISMATCH, format!("the consent names {subject}, not you")));

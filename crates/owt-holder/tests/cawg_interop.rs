@@ -1,8 +1,9 @@
 //! CAWG Certificate Enrollment against a running ca-example-cawg (github.com/Cognitive-Proof/ca-example-cawg):
 //! email code (with a wrong code first), web enrollment confirmed on the CA's site, renewal, revocation, and the
-//! refusals.
+//! refusals. If the CA has offers, certificates under those too: with the name on an ID, with a professional name, and
+//! declined.
 //!
-//! Start the CA (`cargo run` in its checkout, http://localhost:4011), then:
+//! Start the CA (`SIMULATED_PERSON=1 cargo run` in its checkout, http://localhost:4011), then:
 //!
 //!   OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-holder --test cawg_interop
 //!
@@ -200,4 +201,86 @@ async fn refusals() {
     assert!(agent.enroll_certificate(&public_invitation(&ca).await, "nobody", None).await.is_err());
     let didcomm = agent.create_invitation(None, None, false).await.unwrap();
     assert!(agent.enroll_certificate(&didcomm.url, "a@example.com", None).await.is_err());
+}
+
+/// The person's side of an offer on the CA's website, with its simulated checks. Every step needs the browser's cookie.
+struct Page {
+    ca: String,
+    id: String,
+    cookie: String,
+}
+
+impl Page {
+    /// None if the CA doesn't have the offer.
+    async fn open(ca: &str, offer: &str) -> Option<Self> {
+        let response = reqwest::Client::new().post(format!("{ca}/api/persons")).json(&json!({ "offer": format!("{ca}/offers/{offer}") })).send().await.unwrap();
+        if !response.status().is_success() {
+            eprintln!("skipping: the CA has no offer {offer} (SIMULATED_PERSON=1)");
+            return None;
+        }
+        let cookie = response.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+        let body: Value = response.json().await.unwrap();
+        Some(Self { ca: ca.into(), id: body["id"].as_str().unwrap().into(), cookie })
+    }
+
+    async fn step(&self, action: &str, body: Value) -> Value {
+        let url = format!("{}/api/enrollments/{}/{action}", self.ca, self.id);
+        let response = reqwest::Client::new().post(&url).header("cookie", &self.cookie).json(&body).send().await.unwrap();
+        assert!(response.status().is_success(), "{url}: {}", response.text().await.unwrap());
+        response.json().await.unwrap()
+    }
+
+    /// Up to the preview in the wallet.
+    async fn enroll(&self, agent: &Agent, offer: &str) -> Enrollment {
+        self.step("presence", json!({ "method": "agent", "values_confirmed": true, "matches": true })).await;
+        let offers = agent.ca_offers(&self.ca).await.unwrap().offers;
+        let offer = offers.iter().find(|o| o.reference.id.ends_with(offer)).unwrap();
+        let invitation = self.step("invitation", json!({})).await["url"].as_str().unwrap().to_string();
+        let e = agent.enroll_with_offer(&invitation, &offer.reference.id, &offer.reference.sha256).await.unwrap();
+        wait_for(agent, &e.id, EnrollmentState::ApproveCa).await;
+        agent.approve_enrollment_ca(&e.id).await.unwrap();
+        let e = wait_for(agent, &e.id, EnrollmentState::ConfirmOnSite).await;
+        self.step("confirm", json!({ "fingerprint": e.fingerprint() })).await;
+        wait_for(agent, &e.id, EnrollmentState::ApproveCertificate).await
+    }
+}
+
+#[tokio::test]
+async fn certificates_under_offers() {
+    let Some(ca) = ca() else { return };
+    let checks = [("verified-person", "Zoë Specimen"), ("professional-name", "Stella Sample (professional name)")].map(|(offer, name)| {
+        let ca = ca.clone();
+        tokio::spawn(async move {
+            let agent = wallet(&ca).await;
+            let Some(page) = Page::open(&ca, offer).await else { return };
+            page.step("document", json!({ "specimen": "passport" })).await;
+            if offer == "professional-name" {
+                page.step("name", json!({ "specimen": "stella", "method": "confirmation", "linked": true })).await;
+            }
+            let e = page.enroll(&agent, offer).await;
+            let preview = e.preview.as_ref().unwrap();
+            assert_eq!(e.name(), name);
+            assert!(preview.agreement.contains("By approving, you agree"));
+            agent.approve_certificate(&e.id, &preview.sha256).await.unwrap();
+            let e = wait_for(&agent, &e.id, EnrollmentState::Issued).await;
+            let certificate = e.certificate.unwrap();
+            assert!(certificate.email.is_empty() && certificate.assurance.is_some());
+            // The key revokes it, as any other
+            agent.revoke_certificate(&e.id, &public_invitation(&ca).await, "superseded").await.unwrap();
+        })
+    });
+    for check in checks {
+        check.await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_certificate_the_person_declines() {
+    let Some(ca) = ca() else { return };
+    let Some(page) = Page::open(&ca, "verified-person").await else { return };
+    let agent = wallet(&ca).await;
+    page.step("document", json!({ "specimen": "passport" })).await;
+    let e = page.enroll(&agent, "verified-person").await;
+    let e = agent.decline_enrollment(&e.id, Some("not my name")).await.unwrap();
+    assert_eq!((e.state, e.certificate.is_none()), (EnrollmentState::Failed, true));
 }

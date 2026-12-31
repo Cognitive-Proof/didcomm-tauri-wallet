@@ -173,19 +173,39 @@ Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509
 - The chain must lead to a CA trusted for signing certificates (Settings, or `owt trust <file> signing`), certify the
   wallet's key, carry digitalSignature and documentSigning, not be a CA, and name the email. Otherwise the wallet
   sends `chain-mismatch` and the CA revokes the certificate
+- Offers: a CA lists certificates for more than an email address, such as a verified person, a professional name or a
+  member of an organization (Certificate Enrollment Manifest 1.0, `crates/owt-holder/src/offer.rs`). The wallet finds
+  them from the CA's did:web document, and shows what will be public, what only the CA sees, what it says it keeps, its
+  rules and its agreement. An offer the wallet doesn't fully understand is listed as unsupported, and can't be chosen.
+  The CA does its checks on its own page, which may ask for a card over a separate invitation
+- Under an offer the CA sends a `preview`: every field of the certificate, and the agreement's text. Nothing is issued
+  without the person's yes to both, which the key signs (`approval`). A preview must fit the offer that was shown, and
+  the certificate must say exactly what was approved, or the wallet refuses it and the CA revokes it. Such a
+  certificate has no email: its key (`did:key`) names the person in a Sign-off. It can't be renewed, only requested again
 - Renewal (new key; `prior-proof` by the old key; the old certificate stays in force until it expires) and revocation (`revoke` signed by
   the certificate's key), each with a fresh invitation
 - Keys and certificates are kept in the encrypted wallet file. An exchange left open when the app quits fails, and
   starts again with a new invitation
 
-Test against a running CA (`cargo run` in its checkout):
+In the app, Certificates → "See what the CA offers" takes the CA's address or its invitation. With `owt`:
+
+```
+ca-offers <the CA's address>
+enroll-offer <invitation> <offer>
+approve-ca <enrollment>
+certificate-preview <enrollment>
+approve-certificate <enrollment> <code from the preview>     (or decline-enrollment <enrollment>)
+```
+
+Test against a running CA (`SIMULATED_PERSON=1 cargo run` in its checkout; without the setting it has no offers, and
+their tests are skipped). `tests/enrollment_offer.rs` needs no CA: it has a stand-in, which also misbehaves.
 
 ```bash
 OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-holder --test cawg_interop
 ```
 
 ```bash
-OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc signing_certificate
+OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc cawg_ca
 ```
 
 ## Signing content credentials: CAWG Sign-off
@@ -588,7 +608,8 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
 1. Open the app once, then allow it with System Settings → Privacy & Security → Open Anyway
 2. Create a wallet, and paste a mediator invitation into Settings → Mediator. Each invitation is for one wallet, and
    expires (after 72 hours, by default)
-3. To get a signing certificate, add the CA's root under Settings → Trusted certificates, trusted for signing certificates
+3. To get a signing certificate, add the CA's root under Settings → Trusted certificates, trusted for signing certificates. For one
+   that shows more than an email address, give the CA's address under Certificates → "See what the CA offers"
 
 ## Not yet
 
@@ -609,7 +630,8 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
   Schema filters beyond the common keywords; `limit_disclosure: required` (LDP credentials can't disclose
   selectively) and frames. One presentation per request, so credentials bound to different keys can't be shared
   together.
-- **CAWG enrollment**: the `agent` profile (a service's did:web key), the `presentation` proofing method, P-256 keys,
+- **CAWG enrollment**: the `agent` profile (a service's did:web key), the `presentation` proofing method (a card goes to the CA over
+  its own invitation instead), renewing a certificate from an offer, P-256 keys,
   delivery through our mediator when the socket drops, and exporting the certificate and key.
 - **TRQP**: the DIDComm and TSP bindings (not specified yet), registries named by a credential but not trusted,
   bearer-token authentication, and acting on a verdict beyond showing it.

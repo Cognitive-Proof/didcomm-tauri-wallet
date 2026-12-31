@@ -203,7 +203,11 @@ impl Agent {
             .filter_map(|e| {
                 let c = e.certificate.as_ref()?;
                 // The whole certificate goes in the file: these are its fields that say who the person is
-                let public = vec![("Name", c.subject.clone()), ("Email", c.email.clone()), ("Key", e.key_did())];
+                let named = match &e.preview {
+                    Some(preview) => preview.certificate.fields(),
+                    None => vec![("Name", c.subject.clone()), ("Email", c.email.clone())],
+                };
+                let public = named.into_iter().chain([("Key", e.key_did())]).collect();
                 Some(GrantIdentity { kind: "certificate", id: e.id.clone(), public, default: Some(Attribution::Public) })
             })
             .collect();

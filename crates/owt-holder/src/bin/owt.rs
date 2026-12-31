@@ -60,6 +60,17 @@ commands:
                                 X.509 credential issuers, or CAs of our signing certificates (CAWG)
   enroll <url> <email>          get a CAWG signing certificate for a new key from a CA's invitation; then confirm
                                 the fingerprint on the CA's site, or give the emailed code with `code`
+  ca-offers <url>               what the CA at this address (or of this invitation) offers: per certificate, what
+                                everyone will see, what only the CA sees, and what it keeps
+  enroll-offer <url> <offer-url>
+                                get a certificate under one of these offers, with a CA's invitation; confirm the
+                                fingerprint on the CA's site, and then look at `certificate-preview`
+  certificate-preview <enrollment>
+                                exactly what the certificate will say, and the agreement for it
+  approve-certificate <enrollment> <code>
+                                accept both and get the certificate; the code is at the end of the preview
+  decline-enrollment <enrollment> [reason]
+                                stop an enrollment before its certificate is issued
   approve-ca <enrollment>       go on with the CA that `certificates` shows, if it is the one you meant
   code <enrollment> <code> <fingerprint>
                                 the code the CA emailed, and the fingerprint in that email; the email must also name
@@ -156,6 +167,33 @@ fn find_id(kind: &str, ids: impl IntoIterator<Item = String>, prefix: &str) -> a
         [] => bail!("no {kind} starts with {prefix}"),
         _ => bail!("{prefix} matches {} {kind}s", matches.len()),
     }
+}
+
+/// Text from elsewhere, without what could change the terminal or how the rest reads.
+fn plain(text: &str) -> String {
+    let hidden = |c: char| (c.is_control() && c != '\n') || matches!(c, '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{206f}' | '\u{feff}');
+    text.chars().filter(|c| !hidden(*c)).collect()
+}
+
+/// An offer, as [`owt_holder::Offer::public`] has it.
+fn print_offer(offer: &serde_json::Value) {
+    let text = |value: &serde_json::Value| plain(value.as_str().unwrap_or_default());
+    println!("{}\n  {}, from {}{}", text(&offer["id"]), text(&offer["title"]), text(&offer["ca_host"]), if offer["open"] == true { "" } else { "  (not open now)" });
+    if offer["test"] == true {
+        println!("  This is a test. The certificate proves nothing about anyone.");
+    }
+    println!("  It says: {}", text(&offer["summary"]));
+    for (title, list) in [("Everyone sees, in every file you sign", "public"), ("Only the CA sees", "private"), ("Know that", "notes")] {
+        println!("  {title}:");
+        offer[list].as_array().into_iter().flatten().for_each(|line| println!("    - {}", text(line)));
+    }
+    println!("  What the CA says it keeps: {}\n    {}", text(&offer["kept"]["summary"]), text(&offer["kept"]["url"]));
+    println!("  At most {} days. Rules: {}", offer["max_days"], text(&offer["practice_statement"]));
+    println!("  Agreement: {}", text(&offer["agreement"]["url"]));
+    if let Some(page) = offer["page"].as_str() {
+        println!("  The CA checks your ID at {}", plain(page));
+    }
+    println!();
 }
 
 /// `query=credential-prefix` choices for a proof request.
@@ -398,6 +436,57 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
             let e = agent.enroll_certificate(url, email, None).await?;
             println!("enrollment {} for {}: key {}, fingerprint {}", &e.id[..8], e.email, e.key_did(), e.fingerprint());
         }
+        "ca-offers" => {
+            let [url] = rest.as_slice() else { bail!("ca-offers <url>") };
+            let found = agent.ca_offers(url).await?;
+            if found.offers.is_empty() {
+                println!("{} has no offers for this wallet", found.ca_host);
+            }
+            found.offers.iter().for_each(|offer| print_offer(&offer.public()));
+            for (id, why) in &found.unsupported {
+                println!("{}  not for this wallet: {}\n", plain(id), plain(why));
+            }
+        }
+        "enroll-offer" => {
+            let [url, offer] = rest.as_slice() else { bail!("enroll-offer <invitation-url> <offer-url>") };
+            let offer = agent.ca_offer(offer).await?;
+            print_offer(&offer.public());
+            let e = agent.enroll_with_offer(url, &offer.reference.id, &offer.reference.sha256).await?;
+            println!("enrollment {}: key {}, fingerprint {}", &e.id[..8], e.key_did(), e.fingerprint());
+        }
+        "certificate-preview" => {
+            let [id] = rest.as_slice() else { bail!("certificate-preview <enrollment>") };
+            let e = agent.enrollment(&find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?)?;
+            let Some(preview) = &e.preview else { bail!("the CA has not sent a preview") };
+            println!("{} will issue this certificate. Everything in it is public:\n", e.ca_host().unwrap_or_default());
+            for (name, value) in preview.certificate.fields() {
+                println!("  {name:<25} {}", plain(&value));
+            }
+            println!("  {:<25} {}", "Key", e.key_did());
+            println!("\nThe agreement (version {}):\n\n{}\n", plain(&preview.agreement_version), plain(&preview.agreement));
+            if e.offer().is_some_and(|o| o.is_test()) {
+                println!("This is a test. The certificate proves nothing about anyone.");
+            }
+            match preview.approved_at {
+                Some(at) => println!("You approved this at {}.", owt_vc::time::format_datetime(at as i64)),
+                None => println!("If the names are right and you accept the agreement: approve-certificate {} {}", &e.id[..8], &preview.sha256[..8]),
+            }
+        }
+        "approve-certificate" => {
+            let [id, code] = rest.as_slice() else { bail!("approve-certificate <enrollment> <code>") };
+            let id = find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?;
+            let shown = agent.enrollment(&id)?.preview.map(|p| p.sha256).filter(|sha256| code.len() >= 8 && sha256.starts_with(code));
+            let Some(shown) = shown else { bail!("that is not the code of the preview: see certificate-preview") };
+            agent.approve_certificate(&id, &shown).await?;
+            println!("approved");
+        }
+        "decline-enrollment" => {
+            let [id, reason @ ..] = rest.as_slice() else { bail!("decline-enrollment <enrollment> [reason]") };
+            let id = find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?;
+            let reason = reason.join(" ");
+            agent.decline_enrollment(&id, Some(reason.as_str()).filter(|r| !r.is_empty())).await?;
+            println!("declined");
+        }
         "code" => {
             let [id, code, shown @ ..] = rest.as_slice() else { bail!("code <enrollment> <code> <fingerprint>") };
             let id = find_id("enrollment", agent.enrollments().into_iter().map(|e| e.id), id)?;
@@ -427,7 +516,7 @@ async fn run(agent: &Agent, line: &str) -> anyhow::Result<bool> {
         "certificates" => {
             for e in agent.enrollments() {
                 let state = serde_json::to_value(e.state)?;
-                print!("{}  {}  {}  fingerprint {}", &e.id[..8], state.as_str().unwrap_or_default(), e.email, e.fingerprint());
+                print!("{}  {}  {}  fingerprint {}", &e.id[..8], state.as_str().unwrap_or_default(), plain(&e.name()), e.fingerprint());
                 if let Some(host) = e.ca_host() {
                     print!("  CA {host}");
                 }

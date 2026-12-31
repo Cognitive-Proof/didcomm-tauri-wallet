@@ -139,11 +139,14 @@
         <header class="page-head"><h2>Signing certificates</h2></header>
         <form id="enroll-form" class="panel">
           <p class="muted">Get an X.509 certificate for a signing key this wallet makes and keeps, to sign content credentials (CAWG identity assertions) with. The CA's root must be trusted for signing certificates (Settings).</p>
-          <label for="enroll-invitation">CA invitation</label>
+          <label for="enroll-invitation">CA invitation, or the CA's address to see what it offers</label>
           <textarea id="enroll-invitation" rows="2" placeholder="https://…/oob?_oob=…"></textarea>
-          <label for="enroll-email">Your email (for a web enrollment, the one you verified on the CA's site)</label>
-          <input id="enroll-email" type="email" autocomplete="email" placeholder="you@example.com">
-          <div class="actions"><button type="submit" class="primary">Get a certificate</button></div>
+          <div id="enroll-choice"></div>
+          <div id="enroll-email-field">
+            <label for="enroll-email">Your email (for a web enrollment, the one you verified on the CA's site)</label>
+            <input id="enroll-email" type="email" autocomplete="email" placeholder="you@example.com">
+          </div>
+          <div class="actions"><button id="enroll-offers" type="button">See what the CA offers</button><button type="submit" class="primary">Get a certificate</button></div>
         </form>
         <ul id="enrollment-list" class="cards"></ul>
         <p id="enrollments-empty" class="empty muted">No signing certificates yet.</p>

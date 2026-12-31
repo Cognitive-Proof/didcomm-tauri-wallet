@@ -55,7 +55,8 @@ pub enum Opened {
     Offer { offer: Value },
     Request { request: Value },
     SignedIn { offer: Value },
-    /// A CA's CAWG certificate enrollment invitation: the window asks for the email, then enrolls.
+    /// A CA's CAWG certificate enrollment invitation: the window asks for the email or an offer of the CA, then
+    /// enrolls.
     Enrollment { invitation: String, ca: Option<String> },
     /// A CAWG sign-off (or delegation) request: the wallet connected, and the request follows as an event.
     Signoff { signoff: Value },
@@ -89,9 +90,9 @@ async fn open(agent: &Agent, link: &str) -> CmdResult<Opened> {
     {
         let signoff = agent.accept_signoff_invitation(link).await.map_err(err)?;
         Ok(Opened::Signoff { signoff: signoff.public() })
-    } else if OutOfBandInvitation::parse(link).ok().is_some_and(|i| matches!(i.goal_code.as_deref(), Some(GOAL_CODE_ISSUE | GOAL_CODE_REQUEST_PROOF))) {
+    } else if let Some(invitation) = OutOfBandInvitation::parse(link).ok().filter(|i| matches!(i.goal_code.as_deref(), Some(GOAL_CODE_ISSUE | GOAL_CODE_REQUEST_PROOF))) {
         // Connecting uses the invitation up, and the service's answer would have nowhere to go
-        if agent.mediation().is_none() && agent.endpoint().is_none() {
+        if agent.mediation().is_none() && agent.endpoint().is_none() && !invitation.is_websocket_only() {
             return Err("services can't reach this wallet yet: connect it to a mediator first (Settings)".into());
         }
         let connection = agent.accept_invitation(link).await.map_err(err)?;
@@ -135,6 +136,21 @@ pub async fn open_grant_link<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wa
     let grants = agent(&wallet).await?.grants();
     let link = grants.into_iter().find(|g| g.id == id).and_then(|g| g.link_url).ok_or("this permission has no page to open")?;
     open_in_browser(&app, &link)
+}
+
+/// Open a page of a CA's offer: `page` (where it checks the person), `agreement`, `records` or `practices`. The offer is
+/// read again, so that only a link of its own is opened.
+#[tauri::command]
+pub async fn open_offer_page<R: Runtime>(app: AppHandle<R>, wallet: State<'_, Wallet>, id: String, page: String) -> CmdResult<()> {
+    let offer = agent(&wallet).await?.ca_offer(&id).await.map_err(err)?.public();
+    let link = match page.as_str() {
+        "page" => &offer["page"],
+        "agreement" => &offer["agreement"]["url"],
+        "records" => &offer["kept"]["url"],
+        "practices" => &offer["practice_statement"],
+        _ => &Value::Null,
+    };
+    open_in_browser(&app, link.as_str().ok_or("the offer has no such page")?)
 }
 
 /// Open a web page in the user's default browser.
