@@ -12,8 +12,8 @@
 
 use std::collections::BTreeMap;
 
-use owt_didcomm::did::did_of;
 use owt_didcomm::did::key::{did_key, did_key_url};
+use owt_didcomm::did::{did_of, DidDoc};
 use owt_didcomm::message::now_seconds;
 use owt_didcomm::{Attachment, Ed25519KeyPair, Message};
 use owt_vc::jsonld::{context_urls, StaticLoader};
@@ -29,7 +29,7 @@ use crate::error::Result;
 use crate::protocols::*;
 use crate::store::{
     CredentialExchange, CredentialExchangeState, CredentialFormat, CredentialRecord, HolderKey, ProofExchange,
-    ProofExchangeState, ProofFormat, Store, StoredCredential,
+    ProofExchangeState, ProofFormat, Store, StoredCredential, WithIssuer,
 };
 
 /// The largest context document fetched.
@@ -158,6 +158,15 @@ impl Agent {
             store.save()?;
         }
         Ok(())
+    }
+
+    /// The document of a JSON-LD credential's issuer, fetched if it is a did:web. The wallet resolves the others by itself.
+    pub(crate) async fn issuer_document(&self, issuer: &str) -> Result<Option<DidDoc>> {
+        if !issuer.starts_with("did:web:") {
+            return Ok(None);
+        }
+        let document = self.web().did_web(issuer).await.map_err(|e| problem(format!("the DID document of the issuer {issuer} could not be fetched: {e}")))?;
+        Ok(Some(document))
     }
 
     // --- Issue Credential 2.0 -------------------------------------------------------------------------------------
@@ -302,8 +311,9 @@ impl Agent {
             let vc = attachment_json(attachment)?;
             check_against_request(&vc, &exchange.offer)?;
             self.ensure_contexts(&vc).await?;
+            let issuer = self.issuer_document(w3c::issuer_id(&vc).unwrap_or_default()).await?;
             let store = self.store();
-            owt_vc::w3c::verify_credential(&vc, &*store, &ld_loader(&store), now_seconds()).map_err(|e| problem(e.to_string()))
+            w3c::verify_credential(&vc, &WithIssuer(issuer.as_ref(), &store), &ld_loader(&store), now_seconds()).map_err(|e| problem(e.to_string()))
         }
         .await;
         let vc = match checked {

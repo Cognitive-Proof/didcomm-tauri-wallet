@@ -596,7 +596,7 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
 - **Reusable invitations** don't move to a new mediator: their DID is in the invitation, so it stays registered at
   the mediator it names (kept as a retired mediator, still picked up from).
 - **More credential formats**: the wallet takes no credentials with a Data Integrity cryptosuite other than
-  `ecdsa-sd-2023` (`owt-vc` itself also signs and verifies `eddsa-rdfc-2022` and `ecdsa-rdfc-2019`); BBS+ selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc proximity exchange. Issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
+  `ecdsa-sd-2023` (`owt-vc` itself also signs and verifies `eddsa-rdfc-2022` and `ecdsa-rdfc-2019`); BBS+ selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc proximity exchange. SD-JWT VC issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
   CWT list signed with a DID (Credo signs CWT lists only with X.509), separate trusted certificates for status
   lists, and status lists for X.509 issuers of JSON-LD credentials.
 - **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
@@ -629,8 +629,8 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
   credentials (see above). DIDComm doesn't use their curves. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
-- **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of `ecdsa-sd-2023` credentials and trust
-  registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
+- **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of W3C JSON-LD credentials
+  (`ecdsa-sd-2023` ones included) and trust registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - An iOS build of the app, and what the Android one lacks (see [Android](#android)).
 
