@@ -22,7 +22,7 @@ use crate::credentials::problem;
 use crate::error::Result;
 use crate::ld::ld_loader;
 use crate::oid4vci::checked_url;
-use crate::store::{CredentialRecord, StoredCredential};
+use crate::store::{CredentialRecord, StoredCredential, WithIssuer};
 
 /// How long a list is kept when its issuer doesn't say.
 const DEFAULT_TTL: u64 = 300;
@@ -194,9 +194,11 @@ impl Agent {
                 let body = self.status_list_body(uri, "application/vc+ld+json, application/vc+json, application/ld+json, application/json").await?;
                 let document: Value = serde_json::from_slice(&body).map_err(|_| problem(format!("the status list at {uri} is not JSON")))?;
                 self.ensure_contexts(&document).await?;
+                // The list must be by the credential's issuer
+                let issuer = self.issuer_document(&vc.issuer).await?;
                 let list = {
                     let store = self.store();
-                    owt_vc::w3c::verify_credential(&document, &*store, &ld_loader(&store), now).map_err(|e| problem(format!("the status list at {uri}: {e}")))?
+                    owt_vc::w3c::verify_credential(&document, &WithIssuer(issuer.as_ref(), &store), &ld_loader(&store), now).map_err(|e| problem(format!("the status list at {uri}: {e}")))?
                 };
                 let fresh_until = now + status::bitstring_ttl(&list).unwrap_or(DEFAULT_TTL);
                 self.keep_status_list(uri, body, fresh_until);

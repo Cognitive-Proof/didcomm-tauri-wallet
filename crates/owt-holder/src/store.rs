@@ -495,3 +495,15 @@ impl DidResolver for Store {
         owt_didcomm::did::resolve_local(&self.long_form(did))
     }
 }
+
+/// Resolves the issuer whose document was just fetched, if it had to be, and the DIDs the wallet resolves by itself.
+pub(crate) struct WithIssuer<'a>(pub Option<&'a DidDoc>, pub &'a Store);
+
+impl DidResolver for WithIssuer<'_> {
+    fn resolve(&self, did: &str) -> owt_didcomm::Result<DidDoc> {
+        match self.0 {
+            Some(issuer) if did_of(did) == issuer.id => Ok(issuer.clone()),
+            _ => self.1.resolve(did),
+        }
+    }
+}

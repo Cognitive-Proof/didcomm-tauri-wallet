@@ -13,7 +13,6 @@ use std::collections::BTreeMap;
 
 use owt_didcomm::did::did_of;
 use owt_didcomm::did::key::did_key_url;
-use owt_didcomm::did::{DidDoc, DidResolver};
 use owt_didcomm::message::now_seconds;
 use owt_didcomm::{Attachment, Ed25519KeyPair, Message};
 use owt_vc::sdvc::{self, QueryItem, VerifiedSdCredential};
@@ -27,7 +26,7 @@ use crate::ld::ld_loader;
 use crate::protocols::*;
 use crate::store::{
     CredentialExchange, CredentialExchangeState, CredentialFormat, CredentialRecord, HolderKey, ProofExchange, ProofExchangeState,
-    ProofFormat, Store, StoredCredential,
+    ProofFormat, Store, StoredCredential, WithIssuer,
 };
 use crate::web::{authority, did_web_host};
 
@@ -66,15 +65,6 @@ fn query_of(request: &Value) -> Result<Vec<QueryItem>> {
 /// The name of an item of a query, in previews and in what the user chose. In the query's order when sorted.
 fn item_name(index: usize) -> String {
     format!("{index:02}")
-}
-
-/// Resolves one issuer, whose document was just fetched, and the DIDs the wallet resolves by itself.
-struct WithIssuer<'a>(&'a DidDoc, &'a Store);
-
-impl DidResolver for WithIssuer<'_> {
-    fn resolve(&self, did: &str) -> owt_didcomm::Result<DidDoc> {
-        if did_of(did) == self.0.id { Ok(self.0.clone()) } else { self.1.resolve(did) }
-    }
 }
 
 /// The credential that answers each item of a query: the one chosen, or the newest that can be used.
@@ -345,7 +335,7 @@ impl Agent {
         let issuer = self.web().did_web(&vc.issuer).await?;
         let list = {
             let store = self.store();
-            owt_vc::w3c::verify_credential(&document, &WithIssuer(&issuer, &store), &ld_loader(&store), now).map_err(|e| problem(format!("the status list at {url}: {e}")))?
+            owt_vc::w3c::verify_credential(&document, &WithIssuer(Some(&issuer), &store), &ld_loader(&store), now).map_err(|e| problem(format!("the status list at {url}: {e}")))?
         };
         // Reading the last entry it must have says whether it is long enough
         if let StatusReference::Bitstring { list: at, purpose, .. } = reference {

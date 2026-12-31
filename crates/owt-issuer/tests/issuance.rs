@@ -17,7 +17,7 @@ use owt_didcomm::message::now_seconds;
 use owt_didcomm::{jwe, Attachment, Ed25519KeyPair, Message, P256KeyPair, SigningKey};
 use owt_holder::oid4vci::LoopbackRedirect;
 use owt_holder::oid4vp::TrustUse;
-use owt_holder::{AgentEvent, AttestedBy, KeyChip, OpenIdOfferState, StandInChip, Unlock};
+use owt_holder::{AgentEvent, AttestedBy, CredentialExchangeState, KeyChip, OpenIdOfferState, StandInChip, Unlock};
 use owt_issuer::lists::SignedList;
 use owt_issuer::{
     Attester, Client, CredentialKind, Disclosable, Format, Holder, Issuer, IssuerConfig, KeyManager, ListConfig, ListPublisher, LocalKeys, OpenIdConfig, OpenIdOffer,
@@ -72,6 +72,16 @@ struct World {
     url: String,
     hosts: Hosts,
     http: reqwest::Client,
+    /// What is served as the document of [`SCHOOL`]: at first, one with the key "ed".
+    school: Arc<Mutex<Option<Value>>>,
+}
+
+const SCHOOL: &str = "did:web:status.example:school";
+
+fn school_document(key: &SigningKey) -> Value {
+    let kid = format!("{SCHOOL}#key");
+    let method = json!({ "id": kid, "type": "JsonWebKey2020", "controller": SCHOOL, "publicKeyJwk": key.public().to_jwk() });
+    json!({ "@context": "https://www.w3.org/ns/did/v1", "id": SCHOOL, "verificationMethod": [method], "assertionMethod": [kid] })
 }
 
 fn vocabulary() -> Vec<Value> {
@@ -92,6 +102,7 @@ impl World {
 
         let (ed, p256) = (SigningKey::from(Ed25519KeyPair::generate()), SigningKey::from(P256KeyPair::generate()));
         let (ed_url, p256_url) = (did_key_url(&ed.public()), did_key_url(&p256.public()));
+        let school = Arc::new(Mutex::new(Some(school_document(&ed))));
         let (ed_did, p256_did) = (did_key(&ed.public()), did_key(&p256.public()));
         let local = LocalKeys::new().with("ed", ed).with("p256", p256).with("certified", P256KeyPair::from_pem(&file("signer.key")).unwrap());
         let keys = Keys { keys: Arc::new(local), down: Default::default() };
@@ -122,10 +133,15 @@ impl World {
         config.openid = Some(openid);
         change(&mut config);
         let issuer = Issuer::new(&agent, config).await.unwrap();
-        let app = axum::Router::new().nest("/lists", issuer.lists_router()).merge(issuer.openid_router().unwrap());
+        let served = school.clone();
+        let document = move || async move { served.lock().unwrap().clone().map(axum::Json).ok_or(axum::http::StatusCode::NOT_FOUND) };
+        let app = axum::Router::new()
+            .nest("/lists", issuer.lists_router())
+            .merge(issuer.openid_router().unwrap())
+            .route("/school/did.json", axum::routing::get(document));
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let http = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build().unwrap();
-        Self { agent, issuer, ed: ed_did, p256: p256_did, keys, url, hosts, http }
+        Self { agent, issuer, ed: ed_did, p256: p256_did, keys, url, hosts, http, school }
     }
 
     async fn state(&self, session: &str) -> SessionState {
@@ -314,6 +330,52 @@ async fn our_wallet_takes_credentials_over_didcomm() {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(wallet.agent.accept_credential_offer(&offer).await.is_err());
     assert!(world.issuer.withdraw(&session.id, "again").await.is_err());
+}
+
+/// A JSON-LD credential by a did:web: the wallet fetches the issuer's document, for the credential and for its status list.
+#[tokio::test]
+async fn our_wallet_takes_a_json_ld_credential_by_a_did_web() {
+    let world = World::with(|config| {
+        let format = Format::JsonLd { contexts: vec![json!(w3c::CREDENTIALS_V1_CONTEXT), vocabulary().remove(1)], types: vec!["Card".into()], proof_type: "Ed25519Signature2018".into() };
+        config.kinds.push(CredentialKind::new("card", format, Signer::did(format!("{SCHOOL}#key"), "ed")).status(StatusPolicy::Suspendable));
+    })
+    .await;
+    let mut wallet = Wallet::new(&world).await;
+    let (_, connection) = wallet.connect(&world).await;
+    let card = || Order::new("card", json!({ "credentialSubject": { "name": "Ann" } }));
+
+    let session = world.issuer.offer_by_didcomm(&connection, card(), None).await.unwrap();
+    let offer = wallet.offered().await;
+    wallet.agent.accept_credential_offer(&offer).await.unwrap();
+    let credential = wallet.received().await;
+    assert_eq!(wallet.agent.credential_document(&credential).unwrap()["issuer"], SCHOOL);
+    world.becomes(&session.id, SessionState::Accepted).await;
+    let issuances = world.issuer.session(&session.id).await.unwrap().issuances;
+    change_status(&world, &wallet, &credential, &issuances[0], true).await;
+
+    // The issuer has just looked at its own document, and signs on: with a key that isn't there any more, and without a document
+    let other = school_document(&Ed25519KeyPair::generate().into());
+    for (document, why) in [(Some(other), "signature"), (None, "could not be fetched")] {
+        *world.school.lock().unwrap() = document;
+        world.issuer.offer_by_didcomm(&connection, card(), None).await.unwrap();
+        let offer = wallet.offered().await;
+        wallet.agent.accept_credential_offer(&offer).await.unwrap();
+        let refused = async {
+            loop {
+                match wallet.events.recv().await.unwrap() {
+                    AgentEvent::Error { error } => return error,
+                    AgentEvent::CredentialReceived { .. } => panic!("taken, though: {why}"),
+                    _ => {}
+                }
+            }
+        };
+        let error = tokio::time::timeout(TIMEOUT, refused).await.expect("neither taken nor refused");
+        assert!(error.contains(why), "{error}");
+        let exchange = wallet.agent.credential_exchanges().into_iter().find(|e| e.id == offer).unwrap();
+        assert_eq!(exchange.state, CredentialExchangeState::Abandoned);
+        assert!(exchange.error.unwrap().contains(why));
+        assert_eq!(wallet.agent.credentials().len(), 1);
+    }
 }
 
 #[tokio::test]
