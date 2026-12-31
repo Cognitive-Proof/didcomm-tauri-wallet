@@ -452,7 +452,10 @@ fn signing_certificate_from_a_cawg_ca() {
     let known = std::env::var("OWT_HOSTS").map(|hosts| hosts + ",").unwrap_or_default();
     std::env::set_var("OWT_HOSTS", format!("{known}{}={ca}", ca.split_once("://").unwrap().1));
     let http = reqwest::blocking::Client::new();
-    let invitation = || http.post(format!("{ca}/api/invitations")).send().unwrap().json::<Value>().unwrap()["url"].as_str().unwrap().to_string();
+    // The subscriber agreement that the person accepts on the CA's site
+    let info: Value = http.get(format!("{ca}/api/ca")).send().unwrap().json().unwrap();
+    let agreement = json!({ "agreement": info["agreement"]["sha256"] });
+    let invitation = || http.post(format!("{ca}/api/invitations")).json(&agreement).send().unwrap().json::<Value>().unwrap()["url"].as_str().unwrap().to_string();
     let dir = std::env::temp_dir().join(format!("owt-app-cawg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -532,6 +535,70 @@ fn signing_certificate_from_a_cawg_ca() {
 
     let revoked = ok(&w, "revoke_certificate", json!({ "id": id, "invitation": invitation(), "reason": null }));
     assert_eq!(revoked["certificate"]["revoked"], "keyCompromise");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A certificate under an offer of a running ca-example-cawg (OWT_CAWG_CA, with SIMULATED_PERSON=1), as the window gets
+/// one: what the CA offers, the preview, and nothing without a yes to what was shown.
+#[test]
+fn certificate_under_an_offer_of_a_cawg_ca() {
+    let Ok(ca) = std::env::var("OWT_CAWG_CA") else {
+        eprintln!("SKIPPED: set OWT_CAWG_CA to a running ca-example-cawg");
+        return;
+    };
+    let ca = ca.trim_end_matches('/').to_string();
+    let known = std::env::var("OWT_HOSTS").map(|hosts| hosts + ",").unwrap_or_default();
+    std::env::set_var("OWT_HOSTS", format!("{known}{}={ca}", ca.split_once("://").unwrap().1));
+    std::env::set_var("OWT_NO_BROWSER", "1");
+    let http = reqwest::blocking::Client::new();
+    let dir = std::env::temp_dir().join(format!("owt-app-offer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (_app, w) = app(&dir.join("wallet.owt"));
+    ok(&w, "open_wallet", json!({ "passphrase": PASSPHRASE }));
+    ok(&w, "trust_certificate", json!({ "certificate": http.get(format!("{ca}/ca.pem")).send().unwrap().text().unwrap(), "path": null, "uses": ["signing"] }));
+
+    let found = ok(&w, "ca_offers", json!({ "url": ca }));
+    let Some(offer) = found["offers"].as_array().unwrap().iter().find(|o| o["title"].as_str().unwrap().starts_with("Verified person")) else {
+        eprintln!("SKIPPED: the CA has no offers (SIMULATED_PERSON=1)");
+        return;
+    };
+    assert_eq!(offer["test"], true);
+    ok(&w, "open_offer_page", json!({ "id": offer["id"], "page": "page" }));
+    assert!(invoke(&w, "open_offer_page", json!({ "id": offer["id"], "page": "elsewhere" })).is_err());
+
+    // The person on the CA's page
+    let started = http.post(format!("{ca}/api/persons")).json(&json!({ "offer": offer["id"] })).send().unwrap();
+    let cookie = started.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap().to_string();
+    let person = started.json::<Value>().unwrap()["id"].as_str().unwrap().to_string();
+    let step = |action: &str, body: Value| {
+        let response = http.post(format!("{ca}/api/enrollments/{person}/{action}")).header("cookie", &cookie).json(&body).send().unwrap();
+        assert!(response.status().is_success(), "{action}: {}", response.text().unwrap());
+        response.json::<Value>().unwrap()
+    };
+    step("document", json!({ "specimen": "passport" }));
+    step("presence", json!({ "method": "agent", "values_confirmed": true, "matches": true }));
+    let invitation = step("invitation", json!({}))["url"].clone();
+
+    let enroll = |sha256: &Value| invoke(&w, "enroll_with_offer", json!({ "invitation": invitation, "offer": offer["id"], "sha256": sha256 }));
+    assert!(enroll(&json!("another version")).is_err());
+    let id = enroll(&offer["sha256"]).unwrap()["id"].clone();
+    let reach = |state: &str| {
+        poll(state, || {
+            let e = ok(&w, "enrollments", json!({}))[0].clone();
+            assert_ne!(e["state"], "failed", "{e}");
+            (e["state"] == state).then_some(e)
+        })
+    };
+    reach("approve-ca");
+    ok(&w, "approve_enrollment_ca", json!({ "id": id }));
+    step("confirm", json!({ "fingerprint": reach("confirm-on-site")["fingerprint"] }));
+    let shown = reach("approve-certificate");
+    assert_eq!(shown["preview"]["fields"][0], json!({ "name": "Name", "value": "Zoë Specimen" }));
+    assert!(invoke(&w, "approve_certificate", json!({ "id": id, "preview": "something else" })).is_err());
+    ok(&w, "approve_certificate", json!({ "id": id, "preview": shown["preview"]["sha256"] }));
+    let issued = reach("issued");
+    assert_eq!((&issued["name"], &issued["certificate"]["email"]), (&json!("Zoë Specimen"), &json!("")));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

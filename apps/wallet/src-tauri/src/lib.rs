@@ -486,6 +486,25 @@ async fn enroll_certificate(wallet: State<'_, Wallet>, invitation: String, email
     agent(&wallet).await?.enroll_certificate(&invitation, &email, renews.as_deref()).await.map(|e| e.public()).map_err(err)
 }
 
+/// What the CA at `url` offers (its invitation, or any address of its site): per offer, what will be public, what only the
+/// CA sees, and what it keeps.
+#[tauri::command]
+async fn ca_offers(wallet: State<'_, Wallet>, url: String) -> CmdResult<Value> {
+    agent(&wallet).await?.ca_offers(&url).await.map(|o| o.public()).map_err(err)
+}
+
+/// Ask a CA (its invitation) for a certificate under one of its offers, in the version (`sha256`) that was shown.
+#[tauri::command]
+async fn enroll_with_offer(wallet: State<'_, Wallet>, invitation: String, offer: String, sha256: String) -> CmdResult<Value> {
+    agent(&wallet).await?.enroll_with_offer(&invitation, &offer, &sha256).await.map(|e| e.public()).map_err(err)
+}
+
+/// Approve the certificate and the agreement that were shown: `preview` is the digest of the preview.
+#[tauri::command]
+async fn approve_certificate(wallet: State<'_, Wallet>, id: String, preview: String) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_certificate(&id, &preview).await.map(|e| e.public()).map_err(err)
+}
+
 #[tauri::command]
 async fn submit_enrollment_code(wallet: State<'_, Wallet>, id: String, code: String, matches: bool) -> CmdResult<Value> {
     agent(&wallet).await?.submit_enrollment_code(&id, &code, matches).await.map(|e| e.public()).map_err(err)
@@ -674,6 +693,9 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             untrust_certificate,
             enrollments,
             enroll_certificate,
+            ca_offers,
+            enroll_with_offer,
+            approve_certificate,
             submit_enrollment_code,
             approve_enrollment_ca,
             decline_enrollment,
@@ -689,6 +711,7 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             grant_identities,
             approve_grant,
             links::open_grant_link,
+            links::open_offer_page,
             decline_signoff,
             grants,
             revoke_grant,

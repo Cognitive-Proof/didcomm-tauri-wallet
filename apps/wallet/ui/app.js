@@ -1030,18 +1030,105 @@ const isCredentialInvitation = (text) => ['issue-vc', 'request-proof'].includes(
 function startEnrollment(invitation, ca) {
   showTab('certificates')
   $('enroll-invitation').value = invitation
-  notify(`Certificate enrollment${ca ? ` with ${ca}` : ''}: enter your email`)
-  $('enroll-email').focus()
+  notify(`Certificate enrollment${ca ? ` with ${ca}` : ''}: choose what the certificate shows`)
+  return findOffers()
 }
+
+// What the CA of the form offers, and which of its offers the person chose (null: a certificate for an email address)
+const enrolling = { url: '', found: null, chosen: null }
+
+function forgetOffers() {
+  Object.assign(enrolling, { url: '', found: null, chosen: null })
+  drawOffers()
+}
+
+async function findOffers() {
+  const url = $('enroll-invitation').value.trim()
+  forgetOffers()
+  if (!url) return
+  let found
+  try {
+    found = await invoke('ca_offers', { url })
+  } catch (err) {
+    found = { offers: [], unsupported: [], error: String(err) }
+  }
+  if ($('enroll-invitation').value.trim() !== url) return
+  Object.assign(enrolling, { url, found })
+  drawOffers()
+}
+
+function drawOffers() {
+  const { found, chosen } = enrolling
+  $('enroll-email-field').hidden = chosen !== null
+  if (!found) return $('enroll-choice').replaceChildren()
+  const choice = (offer, text) => {
+    const input = el('input', { attrs: { type: 'radio', name: 'enroll-offer' } })
+    input.checked = offer === chosen
+    input.addEventListener('change', () => {
+      enrolling.chosen = offer
+      drawOffers()
+    })
+    return el('label', { cls: 'choice' }, input, el('span', { text }))
+  }
+  if (!found.offers.length) {
+    return $('enroll-choice').replaceChildren(el('div', { cls: 'muted small', text: found.error ? `Couldn't read what the CA offers: ${found.error}` : `${found.ca_host} offers nothing else than a certificate for your email address.` }))
+  }
+  $('enroll-choice').replaceChildren(el('div', {},
+    el('div', { cls: 'muted small', text: `What the certificate from ${found.ca_host} shows:` }),
+    choice(null, 'Your email address'),
+    ...found.offers.map((o) => choice(o, `${o.title}${o.open ? '' : ' (not open now)'}`)),
+    found.unsupported.length ? el('div', { cls: 'muted small', text: `This wallet can't take ${found.unsupported.length === 1 ? 'another offer' : `${found.unsupported.length} other offers`} of this CA.` }) : null,
+    chosen && offerPanel(chosen),
+  ))
+}
+
+// What an offer means for the person: the wallet's own reading, but for what is marked as the CA's words
+function offerPanel(o) {
+  const list = (title, lines) => [el('h4', { text: title }), el('ul', {}, ...lines.map((text) => el('li', { text })))]
+  const page = (label, page) => button(label, () => invoke('open_offer_page', { id: o.id, page }))
+  return el('div', { cls: 'offer' },
+    o.test ? el('div', { cls: 'warn', text: 'A test: the certificate proves nothing about anyone.' }) : null,
+    el('div', { text: `The CA says: “${o.summary}”` }),
+    ...list('Public: in every file you sign, for anyone to read', o.public),
+    ...list('Private: only the CA sees', o.private),
+    el('h4', { text: 'Kept: what the CA says it keeps' }), el('div', { text: `“${o.kept.summary}”` }),
+    ...list('Know that', o.notes),
+    el('div', { cls: 'muted small', text: `The certificate lasts at most ${o.max_days} days. You see exactly what it says, and approve it, before you get it.` }),
+    o.page ? el('div', { text: 'The CA checks your ID on its page first. That page then gives you an invitation.' }) : el('div', { text: 'The CA checks you first, in its own way. It then gives you an invitation.' }),
+    el('div', { cls: 'actions' },
+      page('What it keeps', 'records'), page('Its rules', 'practices'), page('Agreement', 'agreement'),
+      o.page ? page('Go to the CA\'s page', 'page') : null),
+  )
+}
+
+$('enroll-offers').addEventListener('click', async () => {
+  if (!$('enroll-invitation').value.trim()) return notify('Give the CA invitation, or the CA\'s address', true)
+  await findOffers()
+})
+$('enroll-invitation').addEventListener('input', () => {
+  // Another invitation of the same CA keeps the choice
+  const host = (text) => {
+    try {
+      return new URL(text).host
+    } catch {
+      return null
+    }
+  }
+  if (enrolling.found && host($('enroll-invitation').value.trim()) !== host(enrolling.url)) forgetOffers()
+})
 
 $('enroll-form').addEventListener('submit', async (e) => {
   e.preventDefault()
   const invitation = $('enroll-invitation').value.trim()
   const email = $('enroll-email').value.trim()
-  if (!invitation || !email) return notify('Give the CA invitation and your email', true)
+  const offer = enrolling.chosen
+  if (offer && !isEnrollmentInvitation(invitation)) return notify('Paste the invitation that the CA gives you after its checks', true)
+  if (!invitation || !(offer || email)) return notify('Give the CA invitation and your email', true)
   try {
-    await invoke('enroll_certificate', { invitation, email, renews: null })
+    if (offer) await invoke('enroll_with_offer', { invitation, offer: offer.id, sha256: offer.sha256 })
+    else await invoke('enroll_certificate', { invitation, email, renews: null })
     $('enroll-invitation').value = ''
+    forgetOffers()
     await refreshEnrollments()
   } catch (err) {
     notify(String(err), true)
@@ -1053,6 +1140,7 @@ const enrollmentState = {
   'approve-ca': 'Is this your CA?',
   'code-needed': 'Enter the emailed code',
   'confirm-on-site': 'Confirm on the CA\'s site',
+  'approve-certificate': 'Check your certificate',
   issued: 'Issued',
   failed: 'Failed',
 }
@@ -1074,11 +1162,37 @@ function invitationAction(label, onInvitation, cls) {
   return [toggle, form]
 }
 
+const certificateFields = (e) => [...e.preview.fields.map((f) => [f.name, f.value]), ['Key', e.key]]
+
+// The certificate that the CA is ready to issue, with its agreement: nothing is approved without a yes to both
+function certificateApproval(e) {
+  const agreed = el('input', { attrs: { type: 'checkbox' } })
+  const approve = button('Approve and get the certificate', async () => {
+    await invoke('approve_certificate', { id: e.id, preview: e.preview.sha256 })
+    await refreshEnrollments()
+  }, 'primary')
+  approve.disabled = true
+  agreed.addEventListener('change', () => (approve.disabled = !agreed.checked))
+  return [
+    e.offer?.test ? el('div', { cls: 'warn', text: 'A test: the certificate proves nothing about anyone.' }) : null,
+    el('div', { text: `${e.ca_host} will issue exactly this certificate. Everything in it is public, in every file you sign with it:` }),
+    dl(certificateFields(e)),
+    el('div', { text: `The agreement (version ${e.preview.agreement.version}):` }),
+    el('pre', { cls: 'agreement', text: e.preview.agreement.text, attrs: { tabindex: '0' } }),
+    el('label', { cls: 'check' }, agreed, el('span', { text: 'What the certificate says is right, and I accept the agreement' })),
+    el('div', { cls: 'muted small', text: `Answer by ${when(e.preview.expires)}, and keep the wallet open until then.` }),
+    el('div', { cls: 'actions' }, approve, button('Decline', async () => {
+      await invoke('decline_enrollment', { id: e.id })
+      await refreshEnrollments()
+    })),
+  ]
+}
+
 function enrollmentCard(e) {
   const c = e.certificate
   const parts = [
     el('span', { cls: 'kind', text: e.renews ? 'Renewal' : 'Signing certificate' }),
-    el('div', { cls: 'row' }, el('span', { cls: 'title', text: e.email }), el('span', { cls: 'state', text: c?.revoked ? `Revoked (${c.revoked})` : enrollmentState[e.state] ?? e.state })),
+    el('div', { cls: 'row' }, el('span', { cls: 'title', text: e.name }), el('span', { cls: 'state', text: c?.revoked ? `Revoked (${c.revoked})` : enrollmentState[e.state] ?? e.state })),
     el('div', { cls: 'muted small', text: `${e.ca_host ? `${e.ca_host} (verified) · ` : ''}started ${when(e.created_at)}` }),
     el('div', { cls: 'muted small mono', text: e.key }),
   ]
@@ -1105,6 +1219,7 @@ function enrollmentCard(e) {
       el('div', { cls: 'muted small', text: 'Keep the wallet open: the certificate arrives when you confirm.' }),
     )
   }
+  if (e.state === 'approve-certificate') parts.push(...certificateApproval(e))
   if (e.state === 'code-needed') {
     const input = el('input', { attrs: { autocomplete: 'one-time-code', autocapitalize: 'characters', placeholder: '123456' } })
     const matches = el('input', { attrs: { type: 'checkbox' } })
@@ -1136,20 +1251,31 @@ function enrollmentCard(e) {
       ),
     )
     const actions = [button('Chain', async () => showDetail(`Certificate ${c.serial}`, c.chain_pem))]
+    if (e.preview) {
+      actions.unshift(
+        button('What it says', async () => showDetail(e.name, certificateFields(e).map(([k, v]) => `${k}: ${v}`).join('\n'))),
+        button('Agreement', async () => showDetail(`Agreement, version ${e.preview.agreement.version}`, e.preview.agreement.text)),
+      )
+    }
     const extra = []
     if (!c.revoked) {
-      const [renew, renewForm] = invitationAction('Renew', (invitation) => invoke('enroll_certificate', { invitation, email: e.email, renews: e.id }))
+      // One from an offer can't be renewed: the CA checks again, under the offer
+      if (!e.offer) {
+        const [renew, renewForm] = invitationAction('Renew', (invitation) => invoke('enroll_certificate', { invitation, email: e.email, renews: e.id }))
+        actions.push(renew)
+        extra.push(renewForm)
+      }
       const [revoke, revokeForm] = invitationAction('Revoke', async (invitation) => {
         if (!confirm(`Revoke the certificate ${c.serial}? It can't be undone, and permissions you gave with it stop working.`)) return
         await invoke('revoke_certificate', { id: e.id, invitation, reason: 'keyCompromise' })
         notify('Certificate revoked')
       }, 'danger')
-      actions.push(renew, revoke)
-      extra.push(renewForm, revokeForm)
+      actions.push(revoke)
+      extra.push(revokeForm)
     }
     parts.push(el('div', { cls: 'actions' }, ...actions), ...extra)
   }
-  return el('li', { cls: 'card' }, ...parts)
+  return el('li', { cls: e.state === 'approve-certificate' ? 'card wide' : 'card' }, ...parts)
 }
 
 async function refreshEnrollments() {
@@ -1283,6 +1409,7 @@ function signoffCard(s) {
     ['Signs as', permission ? d.allowed_action.map(roleName).join(', ') : null],
     [permission ? 'Agent\'s ID' : 'Agent', d && s.mode === 'delegate' ? d.agent : null],
     ['Principal', d?.principal],
+    ['Their name', s.principal_name],
     ['Scope', scopeText(d?.scope)],
     ['Valid', d?.valid_until ? (permission ? `until ${until(d.valid_until)}` : `${d.valid_from} to ${d.valid_until}`) : null],
     [permission ? 'Answer by' : 'Expires', s.expires_time ? when(s.expires_time) : null],
@@ -1324,7 +1451,7 @@ function signoffCard(s) {
   const brief = s.mode === 'identify' || s.mode === 'cosign'
   if (s.state === 'request-received') {
     if (brief && !s.blocker) parts.push(el('div', { cls: 'muted small', text: s.mode === 'cosign' && consents[0]?.proof ? 'Your certificate goes in the file, for anyone to read: your name, and your email if it has one.' : 'Your certificate is sent to the requester.' }))
-    if (s.mode === 'accept' && !s.blocker) parts.push(el('div', { cls: 'muted small', text: `If you accept, you can sign files for ${(d?.principal ?? '').replace(/^mailto:/, '')} within this scope. You are still asked each time. Your certificate goes to the requester.` }))
+    if (s.mode === 'accept' && !s.blocker) parts.push(el('div', { cls: 'muted small', text: `If you accept, you can sign files for ${s.principal_name ?? (d?.principal ?? '').replace(/^mailto:/, '')} within this scope. You are still asked each time. Your certificate goes to the requester.` }))
     if (s.blocker) parts.push(el('div', { cls: 'warn', text: s.blocker }))
     if (s.ends_early) parts.push(el('div', { cls: 'warn', text: `Your certificate ends on ${when(s.ends_early)}, before this permission does. The permission stops working then.` }))
     if (permission && s.identities?.length) parts.push(...permissionChoice(s))
@@ -1713,7 +1840,7 @@ listen('agent-event', ({ payload: event }) => {
     }
     case 'enrollment-updated': {
       const e = event.enrollment
-      if (e.state === 'issued' && !e.certificate?.revoked) notify(`Signing certificate issued for ${e.email}`)
+      if (e.state === 'issued' && !e.certificate?.revoked) notify(`Signing certificate issued for ${e.name}`)
       if (e.state === 'approve-ca') {
         notify(`${e.ca_host} wants to issue your certificate`)
         showTab('certificates')
@@ -1721,6 +1848,10 @@ listen('agent-event', ({ payload: event }) => {
       if (e.state === 'code-needed') notify(`Enter the code the CA emailed to ${e.sent_to ?? e.email}`)
       if (e.state === 'confirm-on-site') {
         notify(`Confirm fingerprint ${e.fingerprint} on the CA's site`)
+        showTab('certificates')
+      }
+      if (e.state === 'approve-certificate') {
+        notify('Check your certificate before the CA issues it')
         showTab('certificates')
       }
       if (e.state === 'failed') notify(`Certificate enrollment: ${e.error}`, true)

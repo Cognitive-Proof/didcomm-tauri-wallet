@@ -181,6 +181,15 @@ impl Web {
         self.fetch(self.hosts.locate(url)?, accept, max_bytes).await
     }
 
+    /// As [`Self::get`], for a URL on a host that the user named: on this machine it may be plain http.
+    pub async fn get_users(&self, url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let mut parsed = Url::parse(url).map_err(|_| problem(format!("{url} is not a URL")))?;
+        if parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1")) {
+            let _ = parsed.set_scheme("https");
+        }
+        self.fetch(self.hosts.locate_users(parsed)?, accept, max_bytes).await
+    }
+
     async fn fetch(&self, url: Url, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
         // Plain http only comes out of `Hosts` for this machine
         let client = if url.scheme() == "http" { &self.local } else { &self.public };
