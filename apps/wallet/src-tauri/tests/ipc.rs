@@ -452,7 +452,10 @@ fn signing_certificate_from_a_cawg_ca() {
     let known = std::env::var("OWT_HOSTS").map(|hosts| hosts + ",").unwrap_or_default();
     std::env::set_var("OWT_HOSTS", format!("{known}{}={ca}", ca.split_once("://").unwrap().1));
     let http = reqwest::blocking::Client::new();
-    let invitation = || http.post(format!("{ca}/api/invitations")).send().unwrap().json::<Value>().unwrap()["url"].as_str().unwrap().to_string();
+    // The subscriber agreement that the person accepts on the CA's site
+    let info: Value = http.get(format!("{ca}/api/ca")).send().unwrap().json().unwrap();
+    let agreement = json!({ "agreement": info["agreement"]["sha256"] });
+    let invitation = || http.post(format!("{ca}/api/invitations")).json(&agreement).send().unwrap().json::<Value>().unwrap()["url"].as_str().unwrap().to_string();
     let dir = std::env::temp_dir().join(format!("owt-app-cawg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();

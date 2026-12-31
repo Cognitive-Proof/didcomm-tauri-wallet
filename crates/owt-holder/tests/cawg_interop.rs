@@ -43,8 +43,14 @@ async fn post(url: String, body: Value) -> Value {
     response.json().await.unwrap()
 }
 
+/// The subscriber agreement that the person accepts on the CA's site, by its digest.
+async fn agreement(ca: &str) -> Value {
+    let info: Value = reqwest::get(format!("{ca}/api/ca")).await.unwrap().json().await.unwrap();
+    info["agreement"]["sha256"].clone()
+}
+
 async fn public_invitation(ca: &str) -> String {
-    post(format!("{ca}/api/invitations"), json!({})).await["url"].as_str().unwrap().to_string()
+    post(format!("{ca}/api/invitations"), json!({ "agreement": agreement(ca).await })).await["url"].as_str().unwrap().to_string()
 }
 
 /// The newest code the CA "emailed" to `email`, other than `not`.
@@ -143,7 +149,7 @@ async fn web_enrollment_confirmed_on_the_site() {
     let email = email();
 
     // The person's side on the CA's website
-    let id = post(format!("{ca}/api/enrollments"), json!({ "email": email })).await["id"].as_str().unwrap().to_string();
+    let id = post(format!("{ca}/api/enrollments"), json!({ "email": email, "agreement": agreement(&ca).await })).await["id"].as_str().unwrap().to_string();
     let code = code_for(&ca, &email, None).await;
     post(format!("{ca}/api/enrollments/{id}/code"), json!({ "code": code })).await;
     let invitation = post(format!("{ca}/api/enrollments/{id}/invitation"), json!({})).await["url"].as_str().unwrap().to_string();
@@ -183,7 +189,7 @@ async fn refusals() {
     // A web-enrollment invitation is bound to the email verified on the site
     let agent = wallet(&ca).await;
     let verified = self::email();
-    let id = post(format!("{ca}/api/enrollments"), json!({ "email": verified })).await["id"].as_str().unwrap().to_string();
+    let id = post(format!("{ca}/api/enrollments"), json!({ "email": verified, "agreement": agreement(&ca).await })).await["id"].as_str().unwrap().to_string();
     post(format!("{ca}/api/enrollments/{id}/code"), json!({ "code": code_for(&ca, &verified, None).await })).await;
     let invitation = post(format!("{ca}/api/enrollments/{id}/invitation"), json!({})).await["url"].as_str().unwrap().to_string();
     let e = agent.enroll_certificate(&invitation, &self::email(), None).await.unwrap();
