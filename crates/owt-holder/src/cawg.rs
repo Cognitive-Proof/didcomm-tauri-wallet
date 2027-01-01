@@ -603,11 +603,17 @@ impl Agent {
         self.fail_enrollment(&enrollment.id, &format!("{shown}: {why}"));
     }
 
+    /// One that is over stays as it ended: what was still being checked when it ended can't open it again.
     fn update_enrollment(&self, id: &str, change: impl FnOnce(&mut Enrollment)) -> Option<Enrollment> {
         let updated = {
             let mut store = self.store();
             let e = store.data.enrollments.iter_mut().find(|e| e.id == id)?;
+            let before = e.clone();
             change(e);
+            if !before.state.is_open() && e.state != before.state {
+                *e = before;
+                return None;
+            }
             e.updated_at = now_seconds();
             let updated = e.clone();
             if let Err(error) = store.save() {
