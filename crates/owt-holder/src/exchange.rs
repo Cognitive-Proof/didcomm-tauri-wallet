@@ -217,7 +217,8 @@ impl Agent {
     pub(crate) fn check_addresses(&self, connection_id: &str, message: &Message) -> std::result::Result<(), Fault> {
         let connection = self.connection(connection_id).map_err(|e| Fault::Unexpected(e.to_string()))?;
         let from_them = message.from.as_deref().is_some_and(|from| same_did(from, &connection.their_did));
-        let to_us = matches!(message.to.as_deref(), Some([to]) if same_did(to, &connection.our_did));
+        // Credo names a did:peer:4 in both of its forms, once it has seen the short one
+        let to_us = message.to.as_ref().is_some_and(|to| !to.is_empty() && to.iter().all(|to| same_did(to, &connection.our_did)));
         if from_them && to_us { Ok(()) } else { unexpected("the message is for another connection") }
     }
 

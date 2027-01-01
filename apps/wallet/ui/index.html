@@ -5,6 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>Open Wallet</title>
   <link rel="stylesheet" href="style.css">
+  <script src="marked.js" defer></script>
+  <script src="markdown.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -45,6 +47,7 @@
       <button class="tab" data-tab="connections">Connections</button>
       <button class="tab" data-tab="inbox">Requests <span id="inbox-count" class="badge" hidden></span></button>
       <button class="tab" data-tab="credentials">Credentials</button>
+      <button class="tab" data-tab="agents">Agents</button>
       <button class="tab" data-tab="certificates">Certificates <span id="signoff-count" class="badge" hidden></span></button>
       <button class="tab" data-tab="settings">Settings</button>
       <div id="reach" class="reach muted small"></div>
@@ -135,6 +138,13 @@
       </section>
 
       <!-- Signing certificates (CAWG Certificate Enrollment) -->
+      <section id="tab-agents" class="tab-page" hidden>
+        <header class="page-head"><h2>Agents</h2></header>
+        <p class="muted small">An agent visits sites and prepares things for you. It can't agree to anything or show your credentials: the site asks you here, in Requests.</p>
+        <ul id="agent-list" class="cards"></ul>
+        <p id="agents-empty" class="empty muted">No agent acts for you. Paste an agent's invitation in Requests to connect one.</p>
+      </section>
+
       <section id="tab-certificates" class="tab-page" hidden>
         <header class="page-head"><h2>Signing certificates</h2></header>
         <form id="enroll-form" class="panel">

@@ -92,6 +92,9 @@ const BUNDLED_FILES: &[(&str, &str)] = bundled!(
     "w3c_ccg_github_io_vc_status_rl_2020_contexts_vc_revocation_list_2020_v1_jsonld.json",
     "w3id_org_security_data_integrity_v2.json",
     "identity_foundation_linked_vp_contexts_v1.json",
+    // Not published yet: bundled until they are
+    "utopia_world_dev_contexts_holderstatement_v1.json",
+    "utopia_world_dev_contexts_signedinvitation_v1.json",
 );
 
 const BUNDLED_INDEX: &str = include_str!("../../contexts/index.json");
