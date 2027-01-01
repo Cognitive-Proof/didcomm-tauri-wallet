@@ -10,7 +10,7 @@ use base64::Engine;
 use owt_didcomm::encoding::b64url_encode;
 use owt_didcomm::PublicKey;
 use sha2::{Digest, Sha256};
-use x509_cert::der::asn1::ObjectIdentifier;
+use x509_cert::der::asn1::{Ia5StringRef, ObjectIdentifier, PrintableStringRef, Utf8StringRef};
 use x509_cert::der::{Decode, DecodePem, Encode};
 use x509_cert::crl::CertificateList;
 use x509_cert::ext::pkix::name::{DistributionPointName, GeneralName};
@@ -32,6 +32,16 @@ const CRL_DISTRIBUTION_POINTS: ObjectIdentifier = ObjectIdentifier::new_unwrap("
 /// A CRL older than this says nothing, whatever its next update.
 const MAX_CRL_AGE: u64 = 24 * 60 * 60;
 const EXTENDED_KEY_USAGE: ObjectIdentifier = ObjectIdentifier::new_unwrap("2.5.29.37");
+/// The subject attributes that have a name here, as CAWG's enrollment protocol calls them.
+const SUBJECT_ATTRIBUTES: [(&str, &str); 7] = [
+    ("2.5.4.3", "commonName"),
+    ("2.5.4.42", "givenName"),
+    ("2.5.4.4", "surname"),
+    ("2.5.4.65", "pseudonym"),
+    ("2.5.4.10", "organizationName"),
+    ("2.5.4.97", "organizationIdentifier"),
+    ("2.5.4.12", "title"),
+];
 /// id-kp-oauthStatusSigning: a certificate delegated to sign status lists (draft-ietf-oauth-status-list).
 pub const OAUTH_STATUS_SIGNING: &str = "1.3.6.1.5.5.7.3.45";
 
@@ -136,6 +146,35 @@ impl Certificate {
 
     pub fn subject(&self) -> String {
         self.cert.tbs_certificate.subject.to_string()
+    }
+
+    /// The subject's attributes in order, as `(type, value)`. A type that has no name here is its OID.
+    pub fn subject_attributes(&self) -> Result<Vec<(String, String)>> {
+        let attributes = self.cert.tbs_certificate.subject.0.iter().flat_map(|part| part.0.iter());
+        attributes
+            .map(|a| {
+                let oid = a.oid.to_string();
+                let kind = SUBJECT_ATTRIBUTES.iter().find(|(known, _)| *known == oid).map_or(oid.as_str(), |(_, name)| name).to_string();
+                let text = |v: &x509_cert::attr::AttributeValue| {
+                    let utf8 = v.decode_as::<Utf8StringRef>().ok().map(|s| s.as_str().to_string());
+                    let printable = || v.decode_as::<PrintableStringRef>().ok().map(|s| s.as_str().to_string());
+                    utf8.or_else(printable).or_else(|| v.decode_as::<Ia5StringRef>().ok().map(|s| s.as_str().to_string()))
+                };
+                let value = text(&a.value).ok_or_else(|| malformed(format!("certificate: the subject's {kind} is not text")))?;
+                Ok((kind, value))
+            })
+            .collect()
+    }
+
+    /// Whether its Subject Alternative Name has its subject, and nothing else.
+    pub fn alternative_name_is_subject(&self) -> bool {
+        let names = self.extension(SUBJECT_ALT_NAME).and_then(|der| SubjectAltName::from_der(der).ok()).map(|san| san.0).unwrap_or_default();
+        matches!(names.as_slice(), [GeneralName::DirectoryName(name)] if *name == self.cert.tbs_certificate.subject)
+    }
+
+    /// The OIDs of its extensions, in order.
+    pub fn extensions(&self) -> Vec<String> {
+        self.cert.tbs_certificate.extensions.iter().flatten().map(|e| e.extn_id.to_string()).collect()
     }
 
     pub fn issuer(&self) -> String {
@@ -527,6 +566,8 @@ mod tests {
         assert!(root.is_ca() && !leaf.is_ca());
         assert_eq!(leaf.dns_names(), vec!["verifier.example"]);
         assert_eq!(leaf.common_name().as_deref(), Some("Test Verifier"));
+        assert_eq!(leaf.subject_attributes().unwrap(), [("commonName", "Test Verifier"), ("2.5.4.6", "NL")].map(|(kind, value)| (kind.to_string(), value.to_string())));
+        assert!(!leaf.alternative_name_is_subject() && leaf.extensions().contains(&"2.5.29.17".to_string()));
         assert!(matches!(leaf.public_key().unwrap(), PublicKey::P256(_)));
         assert_eq!(Certificate::from_base64(&leaf.to_base64()).unwrap(), leaf);
         assert_eq!(parse_pem_chain(&format!("{LEAF}\n{ROOT}")).unwrap(), vec![leaf.clone(), root.clone()]);

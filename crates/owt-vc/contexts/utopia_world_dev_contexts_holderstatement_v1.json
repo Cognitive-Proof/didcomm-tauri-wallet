@@ -1,0 +1,7 @@
+{
+  "@context": {
+    "@protected": true,
+    "AcceptancePresentation": "https://utopia-world.dev/vocab/AcceptancePresentation",
+    "WithdrawalPresentation": "https://utopia-world.dev/vocab/WithdrawalPresentation"
+  }
+}

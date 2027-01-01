@@ -105,6 +105,8 @@ async fn page(path: Option<Path<String>>) -> Response {
     let (file, kind) = match path.as_ref().map_or("", |p| p.0.as_str()) {
         "" => ("index.html", "text/html"),
         "app.js" => ("app.js", "text/javascript"),
+        "marked.js" => ("marked.js", "text/javascript"),
+        "markdown.js" => ("markdown.js", "text/javascript"),
         "style.css" => ("style.css", "text/css"),
         "tauri.js" => return ([(header::CONTENT_TYPE, "text/javascript")], SHIM).into_response(),
         _ => return StatusCode::NOT_FOUND.into_response(),

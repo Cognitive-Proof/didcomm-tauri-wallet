@@ -78,6 +78,15 @@ impl VerifiedSdCredential {
         claims
     }
 
+    /// The credential's own id, if it has one.
+    pub fn id(&self) -> Option<&str> {
+        self.base_credential.get("id").and_then(Value::as_str)
+    }
+
+    fn claim_pointers(&self) -> Vec<String> {
+        self.claims().keys().map(|k| format!("/credentialSubject/{}", k.replace('~', "~0").replace('/', "~1"))).collect()
+    }
+
     /// The most specific `type`.
     pub fn name(&self) -> &str {
         self.types.iter().rev().find(|t| *t != "VerifiableCredential").map_or("VerifiableCredential", String::as_str)
@@ -92,7 +101,33 @@ pub struct QueryItem {
     /// JSON pointers into the credential, each below `/credentialSubject/`.
     pub reveal: Vec<String>,
     pub reason: String,
+    /// Asks the holder to agree to the terms in the credential `id`, not to show it: the answer is an
+    /// `AcceptancePresentation` of all of it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub accept: bool,
+    /// The credential's own `id`: that one and no other.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
+
+impl QueryItem {
+    /// The claims to show of `credential`: to agree to terms is to sign all of them.
+    pub fn pointers(&self, credential: &VerifiedSdCredential) -> Vec<String> {
+        if self.accept { credential.claim_pointers() } else { self.reveal.clone() }
+    }
+}
+
+/// What a holder states about the one credential in a presentation, beyond holding it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Statement {
+    /// Agrees to the terms in it.
+    Accept,
+    /// Takes that agreement back.
+    Withdraw,
+}
+
+/// The context of [`Statement`]s.
+pub const HOLDER_STATEMENT_CONTEXT: &str = "https://utopia-world.dev/contexts/HolderStatement/v1.jsonld";
 
 /// Reads a presentation request's `query`: it must name types, say why, and point only into the credential's subject.
 pub fn parse_query(query: &Value) -> Result<Vec<QueryItem>> {
@@ -103,6 +138,13 @@ pub fn parse_query(query: &Value) -> Result<Vec<QueryItem>> {
     for item in &items {
         if item.type_id.is_empty() || item.reason.trim().is_empty() {
             return Err(malformed("the request must name a credential type and say why"));
+        }
+        if item.id.as_deref() == Some("") {
+            return Err(malformed("the request names a credential without an id"));
+        }
+        // Otherwise an agreement could hide among credentials that are only shown
+        if item.accept && (item.id.is_none() || !item.reveal.is_empty() || items.len() > 1) {
+            return Err(malformed("to agree to terms is a request of its own, for one whole credential"));
         }
         for pointer in &item.reveal {
             let below = pointer.strip_prefix("/credentialSubject/").is_some_and(|rest| rest.split('/').all(|p| !p.is_empty()));
@@ -322,8 +364,7 @@ pub fn verify_base(credential: &Value, issuer_doc: &DidDoc, loader: &dyn Documen
         valid_from: text(credential, "validFrom")?.to_string(),
         valid_until: text(credential, "validUntil")?.to_string(),
     };
-    let claims: Vec<String> = verified.claims().keys().map(|k| format!("/credentialSubject/{}", k.replace('~', "~0").replace('/', "~1"))).collect();
-    derive(&verified, &claims, loader)?;
+    derive(&verified, &verified.claim_pointers(), loader)?;
     derive(&verified, &[], loader)?;
     Ok(verified)
 }
@@ -420,6 +461,22 @@ pub fn sign_presentation(credentials: Vec<Value>, kid: &str, key: &Ed25519KeyPai
     if !credentials.is_empty() {
         presentation["verifiableCredential"] = Value::Array(credentials);
     }
+    ldp::sign_eddsa_rdfc_2022(&presentation, kid, challenge, domain, &format_datetime(now as i64), key, loader)
+}
+
+/// A presentation of all of `credential` in which its holder agrees to the terms in it, or takes that back.
+#[allow(clippy::too_many_arguments)]
+pub fn sign_statement(statement: Statement, credential: &VerifiedSdCredential, kid: &str, key: &Ed25519KeyPair, challenge: &str, domain: &str, now: u64, loader: &dyn DocumentLoader) -> Result<Value> {
+    let name = match statement {
+        Statement::Accept => "AcceptancePresentation",
+        Statement::Withdraw => "WithdrawalPresentation",
+    };
+    let presentation = json!({
+        "@context": [CREDENTIALS_V2_CONTEXT, HOLDER_STATEMENT_CONTEXT],
+        "type": ["VerifiablePresentation", name],
+        "holder": did_of(kid),
+        "verifiableCredential": [derive(credential, &credential.claim_pointers(), loader)?],
+    });
     ldp::sign_eddsa_rdfc_2022(&presentation, kid, challenge, domain, &format_datetime(now as i64), key, loader)
 }
 

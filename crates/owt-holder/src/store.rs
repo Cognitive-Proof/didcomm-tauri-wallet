@@ -279,6 +279,15 @@ pub struct WalletData {
     /// Messages of CAWG exchanges that came, with our answers (see [`crate::exchange::Receipt`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub receipts: Vec<crate::exchange::Receipt>,
+    /// Agents the person lets act for them, and those that ask to (see [`crate::agents`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub agents: Vec<crate::agents::AgentLink>,
+    /// Sites those agents ask to deal with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub site_questions: Vec<crate::agents::SiteQuestion>,
+    /// Requests of sites that those agents passed on lately.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub approvals: Vec<crate::agents::Approval>,
     /// Backups, if set up (see [`crate::backup`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSettings>,
@@ -493,5 +502,17 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
 impl DidResolver for Store {
     fn resolve(&self, did: &str) -> owt_didcomm::Result<DidDoc> {
         owt_didcomm::did::resolve_local(&self.long_form(did))
+    }
+}
+
+/// Resolves the issuer whose document was just fetched, if it had to be, and the DIDs the wallet resolves by itself.
+pub(crate) struct WithIssuer<'a>(pub Option<&'a DidDoc>, pub &'a Store);
+
+impl DidResolver for WithIssuer<'_> {
+    fn resolve(&self, did: &str) -> owt_didcomm::Result<DidDoc> {
+        match self.0 {
+            Some(issuer) if did_of(did) == issuer.id => Ok(issuer.clone()),
+            _ => self.1.resolve(did),
+        }
     }
 }

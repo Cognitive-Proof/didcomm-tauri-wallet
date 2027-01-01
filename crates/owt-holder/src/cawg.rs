@@ -18,6 +18,17 @@
 //! wallet → ack         (after checking the chain) or a chain-mismatch problem report
 //! ```
 //!
+//! Under an offer of the CA ([`crate::offer`]), the request names the offer instead of an email address, and the person
+//! approves the exact certificate before it is issued:
+//!
+//! ```text
+//! wallet → request     (offer; the identifier is the key's did:key)
+//! …                    (as above, up to `status`)
+//! CA     → preview     (every value of the certificate, and the agreement; ca-proof)
+//! wallet → approval    (nonce, digest of the preview; proof by the key) or decline
+//! CA     → issue       (refused if it is not that certificate)
+//! ```
+//!
 //! Nothing is answered before the CA has shown which did:web it is, and the person has agreed to that CA (or did when
 //! it issued an earlier certificate). See [`crate::exchange`] for the proofs, and what every message needs.
 //!
@@ -37,6 +48,7 @@ use sha2::{Digest, Sha256};
 use crate::agent::{Agent, AgentEvent, OutOfBandInvitation};
 use crate::error::{AgentError, Result};
 use crate::exchange::{attach_proofs, check_lifetime, check_shape, Fault, DAY, PROOF};
+use crate::offer::{Offer, OfferRef, Preview};
 use crate::oid4vp::TrustUse;
 use crate::store::Connection;
 use crate::transport::is_websocket;
@@ -46,6 +58,8 @@ pub const REQUEST: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/reques
 pub const CHALLENGE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/challenge";
 pub const RESPONSE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/response";
 pub const STATUS: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/status";
+pub const PREVIEW: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/preview";
+pub const APPROVAL: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/approval";
 pub const ISSUE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/issue";
 pub const ACK: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/ack";
 pub const REVOKE: &str = "https://cawg.io/protocols/cawg-cert-enroll/1.0/revoke";
@@ -55,7 +69,7 @@ pub const GOAL_CODE: &str = "cawg.cert-enroll";
 /// id-kp-documentSigning.
 pub const DOCUMENT_SIGNING: &str = "1.3.6.1.5.5.7.3.36";
 
-/// The CA's, on its challenge.
+/// The CA's, on its challenge and its preview.
 const CA_PROOF: &str = "ca-proof";
 /// A renewal's second proof, by the old certificate's key.
 const PRIOR_PROOF: &str = "prior-proof";
@@ -66,6 +80,8 @@ const KEY_BINDING: &str = "e.p.msg.cawg-cert-enroll.key-binding";
 const EXPIRED: &str = "e.p.msg.cawg-cert-enroll.expired";
 const UNEXPECTED: &str = "e.p.msg.cawg-cert-enroll.unexpected-message";
 const CHAIN_MISMATCH: &str = "e.p.msg.cawg-cert-enroll.chain-mismatch";
+const OFFER_CHANGED: &str = "e.p.msg.cawg-cert-enroll.offer-changed";
+const PREVIEW_MISMATCH: &str = "e.p.msg.cawg-cert-enroll.preview-mismatch";
 
 /// Where an enrollment is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,13 +96,16 @@ pub enum EnrollmentState {
     CodeNeeded,
     /// The person confirms on the CA's website that its fingerprint is [`Enrollment::fingerprint`].
     ConfirmOnSite,
+    /// The CA is ready to issue exactly [`Enrollment::preview`]: [`Agent::approve_certificate`] or
+    /// [`Agent::decline_enrollment`].
+    ApproveCertificate,
     Issued,
     Failed,
 }
 
 impl EnrollmentState {
     fn is_open(self) -> bool {
-        matches!(self, Self::Requested | Self::ApproveCa | Self::CodeNeeded | Self::ConfirmOnSite)
+        matches!(self, Self::Requested | Self::ApproveCa | Self::CodeNeeded | Self::ConfirmOnSite | Self::ApproveCertificate)
     }
 }
 
@@ -97,6 +116,7 @@ pub struct SigningCertificate {
     /// Leaf first, then the CA's chain.
     pub chain_pem: String,
     pub subject: String,
+    /// Empty for one issued under an offer, which has no email address.
     pub email: String,
     pub not_after: u64,
     /// The certificate policy naming how the CA checked the identity.
@@ -123,7 +143,14 @@ pub struct Enrollment {
     pub uri: String,
     /// The invitation's goal, as the CA names itself.
     pub ca: Option<String>,
+    /// Empty under an offer.
     pub email: String,
+    /// The offer's manifest, as it was when the person chose it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offer: Option<Value>,
+    /// Under an offer: the certificate that the CA is ready to issue, and whether the person approved it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<Preview>,
     /// The key to certify (Ed25519). Never leaves the wallet.
     pub key: Ed25519KeyPair,
     /// The enrollment whose certificate this renews.
@@ -166,6 +193,33 @@ impl Enrollment {
         self.ca_did.as_deref().and_then(crate::exchange::shown_host)
     }
 
+    /// The offer it is under.
+    pub fn offer(&self) -> Option<Offer> {
+        Offer::parse(&serde_json::to_vec(self.offer.as_ref()?).ok()?).ok()
+    }
+
+    /// Who the certificate is for: the email address, or the name that the CA certifies.
+    pub fn name(&self) -> String {
+        match &self.preview {
+            Some(preview) => preview.certificate.name(),
+            None if self.offer.is_some() => self.offer().map(|o| o.title().to_string()).unwrap_or_default(),
+            None => self.email.clone(),
+        }
+    }
+
+    /// How a consent or a grant names this certificate's person: by its email address, or by its key if it has none.
+    pub fn principal(&self) -> String {
+        if self.email.is_empty() { self.key_did() } else { format!("mailto:{}", self.email) }
+    }
+
+    /// Whether `id` names this certificate's person.
+    pub(crate) fn is_principal(&self, id: &str) -> bool {
+        match id.strip_prefix("mailto:") {
+            Some(email) => !email.is_empty() && email.eq_ignore_ascii_case(&self.email),
+            None => id == self.principal(),
+        }
+    }
+
     /// For the app: everything but the key.
     pub fn public(&self) -> Value {
         json!({
@@ -174,6 +228,9 @@ impl Enrollment {
             "ca": self.ca,
             "ca_host": self.ca_host(),
             "email": self.email,
+            "name": self.name(),
+            "offer": self.offer().map(|o| o.public()),
+            "preview": self.preview.as_ref().map(Preview::public),
             "key": self.key_did(),
             "fingerprint": self.fingerprint(),
             "renews": self.renews,
@@ -256,14 +313,12 @@ impl Agent {
         if email.is_empty() || !email.contains('@') || email.contains(char::is_whitespace) {
             return Err(problem(format!("{email:?} is not an email address")));
         }
-        if self.trust_anchors(TrustUse::Signing).is_empty() {
-            return Err(problem(
-                "no certificate authority is trusted for signing certificates: add the CA's root certificate (e.g. its /ca.pem) under Settings → Trusted certificates, for signing certificates",
-            ));
-        }
         let prior = match renews {
             Some(id) => {
                 let old = self.enrollment(id)?;
+                if old.offer.is_some() {
+                    return Err(problem("a certificate from an offer can't be renewed: get a new one under the offer"));
+                }
                 let serial = match &old.certificate {
                     Some(c) if c.revoked.is_none() => c.serial.clone(),
                     _ => return Err(problem("that enrollment has no certificate in force to renew")),
@@ -272,20 +327,49 @@ impl Agent {
             }
             None => None,
         };
+        self.request_certificate(invitation, email, prior, None).await
+    }
+
+    /// Ask the CA of `invitation` for a certificate under `offer`, for a new key of ours. `chosen` is the version that the
+    /// person read ([`Agent::ca_offers`]): if the CA has another one by now, nothing is sent. The CA sends a preview
+    /// before it issues the certificate, for [`Agent::approve_certificate`].
+    pub async fn enroll_with_offer(&self, invitation: &str, offer: &str, chosen: &str) -> Result<Enrollment> {
+        let offer = self.ca_offer(offer).await?;
+        if offer.reference.sha256 != chosen {
+            return Err(problem("the CA changed this offer: read it again"));
+        }
+        if !offer.is_open(now_seconds()) {
+            return Err(problem("the CA takes no requests under this offer now"));
+        }
+        self.request_certificate(invitation, "", None, Some(offer)).await
+    }
+
+    /// `prior`: the enrollment to renew, and its certificate's serial.
+    async fn request_certificate(&self, invitation: &str, email: &str, prior: Option<(Enrollment, String)>, offer: Option<Offer>) -> Result<Enrollment> {
+        if self.trust_anchors(TrustUse::Signing).is_empty() {
+            return Err(problem(
+                "no certificate authority is trusted for signing certificates: add the CA's root certificate (e.g. its /ca.pem) under Settings → Trusted certificates, for signing certificates",
+            ));
+        }
         let invitation = OutOfBandInvitation::parse(invitation)?;
         let key = Ed25519KeyPair::generate();
         let key_did = did_key(&key.public());
         let public: [u8; 32] = key.public().bytes().try_into().map_err(|_| problem("Ed25519 key"))?;
-        let csr = owt_vc::x509::ed25519_csr(&public, &format!("mailto:{email}"), |info| key.sign(info).to_vec());
+        // Under an offer the CA finds out the name itself, and the request says only which key
+        let identifier = if offer.is_some() { key_did.clone() } else { format!("mailto:{email}") };
+        let csr = owt_vc::x509::ed25519_csr(&public, &identifier, |info| key.sign(info).to_vec());
 
         let mut body = json!({
             "profile": "participant",
-            "identifier": format!("mailto:{email}"),
+            "identifier": identifier,
             "key": key_did,
-            "proofing": ["enrollment", "email-code"],
+            "proofing": if offer.is_some() { vec!["enrollment"] } else { vec!["enrollment", "email-code"] },
         });
         if let Some((_, serial)) = &prior {
             body["renews"] = json!(serial);
+        }
+        if let Some(offer) = &offer {
+            body["offer"] = json!(offer.reference);
         }
         let now = now_seconds();
         let mut request = Message::new(REQUEST, body).pthid(invitation.id.clone()).expires_time(now + DAY);
@@ -307,6 +391,8 @@ impl Agent {
             uri,
             ca: invitation.goal.clone(),
             email: email.to_string(),
+            offer: offer.map(|o| o.published().clone()),
+            preview: None,
             key,
             renews: prior.map(|(old, _)| old.id),
             state: EnrollmentState::Requested,
@@ -347,6 +433,43 @@ impl Agent {
             return Err(error);
         }
         self.enrollment(id)
+    }
+
+    /// Have the CA issue the certificate of [`Enrollment::preview`], with its agreement: only once the person has seen both
+    /// and said yes. `preview` is the digest of the one they saw, as the CA may have sent another one since.
+    pub async fn approve_certificate(&self, id: &str, preview: &str) -> Result<Enrollment> {
+        let now = now_seconds();
+        self.enrollment(id)?;
+        let mut refused = Some("this enrollment is not waiting for you to approve a certificate");
+        let updated = self.update_enrollment(id, |e| {
+            let Some(shown) = e.preview.as_mut().filter(|_| e.state == EnrollmentState::ApproveCertificate) else { return };
+            refused = if shown.sha256 != preview {
+                Some("the CA sent another certificate to approve: look at that one")
+            } else if now >= shown.expires {
+                Some("the CA no longer waits for this answer: start again with a new invitation")
+            } else {
+                shown.approved_at = Some(now);
+                e.state = EnrollmentState::Requested;
+                None
+            };
+        });
+        if let Some(why) = refused {
+            return Err(problem(why));
+        }
+        let enrollment = updated.ok_or_else(|| AgentError::NotFound(format!("enrollment {id}")))?;
+        if let Err(error) = self.send_approval(&enrollment).await {
+            self.fail_enrollment(id, &error.to_string());
+            return Err(error);
+        }
+        self.enrollment(id)
+    }
+
+    async fn send_approval(&self, enrollment: &Enrollment) -> Result<()> {
+        let preview = enrollment.preview.as_ref().ok_or_else(|| problem("no preview yet"))?;
+        let mut approval = self.in_thread(enrollment, Message::new(APPROVAL, json!({ "nonce": preview.nonce, "preview_sha256": preview.sha256 })));
+        self.address(&enrollment.connection_id, &mut approval)?;
+        attach_proofs(&mut approval, PIURI, &[(PROOF, &enrollment.key)])?;
+        self.reply(&enrollment.connection_id, &preview.message_id, approval).await
     }
 
     /// Stop an enrollment before the certificate is issued, and tell the CA.
@@ -480,11 +603,17 @@ impl Agent {
         self.fail_enrollment(&enrollment.id, &format!("{shown}: {why}"));
     }
 
+    /// One that is over stays as it ended: what was still being checked when it ended can't open it again.
     fn update_enrollment(&self, id: &str, change: impl FnOnce(&mut Enrollment)) -> Option<Enrollment> {
         let updated = {
             let mut store = self.store();
             let e = store.data.enrollments.iter_mut().find(|e| e.id == id)?;
+            let before = e.clone();
             change(e);
+            if !before.state.is_open() && e.state != before.state {
+                *e = before;
+                return None;
+            }
             e.updated_at = now_seconds();
             let updated = e.clone();
             if let Err(error) = store.save() {
@@ -565,7 +694,7 @@ impl Agent {
             CHALLENGE => self.take_challenge(&enrollment, message).await,
             STATUS => {
                 let theirs = message.body_str("fingerprint").unwrap_or_default();
-                let asked = enrollment.method.as_deref() == Some("enrollment") && enrollment.state == EnrollmentState::Requested;
+                let asked = enrollment.method.as_deref() == Some("enrollment") && enrollment.state == EnrollmentState::Requested && enrollment.preview.is_none();
                 let checked = check_shape(message, &["state", "fingerprint"], |_| false).map_err(Refusal::from).and_then(|()| {
                     if !asked || message.body_str("state") != Some("pending") {
                         Err(Refusal(UNEXPECTED, "there is nothing to confirm".into()))
@@ -582,6 +711,16 @@ impl Agent {
                     Err(refusal) => self.refuse_enrollment(&enrollment, &message.id, refusal, "refused what the CA sent").await,
                 }
             }
+            PREVIEW => match self.check_preview(&enrollment, message).await {
+                Ok(preview) => {
+                    // One before it is gone, with its approval
+                    self.update_enrollment(id, |e| {
+                        e.preview = Some(preview);
+                        e.state = EnrollmentState::ApproveCertificate;
+                    });
+                }
+                Err(refusal) => self.refuse_enrollment(&enrollment, &message.id, refusal, "refused the certificate that the CA would issue").await,
+            },
             ISSUE => self.take_certificate(&enrollment, message).await?,
             DECLINE => {
                 let reason = message.body_str("reason").map(|r| format!(": {r}")).unwrap_or_default();
@@ -621,6 +760,21 @@ impl Agent {
         }
     }
 
+    /// Check a preview: by the CA of the challenge that we answered, for the offer, and nothing but what it says.
+    async fn check_preview(&self, enrollment: &Enrollment, message: &Message) -> std::result::Result<Preview, Refusal> {
+        let answered = enrollment.nonce.is_some() && !matches!(enrollment.state, EnrollmentState::ApproveCa | EnrollmentState::CodeNeeded);
+        let (Some(offer), Some(ca), true) = (enrollment.offer(), enrollment.ca_did.as_deref(), answered) else {
+            return Err(Refusal(UNEXPECTED, "no preview was asked for".into()));
+        };
+        self.check_web_proof(&enrollment.connection_id, message, PIURI, CA_PROOF, ca).await.map_err(|why| Refusal(CA_UNVERIFIED, why))?;
+        check_shape(message, &["nonce", "offer", "certificate", "agreement"], |id| id == CA_PROOF || id == "agreement")?;
+        check_lifetime(message, DAY)?;
+        let mismatch = |why: String| Refusal(PREVIEW_MISMATCH, why);
+        let agreement = attachment_text(message, "agreement").ok_or_else(|| mismatch("the preview has no agreement that can be read".into()))?;
+        let expires = message.expires_time.unwrap_or_default();
+        Preview::read(&offer, &message.id, expires, &message.body, &agreement, now_seconds()).map_err(|e| mismatch(e.to_string()))
+    }
+
     /// The CA's did:web and its method.
     async fn check_challenge(&self, enrollment: &Enrollment, message: &Message) -> std::result::Result<(String, String), Refusal> {
         let ca_did = message.body_str("ca_did").unwrap_or_default().to_string();
@@ -634,6 +788,13 @@ impl Agent {
         if method == "email-code" {
             fields.push("sent_to");
         }
+        let offer = enrollment.offer();
+        if let Some(offer) = &offer {
+            fields.push("offer");
+            if offer.document().is_some() {
+                fields.push("page");
+            }
+        }
         check_shape(message, &fields, |id| id == CA_PROOF)?;
         let old = match &enrollment.renews {
             Some(old) => Some(self.enrollment(old).map_err(|e| Refusal(UNEXPECTED, e.to_string()))?),
@@ -641,13 +802,21 @@ impl Agent {
         };
         let offered = match &old {
             Some(_) => method == "renewal",
-            None => matches!(method.as_str(), "enrollment" | "email-code"),
+            None => method == "enrollment" || (method == "email-code" && enrollment.offer.is_none()),
         };
         if !offered {
             return refuse(&format!("this wallet didn't offer the method `{method}`"));
         }
         if message.body_str("nonce").is_none_or(str::is_empty) || message.body["alg"] != json!(["EdDSA"]) {
             return refuse("the challenge has no nonce, or not the algorithm of our key");
+        }
+        if enrollment.offer.is_some() {
+            let same = |o: &Offer| serde_json::from_value::<OfferRef>(message.body["offer"].clone()).is_ok_and(|r| r == o.reference) && o.ca() == ca_did;
+            let Some(offer) = offer.filter(same) else { return Err(Refusal(OFFER_CHANGED, "the CA answered with another offer".into())) };
+            // The checks it made on its page are those that the offer asks for
+            if offer.document().is_some_and(|document| message.body["page"] != json!([document])) {
+                return Err(Refusal(OFFER_CHANGED, "the CA didn't make the checks that the offer names".into()));
+            }
         }
         if old.and_then(|e| e.certificate?.ca_did).is_some_and(|issued| issued != ca_did) {
             return Err(Refusal(CA_UNVERIFIED, format!("{ca_did} did not issue the certificate to renew")));
@@ -695,6 +864,12 @@ impl Agent {
 
     /// Check the issued chain; ack it, or report the mismatch (the CA then revokes it).
     async fn take_certificate(&self, enrollment: &Enrollment, issue: &Message) -> Result<()> {
+        let approved = enrollment.preview.as_ref().is_some_and(|p| p.approved_at.is_some());
+        if enrollment.offer.is_some() && !(approved && enrollment.state == EnrollmentState::Requested) {
+            let refusal = Refusal(UNEXPECTED, "you did not approve it".into());
+            self.refuse_enrollment(enrollment, &issue.id, refusal, "the issued certificate was refused").await;
+            return Ok(());
+        }
         let answered = enrollment.nonce.is_some() && matches!(enrollment.state, EnrollmentState::Requested | EnrollmentState::ConfirmOnSite);
         let checked = if answered { self.check_issue(enrollment, issue) } else { Err(problem("the CA issued it before we answered its challenge")) };
         match checked {
@@ -736,6 +911,7 @@ impl Agent {
         Ok(certificate)
     }
 
+    /// Whether a chain is for this enrollment: trusted, for its key, and just the certificate it asked for or approved.
     fn check_chain(&self, enrollment: &Enrollment, pem: &str) -> Result<SigningCertificate> {
         let chain = parse_pem_chain(pem).map_err(|e| problem(e.to_string()))?;
         let anchors = self.trust_anchors(TrustUse::Signing);
@@ -750,7 +926,10 @@ impl Agent {
         if leaf.is_ca() || !leaf.may_sign() || !leaf.extended_key_usages().iter().any(|u| u == DOCUMENT_SIGNING) {
             return Err(problem("the certificate lacks digitalSignature or documentSigning, or is a CA"));
         }
-        if leaf.emails() != [enrollment.email.as_str()] {
+        if enrollment.offer.is_some() {
+            let approved = enrollment.preview.as_ref().filter(|p| p.approved_at.is_some()).ok_or_else(|| problem("you did not approve it"))?;
+            approved.certificate.check_leaf(leaf)?;
+        } else if leaf.emails() != [enrollment.email.as_str()] {
             return Err(problem(format!("the certificate's email is {:?}, not {}", leaf.emails(), enrollment.email)));
         }
         Ok(SigningCertificate {

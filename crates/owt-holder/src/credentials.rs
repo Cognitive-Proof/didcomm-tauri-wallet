@@ -627,7 +627,11 @@ impl Agent {
         })?;
         self.emit(AgentEvent::CredentialReceived { credential: CredentialSummary::from(&record) });
         let ack = Message::new(ISSUE_CREDENTIAL_ACK, json!({ "status": "OK" })).thid(exchange.thid.clone());
-        self.send(connection_id, ack).await
+        // The credential is here, whether or not its issuer still wants to hear so
+        if let Err(error) = self.send(connection_id, ack).await {
+            tracing::warn!(%error, "could not acknowledge a credential");
+        }
+        Ok(())
     }
 
     // --- Present Proof 2.0 ----------------------------------------------------------------------------------------
@@ -877,6 +881,8 @@ impl Agent {
         let exchange = self.proof_exchange(exchange_id)?;
         let report = v1_problem_report(PRESENT_PROOF_PROBLEM_REPORT, &exchange.thid, "abandoned", reason.unwrap_or("The holder declined the request"));
         self.send(&exchange.connection_id, report).await?;
+        // Terms that were not agreed to are of no use
+        self.forget_declined_terms(&exchange)?;
         self.update_proof_exchange(exchange_id, |e| e.state = ProofExchangeState::Declined)
     }
 }

@@ -35,6 +35,10 @@ zeroize.workspace = true
 argon2.workspace = true
 keyring.workspace = true
 rpassword.workspace = true
+icu_normalizer.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { workspace = true, features = ["apple-native"] }

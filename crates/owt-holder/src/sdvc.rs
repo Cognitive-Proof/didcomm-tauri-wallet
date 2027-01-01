@@ -13,10 +13,9 @@ use std::collections::BTreeMap;
 
 use owt_didcomm::did::did_of;
 use owt_didcomm::did::key::did_key_url;
-use owt_didcomm::did::{DidDoc, DidResolver};
 use owt_didcomm::message::now_seconds;
 use owt_didcomm::{Attachment, Ed25519KeyPair, Message};
-use owt_vc::sdvc::{self, QueryItem, VerifiedSdCredential};
+use owt_vc::sdvc::{self, QueryItem, Statement, VerifiedSdCredential};
 use owt_vc::status::{self, Status, StatusReference};
 use serde_json::{json, Value};
 
@@ -27,7 +26,7 @@ use crate::ld::ld_loader;
 use crate::protocols::*;
 use crate::store::{
     CredentialExchange, CredentialExchangeState, CredentialFormat, CredentialRecord, HolderKey, ProofExchange, ProofExchangeState,
-    ProofFormat, Store, StoredCredential,
+    ProofFormat, Store, StoredCredential, WithIssuer,
 };
 use crate::web::{authority, did_web_host};
 
@@ -68,15 +67,6 @@ fn item_name(index: usize) -> String {
     format!("{index:02}")
 }
 
-/// Resolves one issuer, whose document was just fetched, and the DIDs the wallet resolves by itself.
-struct WithIssuer<'a>(&'a DidDoc, &'a Store);
-
-impl DidResolver for WithIssuer<'_> {
-    fn resolve(&self, did: &str) -> owt_didcomm::Result<DidDoc> {
-        if did_of(did) == self.0.id { Ok(self.0.clone()) } else { self.1.resolve(did) }
-    }
-}
-
 /// The credential that answers each item of a query: the one chosen, or the newest that can be used.
 fn select<'a>(store: &'a Store, query: &[QueryItem], chosen: &BTreeMap<String, String>) -> Result<Vec<(&'a CredentialRecord, &'a VerifiedSdCredential)>> {
     let now = now_seconds();
@@ -85,7 +75,7 @@ fn select<'a>(store: &'a Store, query: &[QueryItem], chosen: &BTreeMap<String, S
             StoredCredential::Sd(vc) => Some((c, vc)),
             _ => None,
         });
-        let mut usable = newest_first.filter(|(c, vc)| vc.type_id == item.type_id && c.is_usable() && !vc.is_expired(now));
+        let mut usable = newest_first.filter(|(c, vc)| vc.type_id == item.type_id && item.id.as_deref().is_none_or(|id| vc.id() == Some(id)) && c.is_usable() && !vc.is_expired(now));
         match chosen.get(&item_name(i)) {
             Some(id) => usable.find(|(c, _)| &c.id == id),
             None => usable.next(),
@@ -154,7 +144,12 @@ impl Agent {
             store.data.credential_exchanges.push(exchange.clone());
             store.save()?;
         }
-        self.emit(AgentEvent::CredentialOffered { exchange });
+        // The terms an agent's request is about, or the receipt: to read terms agrees to nothing
+        if self.take_for_approval(&exchange)? {
+            self.accept_in_background(exchange.id);
+        } else {
+            self.emit(AgentEvent::CredentialOffered { exchange });
+        }
         Ok(())
     }
 
@@ -278,8 +273,23 @@ impl Agent {
         let query = query_of(&exchange.request)?;
         let store = self.store();
         let selection = select(&store, &query, chosen)?;
+        // Only who set the terms may ask for agreement to them: nobody else can pass off somebody's terms as theirs
+        let domain = text(&exchange.request, "domain")?;
+        if let Some(site) = Self::approval_site(&store.data, &exchange.connection_id).filter(|site| site != domain) {
+            return Err(problem(format!("{site} asks in the name of {domain}")));
+        }
+        for ((record, vc), item) in selection.iter().zip(&query) {
+            if item.accept && did_web_host(&vc.issuer)? != domain {
+                return Err(problem(format!("the terms are not {domain}'s own")));
+            }
+            // And on the connection they came on: not for terms that were the subject of something else
+            let came_here = |e: &CredentialExchange| e.connection_id == exchange.connection_id && e.credential_id.as_ref() == Some(&record.id);
+            if item.accept && !store.data.credential_exchanges.iter().any(came_here) {
+                return Err(problem("these terms came on another connection"));
+            }
+        }
         Ok(selection.into_iter().zip(&query).enumerate().map(|(i, ((record, vc), item))| {
-            let shown = sdvc::disclosure(vc, &item.reveal);
+            let shown = sdvc::disclosure(vc, &item.pointers(vc));
             (item_name(i), SharedCredential {
                 credential_id: record.id.clone(),
                 credential_type: vc.name().to_string(),
@@ -313,6 +323,9 @@ impl Agent {
         };
         let (challenge, domain) = (text(&exchange.request, "challenge")?.to_string(), text(&exchange.request, "domain")?.to_string());
         let presentation = blocking(move || {
+            if query[0].accept {
+                return sdvc::sign_statement(Statement::Accept, &credentials[0], &kid, &key, &challenge, &domain, now_seconds(), &loader).map_err(wrong);
+            }
             let derived = credentials.iter().zip(&query).map(|(vc, item)| sdvc::derive(vc, &item.reveal, &loader)).collect::<owt_vc::Result<Vec<_>>>();
             derived.and_then(|derived| sdvc::sign_presentation(derived, &kid, &key, &challenge, &domain, now_seconds(), &loader)).map_err(wrong)
         })
@@ -320,6 +333,58 @@ impl Agent {
         let mut message = Message::new(PRESENT_PROOF_PRESENTATION, json!({})).thid(exchange.thid.clone());
         message.attachments = Some(vec![format_json(&uuid::Uuid::new_v4().to_string(), FORMAT_UTOPIA_PRESENTATION, presentation)]);
         self.send_presentation(&exchange, message, &preview).await
+    }
+
+    /// Take back the agreement to the terms in a credential: a signed statement, sent to the address in the terms. The
+    /// terms, and a receipt for them, then go from the wallet.
+    pub async fn withdraw_agreement(&self, credential_id: &str) -> Result<()> {
+        let (vc, kid, key, loader) = {
+            let store = self.store();
+            let record = store.data.credentials.iter().find(|c| c.id == credential_id).ok_or_else(|| AgentError::NotFound(format!("credential {credential_id}")))?;
+            let StoredCredential::Sd(vc) = &record.credential else { return Err(problem("this credential has no terms to take back")) };
+            let holder = store.data.holder_keys.iter().find(|k| k.kid.as_deref().is_some_and(|kid| did_of(kid) == vc.holder));
+            let holder = holder.ok_or_else(|| problem("the credential is bound to a key this wallet doesn't have"))?;
+            let key = holder.key.ed25519().ok_or_else(|| problem("the wallet's holder key is not Ed25519"))?;
+            (vc.clone(), holder.kid.clone().unwrap_or_default(), key.clone(), ld_loader(&store))
+        };
+        let host = did_web_host(&vc.issuer)?;
+        let claims = vc.claims();
+        let address = claims.get("withdraw_at").and_then(Value::as_str).filter(|url| url.starts_with(&format!("https://{host}/")));
+        let address = address.ok_or_else(|| problem("these terms don't say where to take them back"))?.to_string();
+        let id = vc.id().ok_or_else(|| problem("these terms have no id"))?.to_string();
+        let (challenge, domain) = (id.clone(), host.clone());
+        let statement = blocking(move || sdvc::sign_statement(Statement::Withdraw, &vc, &kid, &key, &challenge, &domain, now_seconds(), &loader).map_err(wrong)).await?;
+        let answer = self.web().post(&address, &statement, 64 * 1024).await?;
+        if serde_json::from_slice::<Value>(&answer).ok() != Some(json!(true)) {
+            return Err(problem(format!("{host} did not take that: what you agreed to still stands")));
+        }
+        self.forget_terms(&id)?;
+        self.tell_withdrawn(&host, &claims);
+        Ok(())
+    }
+
+    /// Removes terms the person declined, if they came on that connection and were not agreed to before.
+    pub(crate) fn forget_declined_terms(&self, exchange: &ProofExchange) -> Result<()> {
+        let asked = |e: &ProofExchange| e.request.pointer("/query/0").filter(|item| item["accept"] == true).and_then(|item| item["id"].as_str()).map(str::to_string);
+        let Some(id) = asked(exchange) else { return Ok(()) };
+        let mut store = self.store();
+        let data = &mut store.data;
+        if data.proof_exchanges.iter().any(|e| asked(e).as_ref() == Some(&id) && matches!(e.state, ProofExchangeState::PresentationSent | ProofExchangeState::Done)) {
+            return Ok(());
+        }
+        let came: Vec<&String> = data.credential_exchanges.iter().filter(|e| e.connection_id == exchange.connection_id).filter_map(|e| e.credential_id.as_ref()).collect();
+        data.credentials.retain(|c| !(came.contains(&&c.id) && matches!(&c.credential, StoredCredential::Sd(vc) if vc.id() == Some(&id))));
+        store.save()
+    }
+
+    /// Removes the terms `id`, and receipts for them.
+    fn forget_terms(&self, id: &str) -> Result<()> {
+        let mut store = self.store();
+        store.data.credentials.retain(|c| match &c.credential {
+            StoredCredential::Sd(vc) => vc.id() != Some(id) && vc.claims().get("terms").and_then(Value::as_str) != Some(id),
+            _ => true,
+        });
+        store.save()
     }
 
     // --- Status ---------------------------------------------------------------------------------------------------
@@ -345,7 +410,7 @@ impl Agent {
         let issuer = self.web().did_web(&vc.issuer).await?;
         let list = {
             let store = self.store();
-            owt_vc::w3c::verify_credential(&document, &WithIssuer(&issuer, &store), &ld_loader(&store), now).map_err(|e| problem(format!("the status list at {url}: {e}")))?
+            owt_vc::w3c::verify_credential(&document, &WithIssuer(Some(&issuer), &store), &ld_loader(&store), now).map_err(|e| problem(format!("the status list at {url}: {e}")))?
         };
         // Reading the last entry it must have says whether it is long enough
         if let StatusReference::Bitstring { list: at, purpose, .. } = reference {

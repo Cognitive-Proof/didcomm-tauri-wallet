@@ -20,7 +20,7 @@ use owt_didcomm::encoding::b64url_encode;
 use owt_didcomm::message::now_seconds;
 use owt_didcomm::{Ed25519KeyPair, P256KeyPair, PublicKey, SigningKey};
 use owt_vc::sdjwt::SdJwt;
-use reqwest::header::{AUTHORIZATION, CONTENT_TYPE};
+use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE};
 use reqwest::{Method, StatusCode};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -673,7 +673,8 @@ impl Agent {
                 request = self.show_instance(instance, request).await?;
             }
             request = match &body {
-                Body::Empty => request,
+                // It isn't sent by itself, and some servers want it (Google's answer 411 without)
+                Body::Empty => request.header(CONTENT_LENGTH, 0),
                 Body::Form(form) => request.form(form),
                 Body::Json(json) => request.json(json),
                 Body::Jwt(jwt) => request.header(CONTENT_TYPE, "application/jwt").body(jwt.clone()),

@@ -153,6 +153,21 @@ docker run -d --rm --name owt-interop-mongo -p 127.0.0.1:27100:27017 mongo:8
 cargo test -p owt-holder --test utopia_interop
 ```
 
+### Agents
+
+An agent such as [Utopia Agent](https://github.com/Cognitive-Proof/utopia-agent) acts for the person on websites
+(`crates/owt-holder/src/agents.rs`, protocol `https://utopia-world.dev/protocols/agent-approval/1.0`). The person lets it act, and
+allows each site. When a site wants something of the person, the agent passes the site's signed invitation on. The wallet
+connects only if that site signed it, for that agent, and the person allowed the site. It then takes the site's terms, which
+agrees to nothing, and shows them. To agree is an `AcceptancePresentation` of all of them, which goes to the site and not to the
+agent. It can be taken back under Credentials.
+
+The test needs `utopia-agent` and `utopia-video-rental` beside this repository, and the MongoDBs they name:
+
+```
+cargo test -p owt-holder --test utopia_agent
+```
+
 ## Signing certificates from a CAWG CA
 
 The wallet does the applicant's side of CAWG Certificate Enrollment 1.0, draft revision 3 (`crates/owt-holder/src/cawg.rs`), as
@@ -173,19 +188,39 @@ Ed25519 key it makes and keeps, for signing CAWG identity assertions (`cawg.x509
 - The chain must lead to a CA trusted for signing certificates (Settings, or `owt trust <file> signing`), certify the
   wallet's key, carry digitalSignature and documentSigning, not be a CA, and name the email. Otherwise the wallet
   sends `chain-mismatch` and the CA revokes the certificate
+- Offers: a CA lists certificates for more than an email address, such as a verified person, a professional name or a
+  member of an organization (Certificate Enrollment Manifest 1.0, `crates/owt-holder/src/offer.rs`). The wallet finds
+  them from the CA's did:web document, and shows what will be public, what only the CA sees, what it says it keeps, its
+  rules and its agreement. An offer the wallet doesn't fully understand is listed as unsupported, and can't be chosen.
+  The CA does its checks on its own page, which may ask for a card over a separate invitation
+- Under an offer the CA sends a `preview`: every field of the certificate, and the agreement's text. Nothing is issued
+  without the person's yes to both, which the key signs (`approval`). A preview must fit the offer that was shown, and
+  the certificate must say exactly what was approved, or the wallet refuses it and the CA revokes it. Such a
+  certificate has no email: its key (`did:key`) names the person in a Sign-off. It can't be renewed, only requested again
 - Renewal (new key; `prior-proof` by the old key; the old certificate stays in force until it expires) and revocation (`revoke` signed by
   the certificate's key), each with a fresh invitation
 - Keys and certificates are kept in the encrypted wallet file. An exchange left open when the app quits fails, and
   starts again with a new invitation
 
-Test against a running CA (`cargo run` in its checkout):
+In the app, Certificates → "See what the CA offers" takes the CA's address or its invitation. With `owt`:
+
+```
+ca-offers <the CA's address>
+enroll-offer <invitation> <offer>
+approve-ca <enrollment>
+certificate-preview <enrollment>
+approve-certificate <enrollment> <code from the preview>     (or decline-enrollment <enrollment>)
+```
+
+Test against a running CA (`SIMULATED_PERSON=1 cargo run` in its checkout; without the setting it has no offers, and
+their tests are skipped). `tests/enrollment_offer.rs` needs no CA: it has a stand-in, which also misbehaves.
 
 ```bash
 OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-holder --test cawg_interop
 ```
 
 ```bash
-OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc signing_certificate
+OWT_CAWG_CA=http://localhost:4011 cargo test -p owt-wallet --test ipc cawg_ca
 ```
 
 ## Signing content credentials: CAWG Sign-off
@@ -588,7 +623,8 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
 1. Open the app once, then allow it with System Settings → Privacy & Security → Open Anyway
 2. Create a wallet, and paste a mediator invitation into Settings → Mediator. Each invitation is for one wallet, and
    expires (after 72 hours, by default)
-3. To get a signing certificate, add the CA's root under Settings → Trusted certificates, trusted for signing certificates
+3. To get a signing certificate, add the CA's root under Settings → Trusted certificates, trusted for signing certificates. For one
+   that shows more than an email address, give the CA's address under Certificates → "See what the CA offers"
 
 ## Not yet
 
@@ -596,7 +632,7 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
 - **Reusable invitations** don't move to a new mediator: their DID is in the invitation, so it stays registered at
   the mediator it names (kept as a retired mediator, still picked up from).
 - **More credential formats**: the wallet takes no credentials with a Data Integrity cryptosuite other than
-  `ecdsa-sd-2023` (`owt-vc` itself also signs and verifies `eddsa-rdfc-2022` and `ecdsa-rdfc-2019`); BBS+ selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc proximity exchange. Issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
+  `ecdsa-sd-2023` (`owt-vc` itself also signs and verifies `eddsa-rdfc-2022` and `ecdsa-rdfc-2019`); BBS+ selective disclosure, `vc+sd-jwt`, JWT VCs, mdoc proximity exchange. SD-JWT VC issuers naming themselves by did:web. DCQL `trusted_authorities` (a query that sets it matches nothing yet). Status lists: a
   CWT list signed with a DID (Credo signs CWT lists only with X.509), separate trusted certificates for status
   lists, and status lists for X.509 issuers of JSON-LD credentials.
 - **JSON-LD**: index, id and type maps and reverse properties are refused rather than processed (credential contexts
@@ -609,7 +645,8 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
   Schema filters beyond the common keywords; `limit_disclosure: required` (LDP credentials can't disclose
   selectively) and frames. One presentation per request, so credentials bound to different keys can't be shared
   together.
-- **CAWG enrollment**: the `agent` profile (a service's did:web key), the `presentation` proofing method, P-256 keys,
+- **CAWG enrollment**: the `agent` profile (a service's did:web key), the `presentation` proofing method (a card goes to the CA over
+  its own invitation instead), renewing a certificate from an offer, P-256 keys,
   delivery through our mediator when the socket drops, and exporting the certificate and key.
 - **TRQP**: the DIDComm and TSP bindings (not specified yet), registries named by a credential but not trusted,
   bearer-token authentication, and acting on a verdict beyond showing it.
@@ -629,10 +666,16 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
   credentials (see above). DIDComm doesn't use their curves. The keychain doesn't ask for the user's presence (Touch ID) before releasing the wallet key.
 - **Curves**: X25519/Ed25519 for DIDComm; P-256 (ES256) for OpenID4VC keys when the other side doesn't take
   Ed25519, and for X.509 verifier certificates. JSON-LD presentations need an Ed25519 holder key.
-- **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of `ecdsa-sd-2023` credentials and trust
-  registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
+- **DID methods**: did:peer:2/4 and did:key; did:web only for peers, the issuers of W3C JSON-LD credentials
+  (`ecdsa-sd-2023` ones included) and trust registries' authorities. Their documents are never fetched from private addresses, nor through a proxy. No did:webvh.
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - An iOS build of the app, and what the Android one lacks (see [Android](#android)).
+
+## Markdown in messages
+
+Messages that come in are shown with their Markdown. [marked](https://github.com/markedjs/marked) (MIT, `apps/wallet/ui/marked.js`)
+reads it, and `apps/wallet/ui/markdown.js` makes the elements, so nothing in a message is taken as HTML. No images are fetched, and
+links show their address and can't be clicked. To test: `node --test apps/wallet/tests/markdown.test.mjs`.
 
 ## License
 

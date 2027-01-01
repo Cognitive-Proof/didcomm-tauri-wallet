@@ -47,6 +47,12 @@ fn servers() -> Option<Servers> {
 const SHOOT: &str = "urn:example:production:summer-shoot";
 
 impl Servers {
+    /// The subscriber agreement that the person accepts on the CA's site, by its digest.
+    async fn agreement(&self) -> Value {
+        let info: Value = reqwest::get(format!("{}/api/ca", self.ca)).await.unwrap().json().await.unwrap();
+        info["agreement"]["sha256"].clone()
+    }
+
     async fn post(&self, url: String, body: Value) -> Value {
         let response = self.http.post(&url).json(&body).send().await.unwrap();
         let status = response.status();
@@ -68,7 +74,7 @@ impl Servers {
         let root = self.http.get(format!("{}/ca.pem", self.ca)).send().await.unwrap().text().await.unwrap();
         agent.trust_certificate_for(&root, &[TrustUse::Signing]).unwrap();
         let email = format!("owt-{}@example.com", &uuid::Uuid::new_v4().to_string()[..8]);
-        let invitation = self.post(format!("{}/api/invitations", self.ca), json!({})).await["url"].as_str().unwrap().to_string();
+        let invitation = self.post(format!("{}/api/invitations", self.ca), json!({ "agreement": self.agreement().await })).await["url"].as_str().unwrap().to_string();
         let e = agent.enroll_certificate(&invitation, &email, None).await.unwrap();
         wait(|| agent.enrollment(&e.id).unwrap().state == EnrollmentState::CodeNeeded).await;
         let code = loop {
@@ -391,7 +397,7 @@ async fn a_delegation_that_the_agent_does_not_accept() {
     // From someone whose certificate was revoked since they granted it
     let (leaver, l) = s.wallet().await;
     let offer = s.offer(&leaver, &a.key_did()).await;
-    let invitation = s.post(format!("{}/api/invitations", s.ca), json!({})).await["url"].as_str().unwrap().to_string();
+    let invitation = s.post(format!("{}/api/invitations", s.ca), json!({ "agreement": s.agreement().await })).await["url"].as_str().unwrap().to_string();
     leaver.revoke_certificate(&l.id, &invitation, "keyCompromise").await.unwrap();
     let job = agent.accept_signoff_invitation(&offer.invitation).await.unwrap();
     let refused = wait_failed(&agent, &job.id).await;

@@ -1,0 +1,75 @@
+{
+  "manifest": "https://cawg.io/protocols/cawg-cert-enroll/manifest/1.0",
+  "id": "https://ca.example/offers/autra-member",
+  "version": "1",
+  "ca": "did:web:ca.example",
+  "test": true,
+  "valid_from": "2026-12-30T00:00:00Z",
+  "valid_until": "2031-01-01T00:00:00Z",
+  "practice_statement": "https://ca.example/person/practices",
+  "certificate": {
+    "type": "sponsor",
+    "eku": [
+      "1.3.6.1.5.5.7.3.36"
+    ],
+    "max_days": 365,
+    "email": "never",
+    "did": "never",
+    "policies": [
+      "2.25.331629477293032862063816396355938335693",
+      "2.25.122524257058307336574232866780391933376"
+    ]
+  },
+  "proofing": "ca-check",
+  "agreement": {
+    "version": "2026-12",
+    "url": "https://ca.example/offers/autra-member/agreement.txt",
+    "sha256": "Z7ueDgpzdfR7yipDfrD6b8-NUp0voYTYRDXkz-Q5iDg"
+  },
+  "title": "AUTRA member (simulated test)",
+  "summary": "Shows your professional name and AUTRA, and not your legal name, in everything you sign. A demonstration: AUTRA is made up, and the ID and presence checks are simulated.",
+  "professional_name": {
+    "methods": [
+      "confirmation"
+    ],
+    "source": "https://ca.example/person/practices#autra"
+  },
+  "fields": [
+    {
+      "type": "commonName",
+      "sources": [
+        {
+          "record": true
+        }
+      ]
+    },
+    {
+      "type": "pseudonym",
+      "sources": [
+        {
+          "record": true
+        }
+      ]
+    },
+    {
+      "type": "organizationName",
+      "sources": [
+        {
+          "record": true
+        }
+      ]
+    },
+    {
+      "type": "organizationIdentifier",
+      "sources": [
+        {
+          "record": true
+        }
+      ]
+    }
+  ],
+  "records": {
+    "summary": "We keep the names, number and end date on your AUTRA card, the checked details of the ID, the outcome of the checks and your approval. No photo is kept, also not the one on the card.",
+    "url": "https://ca.example/person/practices#records"
+  }
+}

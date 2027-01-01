@@ -260,8 +260,45 @@ async fn accept_invitation(wallet: State<'_, Wallet>, invitation: String) -> Cmd
     agent(&wallet).await?.accept_invitation(invitation.trim()).await.map_err(err)
 }
 
+/// The agents that act for the person or ask to, the sites they ask about, and the sites' requests they passed on.
+#[tauri::command]
+async fn agents(wallet: State<'_, Wallet>) -> CmdResult<serde_json::Value> {
+    let agent = agent(&wallet).await?;
+    Ok(serde_json::json!({ "agents": agent.agents(), "questions": agent.site_questions(), "approvals": agent.approvals() }))
+}
+
+#[tauri::command]
+async fn answer_agent(wallet: State<'_, Wallet>, connection_id: String, allowed: bool) -> CmdResult<()> {
+    agent(&wallet).await?.answer_agent(&connection_id, allowed).await.map_err(err)
+}
+
+#[tauri::command]
+async fn answer_site(wallet: State<'_, Wallet>, id: String, allowed: bool) -> CmdResult<()> {
+    agent(&wallet).await?.answer_site(&id, allowed).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remove_agent_site(wallet: State<'_, Wallet>, connection_id: String, site: String) -> CmdResult<()> {
+    agent(&wallet).await?.remove_agent_site(&connection_id, &site).await.map_err(err)
+}
+
+#[tauri::command]
+async fn disconnect_agent(wallet: State<'_, Wallet>, connection_id: String) -> CmdResult<()> {
+    agent(&wallet).await?.disconnect_agent(&connection_id).await.map_err(err)
+}
+
+/// Take back the agreement to a site's terms.
+#[tauri::command]
+async fn withdraw_agreement(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.withdraw_agreement(&id).await.map_err(err)
+}
+
 #[tauri::command]
 async fn delete_connection(wallet: State<'_, Wallet>, connection_id: String) -> CmdResult<()> {
+    // An agent is told that it may not act for the person any more, if it can be
+    if let Err(error) = agent(&wallet).await?.disconnect_agent(&connection_id).await {
+        tracing::warn!(%error, "could not tell the agent");
+    }
     agent(&wallet).await?.delete_connection(&connection_id).await.map_err(err)
 }
 
@@ -486,6 +523,25 @@ async fn enroll_certificate(wallet: State<'_, Wallet>, invitation: String, email
     agent(&wallet).await?.enroll_certificate(&invitation, &email, renews.as_deref()).await.map(|e| e.public()).map_err(err)
 }
 
+/// What the CA at `url` offers (its invitation, or any address of its site): per offer, what will be public, what only the
+/// CA sees, and what it keeps.
+#[tauri::command]
+async fn ca_offers(wallet: State<'_, Wallet>, url: String) -> CmdResult<Value> {
+    agent(&wallet).await?.ca_offers(&url).await.map(|o| o.public()).map_err(err)
+}
+
+/// Ask a CA (its invitation) for a certificate under one of its offers, in the version (`sha256`) that was shown.
+#[tauri::command]
+async fn enroll_with_offer(wallet: State<'_, Wallet>, invitation: String, offer: String, sha256: String) -> CmdResult<Value> {
+    agent(&wallet).await?.enroll_with_offer(&invitation, &offer, &sha256).await.map(|e| e.public()).map_err(err)
+}
+
+/// Approve the certificate and the agreement that were shown: `preview` is the digest of the preview.
+#[tauri::command]
+async fn approve_certificate(wallet: State<'_, Wallet>, id: String, preview: String) -> CmdResult<Value> {
+    agent(&wallet).await?.approve_certificate(&id, &preview).await.map(|e| e.public()).map_err(err)
+}
+
 #[tauri::command]
 async fn submit_enrollment_code(wallet: State<'_, Wallet>, id: String, code: String, matches: bool) -> CmdResult<Value> {
     agent(&wallet).await?.submit_enrollment_code(&id, &code, matches).await.map(|e| e.public()).map_err(err)
@@ -674,6 +730,9 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             untrust_certificate,
             enrollments,
             enroll_certificate,
+            ca_offers,
+            enroll_with_offer,
+            approve_certificate,
             submit_enrollment_code,
             approve_enrollment_ca,
             decline_enrollment,
@@ -689,6 +748,7 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             grant_identities,
             approve_grant,
             links::open_grant_link,
+            links::open_offer_page,
             decline_signoff,
             grants,
             revoke_grant,
@@ -703,6 +763,12 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             create_invitation,
             accept_invitation,
             delete_connection,
+            agents,
+            answer_agent,
+            answer_site,
+            remove_agent_site,
+            disconnect_agent,
+            withdraw_agreement,
             messages,
             send_message,
             ping,

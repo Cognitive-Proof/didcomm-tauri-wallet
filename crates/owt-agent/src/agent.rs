@@ -182,6 +182,14 @@ pub struct OutOfBandInvitation {
 }
 
 impl OutOfBandInvitation {
+    /// Whether the inviter can only be reached on its WebSocket. It then answers there too, so also an agent that nobody can
+    /// reach hears back.
+    pub fn is_websocket_only(&self) -> bool {
+        let Ok(doc) = owt_didcomm::did::resolve_local(&self.from) else { return false };
+        let services = doc.didcomm_v2_services();
+        !services.is_empty() && services.iter().all(|s| crate::transport::is_websocket(&s.uri))
+    }
+
     /// Parse an invitation URL (`?_oob=` or `?oob=`) or invitation JSON.
     pub fn parse(input: &str) -> Result<Self> {
         let input = input.trim();

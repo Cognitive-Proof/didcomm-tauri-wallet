@@ -49,6 +49,9 @@ async-trait = "0.1"
 argon2 = { version = "0.5", features = ["zeroize"] }
 keyring = "3"
 rpassword = "7"
+# Certificates of a stand-in CA, in tests
+rcgen = "0.14"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 # ecdsa-sd-2023 (selective disclosure). Pinned to a commit, not a release: up to ssi-di-sd-primitives 0.3.0 on
 # crates.io, a derived proof is usually wrong when a credential has both blank nodes and IRIs as subjects (fixed in
 # spruceid/ssi#709). Go back to crates.io with the first release that has the fix; `utopia_interop` tells.

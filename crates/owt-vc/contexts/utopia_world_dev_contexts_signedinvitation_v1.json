@@ -1,0 +1,8 @@
+{
+  "@context": {
+    "@protected": true,
+    "SignedInvitationCredential": "https://utopia-world.dev/vocab/SignedInvitationCredential",
+    "invitation": "https://utopia-world.dev/vocab/invitation",
+    "agent": { "@id": "https://utopia-world.dev/vocab/agent", "@type": "@id" }
+  }
+}

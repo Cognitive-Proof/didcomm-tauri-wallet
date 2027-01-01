@@ -1,0 +1,146 @@
+{
+  "manifest": "https://cawg.io/protocols/cawg-cert-enroll/manifest/1.0",
+  "id": "https://ca.example/offers/verified-person",
+  "version": "1",
+  "ca": "did:web:ca.example",
+  "test": true,
+  "valid_from": "2026-12-30T00:00:00Z",
+  "valid_until": "2031-01-01T00:00:00Z",
+  "practice_statement": "https://ca.example/person/practices",
+  "certificate": {
+    "type": "individual",
+    "eku": [
+      "1.3.6.1.5.5.7.3.36"
+    ],
+    "max_days": 365,
+    "email": "never",
+    "did": "never",
+    "policies": [
+      "2.25.237087004300041070492703855713898406060",
+      "2.25.122524257058307336574232866780391933376"
+    ]
+  },
+  "proofing": "credentials",
+  "page": "https://ca.example/person",
+  "presence": [
+    "face",
+    "agent"
+  ],
+  "query": {
+    "credentials": [
+      {
+        "id": "photo-id",
+        "format": "photo-id",
+        "meta": {
+          "document_types": [
+            "passport",
+            "driving-licence",
+            "identity-card"
+          ]
+        },
+        "claims": [
+          {
+            "path": [
+              "given_name"
+            ]
+          },
+          {
+            "path": [
+              "family_name"
+            ]
+          },
+          {
+            "path": [
+              "issuing_authority"
+            ]
+          },
+          {
+            "path": [
+              "document_number"
+            ]
+          },
+          {
+            "path": [
+              "issue_date"
+            ]
+          },
+          {
+            "path": [
+              "expiry_date"
+            ]
+          },
+          {
+            "path": [
+              "portrait"
+            ],
+            "intent_to_retain": false
+          }
+        ]
+      }
+    ]
+  },
+  "evidence": {
+    "photo-id": {
+      "kind": "identity",
+      "issuers": [
+        {
+          "jurisdiction": "XU",
+          "basis": "government",
+          "source": "https://ca.example/person/practices#documents"
+        }
+      ]
+    }
+  },
+  "same_person": "holder-key",
+  "agreement": {
+    "version": "2026-12",
+    "url": "https://ca.example/offers/verified-person/agreement.txt",
+    "sha256": "ZBmNw5kOnohSRCOKKkDsTtrQCYavQrafODsSn1iFwPA"
+  },
+  "title": "Verified person (simulated test)",
+  "summary": "Shows your name, as your ID has it, in everything you sign. A demonstration: the checks are simulated.",
+  "fields": [
+    {
+      "type": "commonName",
+      "sources": [
+        {
+          "credential": "photo-id",
+          "paths": [
+            [
+              "given_name"
+            ],
+            [
+              "family_name"
+            ]
+          ]
+        }
+      ]
+    },
+    {
+      "type": "givenName",
+      "sources": [
+        {
+          "credential": "photo-id",
+          "path": [
+            "given_name"
+          ]
+        }
+      ]
+    },
+    {
+      "type": "surname",
+      "sources": [
+        {
+          "credential": "photo-id",
+          "path": [
+            "family_name"
+          ]
+        }
+      ]
+    }
+  ],
+  "records": {
+    "summary": "We keep the checked details of the ID, the outcome of the checks and your approval. No photo is taken or kept.",
+    "url": "https://ca.example/person/practices#records"
+  }
+}

@@ -1,0 +1,131 @@
+{
+  "manifest": "https://cawg.io/protocols/cawg-cert-enroll/manifest/1.0",
+  "id": "https://ca.example/offers/professional-name",
+  "version": "1",
+  "ca": "did:web:ca.example",
+  "test": true,
+  "valid_from": "2026-12-30T00:00:00Z",
+  "valid_until": "2031-01-01T00:00:00Z",
+  "practice_statement": "https://ca.example/person/practices",
+  "certificate": {
+    "type": "individual",
+    "eku": [
+      "1.3.6.1.5.5.7.3.36"
+    ],
+    "max_days": 365,
+    "email": "never",
+    "did": "never",
+    "policies": [
+      "2.25.324397068504050875702893147184201921135",
+      "2.25.122524257058307336574232866780391933376"
+    ]
+  },
+  "proofing": "credentials",
+  "page": "https://ca.example/person/professional-name",
+  "presence": [
+    "face",
+    "agent"
+  ],
+  "query": {
+    "credentials": [
+      {
+        "id": "photo-id",
+        "format": "photo-id",
+        "meta": {
+          "document_types": [
+            "passport",
+            "driving-licence",
+            "identity-card"
+          ]
+        },
+        "claims": [
+          {
+            "path": [
+              "given_name"
+            ]
+          },
+          {
+            "path": [
+              "family_name"
+            ]
+          },
+          {
+            "path": [
+              "issuing_authority"
+            ]
+          },
+          {
+            "path": [
+              "document_number"
+            ]
+          },
+          {
+            "path": [
+              "issue_date"
+            ]
+          },
+          {
+            "path": [
+              "expiry_date"
+            ]
+          },
+          {
+            "path": [
+              "portrait"
+            ],
+            "intent_to_retain": false
+          }
+        ]
+      }
+    ]
+  },
+  "evidence": {
+    "photo-id": {
+      "kind": "identity",
+      "issuers": [
+        {
+          "jurisdiction": "XU",
+          "basis": "government",
+          "source": "https://ca.example/person/practices#documents"
+        }
+      ]
+    }
+  },
+  "same_person": "holder-key",
+  "agreement": {
+    "version": "2026-12",
+    "url": "https://ca.example/offers/professional-name/agreement.txt",
+    "sha256": "KKIhQMRDZFvQ0aoknbxRAFJ8Eu0OWk7oql88T0ytb9Q"
+  },
+  "title": "Professional name (simulated test)",
+  "summary": "Shows your stage name or pen name, and not your legal name, in everything you sign. A demonstration: the checks are simulated.",
+  "professional_name": {
+    "methods": [
+      "confirmation",
+      "account"
+    ],
+    "source": "https://ca.example/person/practices#professional-names"
+  },
+  "fields": [
+    {
+      "type": "commonName",
+      "sources": [
+        {
+          "professional_name": true
+        }
+      ]
+    },
+    {
+      "type": "pseudonym",
+      "sources": [
+        {
+          "professional_name": true
+        }
+      ]
+    }
+  ],
+  "records": {
+    "summary": "We keep your legal name and the other checked details of the ID, the evidence for your professional name, the outcome of the checks and your approval. No photo is taken or kept.",
+    "url": "https://ca.example/person/practices#records"
+  }
+}

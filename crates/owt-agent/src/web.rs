@@ -181,7 +181,25 @@ impl Web {
         self.fetch(self.hosts.locate(url)?, accept, max_bytes).await
     }
 
+    /// As [`Self::get`], for a URL on a host that the user named: on this machine it may be plain http.
+    pub async fn get_users(&self, url: &str, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let mut parsed = Url::parse(url).map_err(|_| problem(format!("{url} is not a URL")))?;
+        if parsed.scheme() == "http" && matches!(parsed.host_str(), Some("localhost" | "127.0.0.1")) {
+            let _ = parsed.set_scheme("https");
+        }
+        self.fetch(self.hosts.locate_users(parsed)?, accept, max_bytes).await
+    }
+
+    /// Send JSON, and get the answer.
+    pub async fn post(&self, url: &str, body: &Value, max_bytes: usize) -> Result<Vec<u8>> {
+        self.request(self.hosts.locate(url)?, "application/json", Some(body), max_bytes).await
+    }
+
     async fn fetch(&self, url: Url, accept: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        self.request(url, accept, None, max_bytes).await
+    }
+
+    async fn request(&self, url: Url, accept: &str, body: Option<&Value>, max_bytes: usize) -> Result<Vec<u8>> {
         // Plain http only comes out of `Hosts` for this machine
         let client = if url.scheme() == "http" { &self.local } else { &self.public };
         // The client looks up no address that the URL spells out
@@ -193,7 +211,11 @@ impl Web {
         if url.scheme() != "http" && ip.is_some_and(|ip| !is_public(ip)) {
             return Err(problem(format!("{url} is not on the public internet")));
         }
-        let mut response = client.get(url.clone()).header(reqwest::header::ACCEPT, accept).send().await?;
+        let request = match body {
+            Some(body) => client.post(url.clone()).json(body),
+            None => client.get(url.clone()),
+        };
+        let mut response = request.header(reqwest::header::ACCEPT, accept).send().await?;
         if !response.status().is_success() {
             return Err(problem(format!("{url} answered {}", response.status())));
         }
