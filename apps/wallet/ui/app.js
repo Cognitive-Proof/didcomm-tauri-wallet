@@ -1,4 +1,5 @@
 // Open Wallet window. Everything a peer sends (labels, messages, claims) is inserted as text, never as HTML.
+// Messages with Markdown too: see markdown.js.
 'use strict'
 
 const { invoke } = window.__TAURI__.core
@@ -283,7 +284,8 @@ async function refreshMessages() {
   const messages = await invoke('messages', { connectionId: c.id })
   const list = $('message-list')
   list.replaceChildren(
-    ...messages.map((m) => el('li', { cls: m.sent ? 'mine' : '', text: m.content }, el('span', { cls: 'when', text: when(m.created_time) }))),
+    // What the person wrote themselves stays as they wrote it
+    ...messages.map((m) => el('li', { cls: m.sent ? 'mine' : '' }, m.sent ? el('div', { cls: 'text', text: m.content }) : markdown(m.content), el('span', { cls: 'when', text: when(m.created_time) }))),
   )
   list.scrollTop = list.scrollHeight
 }

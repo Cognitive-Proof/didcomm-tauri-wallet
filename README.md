@@ -671,6 +671,12 @@ An ad hoc signature isn't notarized: that takes a Developer ID certificate. So t
 - Rotating our own DID on our own reusable invitation automatically, as Credo does (`rotate <conn>` does it by hand).
 - An iOS build of the app, and what the Android one lacks (see [Android](#android)).
 
+## Markdown in messages
+
+Messages that come in are shown with their Markdown. [marked](https://github.com/markedjs/marked) (MIT, `apps/wallet/ui/marked.js`)
+reads it, and `apps/wallet/ui/markdown.js` makes the elements, so nothing in a message is taken as HTML. No images are fetched, and
+links show their address and can't be clicked. To test: `node --test apps/wallet/tests/markdown.test.mjs`.
+
 ## License
 
 Apache License 2.0: see [LICENSE](LICENSE).
