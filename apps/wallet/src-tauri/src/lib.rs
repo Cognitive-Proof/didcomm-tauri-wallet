@@ -260,8 +260,45 @@ async fn accept_invitation(wallet: State<'_, Wallet>, invitation: String) -> Cmd
     agent(&wallet).await?.accept_invitation(invitation.trim()).await.map_err(err)
 }
 
+/// The agents that act for the person or ask to, the sites they ask about, and the sites' requests they passed on.
+#[tauri::command]
+async fn agents(wallet: State<'_, Wallet>) -> CmdResult<serde_json::Value> {
+    let agent = agent(&wallet).await?;
+    Ok(serde_json::json!({ "agents": agent.agents(), "questions": agent.site_questions(), "approvals": agent.approvals() }))
+}
+
+#[tauri::command]
+async fn answer_agent(wallet: State<'_, Wallet>, connection_id: String, allowed: bool) -> CmdResult<()> {
+    agent(&wallet).await?.answer_agent(&connection_id, allowed).await.map_err(err)
+}
+
+#[tauri::command]
+async fn answer_site(wallet: State<'_, Wallet>, id: String, allowed: bool) -> CmdResult<()> {
+    agent(&wallet).await?.answer_site(&id, allowed).await.map_err(err)
+}
+
+#[tauri::command]
+async fn remove_agent_site(wallet: State<'_, Wallet>, connection_id: String, site: String) -> CmdResult<()> {
+    agent(&wallet).await?.remove_agent_site(&connection_id, &site).await.map_err(err)
+}
+
+#[tauri::command]
+async fn disconnect_agent(wallet: State<'_, Wallet>, connection_id: String) -> CmdResult<()> {
+    agent(&wallet).await?.disconnect_agent(&connection_id).await.map_err(err)
+}
+
+/// Take back the agreement to a site's terms.
+#[tauri::command]
+async fn withdraw_agreement(wallet: State<'_, Wallet>, id: String) -> CmdResult<()> {
+    agent(&wallet).await?.withdraw_agreement(&id).await.map_err(err)
+}
+
 #[tauri::command]
 async fn delete_connection(wallet: State<'_, Wallet>, connection_id: String) -> CmdResult<()> {
+    // An agent is told that it may not act for the person any more, if it can be
+    if let Err(error) = agent(&wallet).await?.disconnect_agent(&connection_id).await {
+        tracing::warn!(%error, "could not tell the agent");
+    }
     agent(&wallet).await?.delete_connection(&connection_id).await.map_err(err)
 }
 
@@ -726,6 +763,12 @@ pub fn setup<R: Runtime>(builder: Builder<R>, wallet: Option<PathBuf>) -> Builde
             create_invitation,
             accept_invitation,
             delete_connection,
+            agents,
+            answer_agent,
+            answer_site,
+            remove_agent_site,
+            disconnect_agent,
+            withdraw_agreement,
             messages,
             send_message,
             ping,

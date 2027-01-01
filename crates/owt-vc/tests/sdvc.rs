@@ -133,6 +133,15 @@ fn a_query_points_only_into_the_subject() {
         assert!(query(bad.clone()).is_err(), "{bad}");
     }
     assert!(sdvc::parse_query(&json!([])).is_err());
+    // To agree to terms is a request of its own, for one whole credential that is named
+    let terms = json!({ "type": "t", "id": "urn:uuid:1", "accept": true, "reveal": [], "reason": "r" });
+    assert!(sdvc::parse_query(&json!([terms])).unwrap()[0].accept);
+    for (field, value) in [("id", Value::Null), ("id", json!("")), ("accept", json!("yes")), ("reveal", json!(["/credentialSubject/a"]))] {
+        let mut bad = terms.clone();
+        bad[field] = value;
+        assert!(sdvc::parse_query(&json!([bad])).is_err(), "{field}");
+    }
+    assert!(sdvc::parse_query(&json!([terms, { "type": "u", "reveal": [], "reason": "r" }])).is_err());
     assert!(sdvc::parse_query(&json!([{ "type": "t", "reveal": [], "reason": " " }])).is_err());
 }
 

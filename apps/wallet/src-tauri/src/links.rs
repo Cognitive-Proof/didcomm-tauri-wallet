@@ -60,7 +60,7 @@ pub enum Opened {
     Enrollment { invitation: String, ca: Option<String> },
     /// A CAWG sign-off (or delegation) request: the wallet connected, and the request follows as an event.
     Signoff { signoff: Value },
-    /// A service's invitation to receive a credential, or to show one: the wallet connected, and the offer or request
+    /// An agent's invitation, or a service's to receive a credential or to show one: the wallet connected, and the offer or request
     /// follows as an event.
     Connected { connection: owt_holder::Connection },
 }
@@ -90,7 +90,7 @@ async fn open(agent: &Agent, link: &str) -> CmdResult<Opened> {
     {
         let signoff = agent.accept_signoff_invitation(link).await.map_err(err)?;
         Ok(Opened::Signoff { signoff: signoff.public() })
-    } else if let Some(invitation) = OutOfBandInvitation::parse(link).ok().filter(|i| matches!(i.goal_code.as_deref(), Some(GOAL_CODE_ISSUE | GOAL_CODE_REQUEST_PROOF))) {
+    } else if let Some(invitation) = OutOfBandInvitation::parse(link).ok().filter(|i| matches!(i.goal_code.as_deref(), Some(GOAL_CODE_ISSUE | GOAL_CODE_REQUEST_PROOF | owt_holder::agents::GOAL_CODE))) {
         // Connecting uses the invitation up, and the service's answer would have nowhere to go
         if agent.mediation().is_none() && agent.endpoint().is_none() && !invitation.is_websocket_only() {
             return Err("services can't reach this wallet yet: connect it to a mediator first (Settings)".into());

@@ -89,6 +89,8 @@ pub enum AgentEvent {
     SignoffUpdated { signoff: Value },
     /// A delegation we granted changed: a notice of an asset signed under it, or a revocation.
     GrantUpdated { grant: Value },
+    /// An agent asks to act for the person, or something about the agents changed (see [`crate::agents`]).
+    AgentsUpdated { asking: bool },
     /// Messages a mediator delivered (picked up or live).
     MessagesDelivered { count: usize },
     TransportClosed { uri: String },

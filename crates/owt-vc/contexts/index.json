@@ -19,5 +19,7 @@
   "https://purl.imsglobal.org/spec/ob/v3p0/context.json": "purl_imsglobal_org_spec_ob_v3p0_context_json.json",
   "https://w3c-ccg.github.io/vc-status-rl-2020/contexts/vc-revocation-list-2020/v1.jsonld": "w3c_ccg_github_io_vc_status_rl_2020_contexts_vc_revocation_list_2020_v1_jsonld.json",
   "https://w3id.org/security/data-integrity/v2": "w3id_org_security_data_integrity_v2.json",
-  "https://identity.foundation/linked-vp/contexts/v1": "identity_foundation_linked_vp_contexts_v1.json"
+  "https://identity.foundation/linked-vp/contexts/v1": "identity_foundation_linked_vp_contexts_v1.json",
+  "https://utopia-world.dev/contexts/HolderStatement/v1.jsonld": "utopia_world_dev_contexts_holderstatement_v1.json",
+  "https://utopia-world.dev/contexts/SignedInvitation/v1.jsonld": "utopia_world_dev_contexts_signedinvitation_v1.json"
 }

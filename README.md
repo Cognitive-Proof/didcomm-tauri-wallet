@@ -153,6 +153,21 @@ docker run -d --rm --name owt-interop-mongo -p 127.0.0.1:27100:27017 mongo:8
 cargo test -p owt-holder --test utopia_interop
 ```
 
+### Agents
+
+An agent such as [Utopia Agent](https://github.com/Cognitive-Proof/utopia-agent) acts for the person on websites
+(`crates/owt-holder/src/agents.rs`, protocol `https://utopia-world.dev/protocols/agent-approval/1.0`). The person lets it act, and
+allows each site. When a site wants something of the person, the agent passes the site's signed invitation on. The wallet
+connects only if that site signed it, for that agent, and the person allowed the site. It then takes the site's terms, which
+agrees to nothing, and shows them. To agree is an `AcceptancePresentation` of all of them, which goes to the site and not to the
+agent. It can be taken back under Credentials.
+
+The test needs `utopia-agent` and `utopia-video-rental` beside this repository, and the MongoDBs they name:
+
+```
+cargo test -p owt-holder --test utopia_agent
+```
+
 ## Signing certificates from a CAWG CA
 
 The wallet does the applicant's side of CAWG Certificate Enrollment 1.0, draft revision 3 (`crates/owt-holder/src/cawg.rs`), as

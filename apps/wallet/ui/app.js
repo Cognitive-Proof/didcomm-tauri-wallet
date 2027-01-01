@@ -243,7 +243,7 @@ function showTab(name) {
 for (const t of document.querySelectorAll('.tab')) t.addEventListener('click', () => showTab(t.dataset.tab))
 
 async function refreshAll() {
-  await Promise.all([refreshConnections(), refreshInbox(), refreshCredentials(), refreshEnrollments(), refreshSignoffs(), refreshSettings()])
+  await Promise.all([refreshConnections(), refreshInbox(), refreshAgents(), refreshCredentials(), refreshEnrollments(), refreshSignoffs(), refreshSettings()])
 }
 
 // ---- Connections
@@ -823,6 +823,8 @@ function sdOfferCard(exchange) {
 
 async function sdRequestCard(exchange) {
   const { query, domain } = exchange.request
+  const agreeing = query[0]?.accept === true
+  const approval = approvalOf(exchange.connection_id)
   let preview = null
   let problem = null
   try {
@@ -838,20 +840,20 @@ async function sdRequestCard(exchange) {
       'section',
       { cls: 'asked' },
       el('div', { cls: 'reason', text: item.reason }),
-      el('div', { cls: 'small', text: shared ? `From your ${credentialName(shared.credential_type)}, issued by ${didHost(shared.issuer)}:` : `Asks for your ${credentialName(item.type)}: ${item.reveal.map(fieldName).join(', ') || 'only that you have one'}` }),
+      el('div', { cls: 'small', text: agreeing ? (shared ? `The terms, signed by ${didHost(shared.issuer)}:` : 'The terms are not here.') : shared ? `From your ${credentialName(shared.credential_type)}, issued by ${didHost(shared.issuer)}:` : `Asks for your ${credentialName(item.type)}: ${item.reveal.map(fieldName).join(', ') || 'only that you have one'}` }),
       shared ? fieldList(shared.disclosed.map(([path, value]) => [pathText(path.slice(1)), value])) : null,
       shared?.missing?.length ? el('div', { cls: 'small', text: `Asked for, but not in it: ${shared.missing.map(fieldName).join(', ')}` }) : null,
-      shared ? el('div', { cls: 'muted small', text: 'Shown whenever you show this credential:' }) : null,
+      shared ? el('div', { cls: 'muted small', text: agreeing ? 'Sent along with your signature:' : 'Shown whenever you show this credential:' }) : null,
       shared ? fieldList(shared.always.map(([path, value]) => [alwaysNames[pathText(path)] ?? pathText(path), value]), 'muted small') : null,
     )
   })
   return el(
     'li',
     { cls: 'card wide' },
-    el('span', { cls: 'kind', text: `Proof request · ${formatName[exchange.format]}` }),
-    el('div', { cls: 'title', text: `${domain} asks to see ${query.length > 1 ? 'credentials' : 'a credential'}` }),
-    el('div', { cls: 'muted small', text: `${connectionName(exchange.connection_id)} · ${when(exchange.created_at)}` }),
-    el('div', { cls: 'muted small', text: `"${domain}" is the name this service gives itself. Your answer is good only there.` }),
+    el('span', { cls: 'kind', text: agreeing ? 'Terms to agree to' : `Proof request · ${formatName[exchange.format]}` }),
+    el('div', { cls: 'title', text: agreeing ? `${domain} asks you to agree to its terms` : `${domain} asks to see ${query.length > 1 ? 'credentials' : 'a credential'}` }),
+    el('div', { cls: 'muted small', text: `${approval ? `${approval.agent_name} asked for this` : connectionName(exchange.connection_id)} · ${when(exchange.created_at)}` }),
+    el('div', { cls: 'muted small', text: approval ? `The wallet checked that this is ${approval.site}. Your agent can't see or change what you answer.` : `"${domain}" is the name this service gives itself. Your answer is good only there.` }),
     exchange.comment ? el('div', { text: exchange.comment }) : null,
     ...sections,
     problem ? el('div', { cls: 'warn', text: `You can't answer this: ${problem}` }) : null,
@@ -861,11 +863,11 @@ async function sdRequestCard(exchange) {
       button('Request', () => showDetail('Proof request', exchange.request)),
       button('Decline', async () => {
         await invoke('decline_proof', { id: exchange.id })
-        notify('Declined. Nothing was shown')
+        notify(agreeing ? 'Declined. You agreed to nothing' : 'Declined. Nothing was shown')
         await refreshInbox()
       }, 'danger'),
       preview
-        ? button('Approve', async () => {
+        ? button(agreeing ? 'I agree' : 'Approve', async () => {
             await invoke('present_proof', { id: exchange.id, chosen: shownCredentials(preview) })
             await refreshInbox()
           }, 'primary')
@@ -875,19 +877,23 @@ async function sdRequestCard(exchange) {
 }
 
 async function refreshInbox() {
-  const [offers, proofs, openid, vp] = await Promise.all([
+  const [offers, proofs, openid, vp, asked] = await Promise.all([
     invoke('credential_exchanges'),
     invoke('proof_exchanges'),
     invoke('openid_offers'),
     invoke('openid_requests'),
+    invoke('agents'),
   ])
+  state.agents = asked
   const waiting = [
+    ...asked.agents.filter((a) => !a.allowed).map((a) => ({ kind: 'agent', at: a.created_at, x: a })),
+    ...asked.questions.map((q) => ({ kind: 'site', at: q.created_at, x: q })),
     ...offers.filter((o) => o.state === 'offer-received').map((o) => ({ kind: 'offer', at: o.created_at, x: o })),
     ...openid.filter((o) => o.state === 'offer-received').map((o) => ({ kind: 'openid', at: o.created_at, x: o })),
     ...vp.filter((r) => r.state === 'request-received').map((r) => ({ kind: 'vp', at: r.created_at, x: r })),
     ...proofs.filter((p) => p.state === 'request-received').map((p) => ({ kind: 'proof', at: p.created_at, x: p })),
   ].sort((a, b) => b.at - a.at)
-  const cards = await Promise.all(waiting.map((w) => (w.kind === 'offer' ? offerCard(w.x) : w.kind === 'openid' ? openidOfferCard(w.x) : w.kind === 'vp' ? openidRequestCard(w.x) : proofCard(w.x))))
+  const cards = await Promise.all(waiting.map((w) => (w.kind === 'agent' ? agentCard(w.x) : w.kind === 'site' ? siteCard(w.x) : w.kind === 'offer' ? offerCard(w.x) : w.kind === 'openid' ? openidOfferCard(w.x) : w.kind === 'vp' ? openidRequestCard(w.x) : proofCard(w.x))))
   // Offers that wait for the issuer come last, and aren't counted: they ask nothing of the user
   const later = openid.filter((o) => o.state === 'waiting').sort((a, b) => b.created_at - a.created_at)
   $('inbox-list').replaceChildren(...cards, ...later.map(openidWaitingCard))
@@ -918,6 +924,89 @@ async function refreshInbox() {
 }
 
 // ---- Credentials
+
+// ---- Agents that act for the person
+
+// Who asks on a connection that an agent's request opened: the wallet checked that the site signed the invitation
+const approvalOf = (connectionId) => (state.agents?.approvals ?? []).find((a) => a.site_connection_id === connectionId)
+
+function agentCard(a) {
+  return el(
+    'li',
+    { cls: 'card wide' },
+    el('span', { cls: 'kind', text: 'Agent' }),
+    el('div', { cls: 'title', text: `Let "${a.name}" act for you?` }),
+    el('div', { cls: 'muted small', text: `That is the name it gives itself. Only say yes if you just asked to connect it · ${when(a.created_at)}` }),
+    el('div', { text: 'It will ask you before it deals with a site for the first time. It can\'t agree to terms or show your credentials: each site asks you for that itself, here.' }),
+    el(
+      'div',
+      { cls: 'actions' },
+      button('No', async () => {
+        await invoke('answer_agent', { connectionId: a.connection_id, allowed: false })
+        await refreshAll()
+      }, 'danger'),
+      button('Let it act for me', async () => {
+        await invoke('answer_agent', { connectionId: a.connection_id, allowed: true })
+        await refreshAll()
+      }, 'primary'),
+    ),
+  )
+}
+
+function siteCard(q) {
+  const name = state.agents.agents.find((a) => a.connection_id === q.connection_id)?.name ?? 'Your agent'
+  const answer = async (allowed) => {
+    await invoke('answer_site', { id: q.id, allowed })
+    await refreshAll()
+  }
+  return el(
+    'li',
+    { cls: 'card wide' },
+    el('span', { cls: 'kind', text: `Agent · ${name}` }),
+    el('div', { cls: 'title', text: `May ${name} deal with ${q.site} for you?` }),
+    el('div', { text: `It can then sign in there as your agent and send things, whenever you ask it to. You can take this back under Agents.` }),
+    el('div', { cls: 'muted small', text: when(q.created_at) }),
+    el('div', { cls: 'actions' }, button('No', () => answer(false), 'danger'), button(`Allow ${q.site}`, () => answer(true), 'primary')),
+  )
+}
+
+async function refreshAgents() {
+  state.agents = await invoke('agents')
+  const allowed = state.agents.agents.filter((a) => a.allowed)
+  $('agent-list').replaceChildren(
+    ...allowed.map((a) =>
+      el(
+        'li',
+        { cls: 'card wide' },
+        el('span', { cls: 'kind', text: 'Agent' }),
+        el('div', { cls: 'title', text: a.name }),
+        el('div', { cls: 'muted small mono', text: shortDid(a.agent) }),
+        el('div', { cls: 'small', text: a.sites.length ? 'May deal with:' : 'May not deal with any site yet: it asks you first' }),
+        ...a.sites.map((site) =>
+          el(
+            'div',
+            { cls: 'row' },
+            el('span', { text: site }),
+            button('Remove', async () => {
+              await invoke('remove_agent_site', { connectionId: a.connection_id, site })
+              await refreshAgents()
+            }),
+          ),
+        ),
+        el(
+          'div',
+          { cls: 'actions' },
+          button('Disconnect', async () => {
+            if (!confirm(`${a.name} may not act for you any more?`)) return
+            await invoke('disconnect_agent', { connectionId: a.connection_id })
+            await refreshAgents()
+          }, 'danger'),
+        ),
+      ),
+    ),
+  )
+  $('agents-empty').hidden = allowed.length > 0
+}
 
 // What the issuer's status list said at the last check
 function statusLine(c) {
@@ -993,6 +1082,14 @@ async function refreshCredentials() {
                   await refreshCredentials()
                 })
               : null,
+            c.format === 'sd-vc' && c.claims.withdraw_at && didHost(c.issuer) === hostOf(c.claims.withdraw_at)
+              ? button('Take back', async () => {
+                  if (!confirm(`Take back your agreement to these terms? ${didHost(c.issuer)} is told.`)) return
+                  await invoke('withdraw_agreement', { id: c.id })
+                  notify(`${didHost(c.issuer)} took back your agreement`)
+                  await refreshCredentials()
+                }, 'danger')
+              : null,
             button('Delete', async () => {
               if (!confirm(`Delete this ${c.credential_type}? It can't be presented again.`)) return
               await invoke('delete_credential', { id: c.id })
@@ -1025,7 +1122,7 @@ const isEnrollmentInvitation = (text) => invitationGoal(text) === 'cawg.cert-enr
 const isSignoffInvitation = (text) => ['cawg.signoff', 'cawg.delegate'].includes(invitationGoal(text))
 
 // A service's invitation to receive a credential, or to show one
-const isCredentialInvitation = (text) => ['issue-vc', 'request-proof'].includes(invitationGoal(text))
+const isCredentialInvitation = (text) => ['issue-vc', 'request-proof', 'utopia.agent'].includes(invitationGoal(text))
 
 function startEnrollment(invitation, ca) {
   showTab('certificates')
@@ -1811,6 +1908,12 @@ listen('agent-event', ({ payload: event }) => {
   switch (event.kind) {
     case 'basic-message-received':
       if (event.message.connection_id !== state.selected) notify(`Message from ${connectionName(event.message.connection_id)}`)
+      break
+    case 'agents-updated':
+      if (event.asking) {
+        notify('Your agent asks you something')
+        showTab('inbox')
+      }
       break
     case 'credential-offered':
       notify(`Credential offer from ${connectionName(event.exchange.connection_id)}`)

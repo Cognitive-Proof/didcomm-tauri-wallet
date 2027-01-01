@@ -11,7 +11,7 @@ use crate::protocols::*;
 
 /// Sign-off and enrollment come first among those that take problem reports: a report on a thread of theirs ends it.
 pub(crate) fn protocols(link: &Link) -> Vec<Arc<dyn Protocol>> {
-    vec![Arc::new(Mediator(link.clone())), Arc::new(IssueCredential(link.clone())), Arc::new(PresentProof(link.clone())), Arc::new(Signoff(link.clone())), Arc::new(Enrollment(link.clone()))]
+    vec![Arc::new(Mediator(link.clone())), Arc::new(IssueCredential(link.clone())), Arc::new(PresentProof(link.clone())), Arc::new(Signoff(link.clone())), Arc::new(Enrollment(link.clone())), Arc::new(Agents(link.clone()))]
 }
 
 /// Live delivery from our mediators.
@@ -83,6 +83,19 @@ impl Protocol for Signoff {
     async fn handle(&self, _: &owt_agent::Agent, Inbound { connection_id, message }: &Inbound) -> Result<Outcome> {
         let Some(agent) = self.0.agent() else { return Ok(Outcome::Done) };
         Ok(Outcome::taken(agent.handle_signoff_message(connection_id, message).await?))
+    }
+}
+
+struct Agents(Link);
+
+#[async_trait]
+impl Protocol for Agents {
+    fn protocols(&self) -> &[&str] {
+        &[crate::agents::PIURI]
+    }
+    async fn handle(&self, _: &owt_agent::Agent, Inbound { connection_id, message }: &Inbound) -> Result<Outcome> {
+        let Some(agent) = self.0.agent() else { return Ok(Outcome::Done) };
+        Ok(Outcome::taken(agent.handle_agent_message(connection_id, message).await?))
     }
 }
 

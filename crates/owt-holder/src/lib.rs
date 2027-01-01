@@ -6,6 +6,7 @@
 //! - OpenID4VCI and OpenID4VP as the wallet
 //! - CAWG Certificate Enrollment 1.0 as the applicant: X.509 signing certificates for keys the wallet holds
 //! - CAWG Sign-off 1.0 as the wallet: identity assertions for C2PA manifests, consent, delegations
+//! - Agents that act for the person on websites: which ones, on which sites, and what those sites ask ([`agents`])
 //! - ToIP TRQP 2.0 over HTTPS: trust registries' answers about issuers
 //! - The wallet file, encrypted at rest, and its backups
 //!
@@ -13,6 +14,7 @@
 //! channel, errors serialize as strings.
 
 pub mod agent;
+pub mod agents;
 pub mod backup;
 pub mod cawg;
 pub mod chip;
@@ -37,6 +39,7 @@ pub mod zcap;
 pub use owt_agent::{error, protocols, transport, web};
 
 pub use agent::{Agent, AgentConfig, AgentEvent, OutOfBandInvitation};
+pub use agents::{AgentLink, Approval, SiteQuestion};
 pub use backup::{BackupStatus, RecoveryKey};
 pub use cawg::{Enrollment, EnrollmentState, SigningCertificate};
 pub use chip::{KeyChip, StandInChip};
